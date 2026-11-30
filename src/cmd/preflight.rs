@@ -463,7 +463,13 @@ fn join_continuations(script: &str) -> Vec<String> {
 }
 
 fn drives_a_database_tool(line: &str) -> bool {
-    if line.contains("target/debug/lyracore-importer") || line.contains("target/debug/bench") {
+    if runs_built_binary(line, "lyracore-importer") {
+        // The `--print-*` modes read only local inputs and never reach a database.
+        return !line
+            .split_whitespace()
+            .any(|word| word.starts_with("--print-"));
+    }
+    if runs_built_binary(line, "bench") {
         return true;
     }
     let Some(after) = line.split_once("spacetime") else {
@@ -476,6 +482,26 @@ fn drives_a_database_tool(line: &str) -> bool {
     ["sql", "call", "logs", "describe"]
         .iter()
         .any(|verb| rest.starts_with(verb))
+}
+
+/// `target/<profile>/<name>` as a whole path word, whatever the Cargo profile.
+fn runs_built_binary(line: &str, name: &str) -> bool {
+    let suffix = format!("/{name}");
+    line.match_indices(&suffix).any(|(at, _)| {
+        let ends_word = line[at + suffix.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        let Some((before, profile)) = line[..at].rsplit_once('/') else {
+            return false;
+        };
+        ends_word
+            && !profile.is_empty()
+            && profile
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            && before.ends_with("target")
+    })
 }
 
 /// `$DB` / `${DB` — with a word boundary, so `"$DBC"` (the DBC path) does not count.
@@ -846,6 +872,34 @@ mod tests {
         // ...and a quoted `#` is data: the `$DB` after it must still count as threaded.
         let quoted = "DB=lyracore\nspacetime sql \"SELECT '#'\" \"$DB\"\n";
         assert!(db_threading_offenders(quoted).is_empty());
+    }
+
+    #[test]
+    fn an_importer_built_under_any_profile_is_checked() {
+        let script = "DB=lyracore\n\
+             ./target/release/lyracore-importer --creatures\n\
+             target/dev-reload/lyracore-importer --terrain \"$DATA\"\n\
+             ./target/release/lyracore-importer --db \"$DB\" --nav \"$DATA\"\n";
+        let offenders = db_threading_offenders(script);
+        assert_eq!(offenders.len(), 2, "{offenders:?}");
+        assert!(offenders[0].contains("--creatures"), "{offenders:?}");
+        assert!(offenders[1].contains("--terrain"), "{offenders:?}");
+    }
+
+    #[test]
+    fn an_offline_print_mode_is_not_an_offender() {
+        // import-world.sh reads the profile's primary map and the legacy defaults before any write.
+        let script = "DB=${DB:-lyracore}\n\
+             MAP=\"$(./target/release/lyracore-importer --print-primary-map --world-profile \"$P\")\"\n\
+             LEGACY=\"$(./target/release/lyracore-importer --print-legacy-defaults)\"\n";
+        assert!(db_threading_offenders(script).is_empty());
+    }
+
+    #[test]
+    fn a_differently_named_binary_is_not_the_importer() {
+        let script = "DB=lyracore\n./target/release/lyracore-importer-helper --x\n\
+             ./targets/release/lyracore-importer --x\n";
+        assert!(db_threading_offenders(script).is_empty());
     }
 
     #[test]
