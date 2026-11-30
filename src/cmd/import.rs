@@ -364,7 +364,7 @@ pub fn run_world(
     stage(
         3,
         total,
-        "building the importer (cargo build --bin lyracore-importer)",
+        "building the importer (cargo build --release --bin lyracore-importer)",
     );
     runner
         .run_and_wait(&build_importer_command(project))
@@ -977,6 +977,7 @@ pub(crate) fn build_importer_command(project: &ProjectLayout) -> CommandSpec {
     CommandSpec::new("cargo")
         .arg("build")
         .arg("-q")
+        .arg("--release")
         .arg("--bin")
         .arg("lyracore-importer")
         .cwd(project.root.clone())

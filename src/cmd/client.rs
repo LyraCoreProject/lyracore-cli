@@ -33,7 +33,7 @@ pub fn sync(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<()> {
     let path = configured_client_data(project, &raw)?;
     println!("client data: {}", path.display());
 
-    println!("building the importer (cargo build --bin lyracore-importer)");
+    println!("building the importer (cargo build --release --bin lyracore-importer)");
     runner
         .run_and_wait(&import::build_importer_command(project))
         .map_err(|e| {
@@ -153,7 +153,7 @@ pub fn pack(
 
     prepare_out(&out, ours)?;
 
-    println!("building the importer (cargo build --bin lyracore-importer)");
+    println!("building the importer (cargo build --release --bin lyracore-importer)");
     runner
         .run_and_wait(&import::build_importer_command(project))
         .map_err(|e| {
