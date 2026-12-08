@@ -1038,11 +1038,12 @@ up to 180 seconds. A compatibility or authorization refusal reports the Host's r
 lost response or invalid confirmation reports an unknown outcome. Watch does not retry that
 request automatically.
 
-The Native Host requires exact equality of the complete normalized Module definition during
-update planning and transactional update. This includes more than table layouts. Schema changes,
-including a change to the `debug_reducers` feature set, require a separate explicit migration
-workflow. The first publish checks any Module already present in `native-data`. Watch forwards no
-extra publish flags and never selects a remote target or deletes content.
+The Native Host decides what a reload can change, so the answer depends on the Core checkout. A
+current Core accepts a change SpacetimeDB can migrate without disconnecting its clients, such as
+a new table or reducer, and refuses a change to a reducer the Host calls or a table it reads. An older Core refuses every
+change to the Module definition. The first publish checks any Module already present in
+`native-data`. Watch forwards no extra publish flags and never selects a remote target or deletes
+content.
 
 Watch polls Rust source and Cargo manifests in the Module and its resolved local dependencies.
 It also watches enabled Package Rust source, `build_support` inputs, the Runtime Script
@@ -1050,7 +1051,7 @@ It also watches enabled Package Rust source, `build_support` inputs, the Runtime
 inventories and dependency caches. Package symlinks work; canonical paths prevent directory cycles
 and aliases into build output from entering the watched inputs.
 
-Watch debounces edits for 400 ms and runs one build and publish at a time. A source change observed
+Watch polls every 50 ms, debounces edits for 100 ms and runs one build and publish at a time. A source change observed
 during compilation discards that candidate and builds the latest source after it settles. A change
 during publish schedules another build. Every successful build publishes its artifact. The Host
 handles identical WASM as a no-op, so a manual publish cannot make watch skip a later build's artifact.
@@ -1060,10 +1061,17 @@ A compile failure sends no publish and leaves the current Module running. Watch 
 edit and tries again. A failed publish also leaves watch running. The command's output gives the
 actual reason, including definite compatibility refusals. If the HTTP connection is lost, the
 outcome can be unknown; inspect `dev logs` before assuming which Module is active. The Host's
-compatibility check and transaction checks remain authoritative. Watch does not run repair or
-provisioning reducers for each reload.
+compatibility check and transaction checks remain authoritative.
 
-For a local Module definition change, stop watch with Ctrl+C, then run:
+Watch reads the Module's column list before and after each publish. When it differs, watch calls
+`debug_repair_after_publish`, as `dev up` does, so new tables are seeded and new schedules armed.
+A reload that changes no table calls no repair or provisioning reducer.
+
+The development WASM is linked without function names, which halves what the Host reads and
+stores on each reload. A WASM backtrace then shows function indices. Panic messages keep their
+file and line.
+
+When the Host refuses a change, stop watch with Ctrl+C, then run:
 
 ```bash
 ./lyracore dev down
@@ -1073,9 +1081,7 @@ For a local Module definition change, stop watch with Ctrl+C, then run:
 ```
 
 Normal `dev up` attempts the standard SpacetimeDB migration without Development reload. If that
-publish is refused, perform the required manual migration before returning to watch. Package changes
-that publish a new Module definition require the same procedure. Package changes that keep the
-definition can use the normal apply workflow.
+publish is refused too, perform the required manual migration before returning to watch.
 
 One watcher can hold `.lyracore/dev-watch.lock` per checkout. Ctrl+C stops the watcher and its
 foreground build or publish. The Native Host runs in a separate process group and stays running.
