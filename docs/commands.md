@@ -1317,10 +1317,11 @@ Host. Spawn edits go live through the Module's operator reducers. The command ru
 foreground; close the window or press Ctrl+C to stop it.
 
 `.lyracore-editor-rev` in this checkout holds the Meld commit to run, one 40-character lowercase hex
-SHA. The first run for a commit fetches it over anonymous HTTPS and builds it with `wails build`
-into `.lyracore/editor/<rev>/`. That build takes a few minutes and needs `git`, `go`, `bun` and
-`wails`. The CLI looks for `wails` on PATH, then in `$HOME/go/bin`. Later runs reuse the build. An
-interrupted build leaves nothing that counts as installed.
+SHA. The first run for a commit fetches it over anonymous HTTPS and builds it with Meld's Makefile
+(`make build`, or `make build-darwin` on macOS) into `.lyracore/editor/<rev>/`. That build takes a
+few minutes and needs `git`, `make`, `go` and `bun`; on Linux it also needs the GTK 3 and
+WebKitGTK 4.1 development packages. Later runs reuse the build. An interrupted build leaves nothing
+that counts as installed.
 
 The Native Host must be running, so start it with `lyracore dev up` first. Meld reads four
 variables:
