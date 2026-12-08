@@ -9,21 +9,18 @@ use std::path::{Path, PathBuf};
 
 const MELD_REPOSITORY: &str = "https://github.com/LyraCoreProject/Meld.git";
 
-#[cfg(target_os = "macos")]
-const MELD_BINARY: &str = "build/bin/Meld.app/Contents/MacOS/Meld";
-#[cfg(not(target_os = "macos"))]
 const MELD_BINARY: &str = "build/bin/Meld";
 
+/// Meld's Makefile target that builds the frontend and the program into `MELD_BINARY`.
 #[cfg(target_os = "macos")]
-const WAILS_BUILD_TAGS: &[&str] = &[];
+const MAKE_TARGET: &str = "build-darwin";
 #[cfg(not(target_os = "macos"))]
-const WAILS_BUILD_TAGS: &[&str] = &["-tags", "webkit2_41"];
+const MAKE_TARGET: &str = "build";
 
 pub fn run(
     project: &ProjectLayout,
     runner: &dyn ProcessRunner,
     inspector: &dyn ProcessInspector,
-    home: Option<&Path>,
 ) -> Result<()> {
     let rev = read_pin(project)?;
     if !project.has_native_host() {
@@ -43,7 +40,7 @@ pub fn run(
 
     let install = project.editor_install(&rev);
     if !install.join(MELD_BINARY).is_file() {
-        build(runner, &rev, &install, home)?;
+        build(runner, &rev, &install)?;
     }
 
     let token_file = project.token_file();
@@ -97,20 +94,20 @@ fn wow_client_folder(project: &ProjectLayout) -> Result<Option<PathBuf>> {
 
 /// Builds in a sibling `.partial` folder and renames it into place, so an interrupted build is
 /// never mistaken for an installed one.
-fn build(runner: &dyn ProcessRunner, rev: &str, install: &Path, home: Option<&Path>) -> Result<()> {
-    let wails = require_prerequisites(runner, home)?;
+fn build(runner: &dyn ProcessRunner, rev: &str, install: &Path) -> Result<()> {
+    require_prerequisites(runner)?;
     println!("preparing Meld (first run, this takes a few minutes)...");
     let staging = install.with_extension("partial");
     if staging.exists() {
         std::fs::remove_dir_all(&staging)?;
     }
     std::fs::create_dir_all(&staging)?;
-    let built = fetch_and_build(runner, rev, &staging, &wails).and_then(|()| {
+    let built = fetch_and_build(runner, rev, &staging).and_then(|()| {
         if staging.join(MELD_BINARY).is_file() {
             Ok(())
         } else {
             Err(Error::Process(format!(
-                "`wails build` reported success but left no {MELD_BINARY}"
+                "`make {MAKE_TARGET}` reported success but left no {MELD_BINARY}"
             )))
         }
     });
@@ -125,12 +122,7 @@ fn build(runner: &dyn ProcessRunner, rev: &str, install: &Path, home: Option<&Pa
     Ok(())
 }
 
-fn fetch_and_build(
-    runner: &dyn ProcessRunner,
-    rev: &str,
-    staging: &Path,
-    wails: &str,
-) -> Result<()> {
+fn fetch_and_build(runner: &dyn ProcessRunner, rev: &str, staging: &Path) -> Result<()> {
     let git = |command: CommandSpec| -> Result<()> {
         runner
             .run_and_wait(&command.cwd(staging).env("GIT_TERMINAL_PROMPT", "0"))
@@ -155,24 +147,20 @@ fn fetch_and_build(
         .arg("--detach")
         .arg("FETCH_HEAD"))?;
 
-    let mut build = CommandSpec::new(wails).cwd(staging).arg("build");
-    for arg in WAILS_BUILD_TAGS {
-        build = build.arg(*arg);
-    }
+    let build = CommandSpec::new("make").cwd(staging).arg(MAKE_TARGET);
     runner
         .run_streaming(&build)
         .map_err(|error| Error::Process(format!("building Meld failed: {error}")))
 }
 
-/// Returns the `wails` program to run: `wails` on PATH, else `$HOME/go/bin/wails`.
-fn require_prerequisites(runner: &dyn ProcessRunner, home: Option<&Path>) -> Result<String> {
-    let answers = |program: &str, arg: &str| {
-        runner
-            .run_capturing_stderr(&CommandSpec::new(program).arg(arg))
-            .is_ok()
-    };
+fn require_prerequisites(runner: &dyn ProcessRunner) -> Result<()> {
     for (program, arg, hint) in [
         ("git", "--version", "install Git with your package manager"),
+        (
+            "make",
+            "--version",
+            "install make with your package manager",
+        ),
         ("go", "version", "install Go from https://go.dev/dl/"),
         (
             "bun",
@@ -180,24 +168,16 @@ fn require_prerequisites(runner: &dyn ProcessRunner, home: Option<&Path>) -> Res
             "install Bun with `curl -fsSL https://bun.sh/install | bash`",
         ),
     ] {
-        if !answers(program, arg) {
+        if runner
+            .run_capturing_stderr(&CommandSpec::new(program).arg(arg))
+            .is_err()
+        {
             return Err(Error::PrerequisiteMissing(format!(
                 "`{program}` is needed to build Meld; {hint}"
             )));
         }
     }
-    let mut candidates = vec!["wails".to_string()];
-    candidates.extend(home.map(|home| home.join("go/bin/wails").to_string_lossy().into_owned()));
-    candidates
-        .into_iter()
-        .find(|wails| answers(wails, "version"))
-        .ok_or_else(|| {
-            Error::PrerequisiteMissing(
-                "`wails` is needed to build Meld; install it with \
-                 `go install github.com/wailsapp/wails/v2/cmd/wails@latest`"
-                    .into(),
-            )
-        })
+    Ok(())
 }
 
 #[cfg(test)]
@@ -257,12 +237,7 @@ mod tests {
         }
 
         fn run(&self) -> Result<()> {
-            run(
-                &self.project,
-                &self.stack.runner(),
-                &self.stack.inspector(),
-                None,
-            )
+            run(&self.project, &self.stack.runner(), &self.stack.inspector())
         }
 
         fn install(&self) -> PathBuf {
@@ -284,14 +259,6 @@ mod tests {
                     _ => None,
                 })
                 .expect("Meld was launched")
-        }
-    }
-
-    fn tags() -> &'static str {
-        if cfg!(target_os = "macos") {
-            ""
-        } else {
-            " -tags webkit2_41"
         }
     }
 
@@ -328,7 +295,7 @@ mod tests {
         let fixture = Fixture::new();
         let stack = FakeStack::new();
 
-        let error = run(&fixture.project, &stack.runner(), &stack.inspector(), None)
+        let error = run(&fixture.project, &stack.runner(), &stack.inspector())
             .unwrap_err()
             .to_string();
 
@@ -353,8 +320,8 @@ mod tests {
         for (needle, named) in [
             ("git --version", "`git`"),
             ("go version", "`go`"),
+            ("make --version", "`make`"),
             ("bun --version", "`bun`"),
-            ("wails version", "`wails`"),
         ] {
             let mut fixture = Fixture::new();
             fixture.stack = fixture.stack.clone().fail_on(needle, "not found");
@@ -371,35 +338,6 @@ mod tests {
                 "{needle}"
             );
         }
-    }
-
-    #[test]
-    fn wails_under_the_go_bin_folder_is_used_when_it_is_not_on_path() {
-        let mut fixture = Fixture::new();
-        let home = fixture.tmp.path().join("home");
-        fixture.stack =
-            fixture
-                .stack
-                .clone()
-                .fail_until("wails version", "not found", "go/bin/wails");
-
-        run(
-            &fixture.project,
-            &fixture.stack.runner(),
-            &fixture.stack.inspector(),
-            Some(&home),
-        )
-        .unwrap();
-
-        let wails = home.join("go/bin/wails").to_string_lossy().into_owned();
-        assert!(
-            fixture
-                .stack
-                .rendered()
-                .contains(&format!("{wails} build{}", tags())),
-            "{:?}",
-            fixture.stack.rendered()
-        );
     }
 
     #[test]
@@ -422,7 +360,7 @@ mod tests {
                     "git fetch --quiet --depth 1 -- https://github.com/LyraCoreProject/Meld.git {REV}"
                 ),
                 "git checkout --detach FETCH_HEAD",
-                &format!("wails build{}", tags()),
+                &format!("make {MAKE_TARGET}"),
                 &fixture.install().join(MELD_BINARY).to_string_lossy(),
             ]
         );
@@ -460,10 +398,7 @@ mod tests {
     #[test]
     fn a_failed_build_leaves_nothing_that_looks_installed() {
         let mut fixture = Fixture::new();
-        fixture.stack = fixture
-            .stack
-            .clone()
-            .fail_on("wails build", "compile error");
+        fixture.stack = fixture.stack.clone().fail_on("make build", "compile error");
 
         let error = fixture.run().unwrap_err().to_string();
 
