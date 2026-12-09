@@ -281,6 +281,33 @@ fn refusal(attrs: &[syn::Attribute], sig: &syn::Signature, block: &syn::Block) -
     None
 }
 
+/// Why a function the base does not have cannot be compiled into the patch, when it cannot.
+/// Nothing of the base calls it, so it may be generic or inlined.
+fn added_refusal(function: &syn::ItemFn) -> Option<String> {
+    // A reducer is part of what the Module declares, which a patch cannot change.
+    const KEPT: [&str; 9] = [
+        "doc", "allow", "expect", "warn", "deny", "must_use", "cold", "cfg", "inline",
+    ];
+    if let Some(attr) = function
+        .attrs
+        .iter()
+        .find(|attr| !KEPT.iter().any(|name| is(attr, name)))
+    {
+        return Some(format!("the attribute {}", text(attr)));
+    }
+    if function.sig.abi.is_some() || function.sig.variadic.is_some() {
+        return Some("an extern function".into());
+    }
+    // Each instance of the Module loads the patch anew, so the static would not last.
+    if word(
+        function.block.to_token_stream(),
+        &["static", "thread_local", "lazy_static"],
+    ) {
+        return Some("a static inside the body".into());
+    }
+    None
+}
+
 fn method_refusal(own: &syn::ItemImpl, method: &syn::ImplItemFn) -> Option<String> {
     if typed(&own.generics) || own.unsafety.is_some() || method.defaultness.is_some() {
         return Some("a generic or unsafe impl".into());
@@ -334,6 +361,9 @@ struct Patched<'a> {
     sig: &'a syn::Signature,
     block: &'a syn::Block,
     own: Option<&'a syn::ItemImpl>,
+    /// The base has no such function: the patch holds it under its own name, and it replaces
+    /// nothing.
+    added: bool,
 }
 
 struct Writer<'a> {
@@ -478,7 +508,41 @@ impl<'a> Writer<'a> {
                 })
                 .collect()
         };
-        let (base, new) = (live(base), live(new));
+        let (base, mut new) = (live(base), live(new));
+        // A function the base does not have is compiled into the patch. Only changed functions
+        // of this file can call it: a call from another file finds no such function in the base,
+        // and the whole Module is built.
+        let known: Vec<&syn::Ident> = base
+            .iter()
+            .filter_map(|item| match item {
+                syn::Item::Fn(function) => Some(&function.sig.ident),
+                _ => None,
+            })
+            .collect();
+        let mut refused = None;
+        new.retain(|item| match item {
+            syn::Item::Fn(function) if !known.contains(&&function.sig.ident) => {
+                if let Some(why) = added_refusal(function) {
+                    refused.get_or_insert(format!(
+                        "the new function {} has {why}",
+                        function.sig.ident
+                    ));
+                }
+                self.functions.push(Patched {
+                    attrs: &function.attrs,
+                    vis: &function.vis,
+                    sig: &function.sig,
+                    block: &function.block,
+                    own: None,
+                    added: true,
+                });
+                false
+            }
+            _ => true,
+        });
+        if let Some(why) = refused {
+            return Err(why);
+        }
         if base.len() != new.len() {
             return Err("an item was added or removed".into());
         }
@@ -503,6 +567,7 @@ impl<'a> Writer<'a> {
                         sig: &new.sig,
                         block: &new.block,
                         own: None,
+                        added: false,
                     });
                 }
                 (syn::Item::Impl(base), syn::Item::Impl(new)) => self.methods(base, new)?,
@@ -513,6 +578,9 @@ impl<'a> Writer<'a> {
                 }
             }
         }
+        // Each function is written on the line it has in the file.
+        self.functions
+            .sort_by_key(|function| function.sig.fn_token.span.start().line);
         Ok(())
     }
 
@@ -550,6 +618,7 @@ impl<'a> Writer<'a> {
                         sig: &method.sig,
                         block: &method.block,
                         own: Some(new),
+                        added: false,
                     });
                 }
                 (base, new) => {
@@ -580,6 +649,15 @@ impl<'a> Writer<'a> {
                 _ => continue,
             };
             if test_only(attrs) {
+                continue;
+            }
+            // The patch defines a new function itself.
+            if matches!(item, syn::Item::Fn(_))
+                && self
+                    .functions
+                    .iter()
+                    .any(|function| function.added && function.sig.ident == *ident)
+            {
                 continue;
             }
             let (name, cfg) = (ident.to_string(), cfgs(attrs));
@@ -757,11 +835,13 @@ impl<'a> Writer<'a> {
                 None => name += &format!("<{lifetimes}>"),
             }
         }
-        edits.push(Edit {
-            start: name_start,
-            end: name_end,
-            text: name,
-        });
+        if !function.added {
+            edits.push(Edit {
+                start: name_start,
+                end: name_end,
+                text: name,
+            });
+        }
         if !inside.is_empty() {
             let open = self
                 .offsets
@@ -786,8 +866,11 @@ impl<'a> Writer<'a> {
         // A method is compiled only when its impl is.
         let cfgs =
             function.own.map(|own| cfgs(&own.attrs)).unwrap_or_default() + &cfgs(function.attrs);
-        let pair =
-            format!("{cfgs}[crate::P({old} as *const ()), crate::P(__hot_{index} as *const ())], ");
+        let pair = if function.added {
+            String::new()
+        } else {
+            format!("{cfgs}[crate::P({old} as *const ()), crate::P(__hot_{index} as *const ())], ")
+        };
         Ok((format!("{cfgs}#[allow(clippy::all)] {body}"), pair))
     }
 
@@ -857,14 +940,27 @@ pub fn delta(
     if let Err(why) = writer.items(&base.items, &file.items) {
         return Outcome::Rebuild(why);
     }
-    if writer.functions.is_empty() {
+    // A new function takes its name from every import of the file. Functions of the base that
+    // used the name keep what they called, so only a whole build is right.
+    if let Some(taken) = writer.functions.iter().find(|function| {
+        function.added && word(base.to_token_stream(), &[&function.sig.ident.to_string()])
+    }) {
+        return Outcome::Rebuild(format!(
+            "the new function {} has a name the file used before",
+            taken.sig.ident
+        ));
+    }
+    // A new function replaces none, and nothing calls it until a function of the base changes.
+    let functions = writer
+        .functions
+        .iter()
+        .filter(|function| !function.added)
+        .count();
+    if functions == 0 {
         return Outcome::Unchanged;
     }
     match writer.write(&file, name, lookup) {
-        Ok(text) => Outcome::Patch {
-            text,
-            functions: writer.functions.len(),
-        },
+        Ok(text) => Outcome::Patch { text, functions },
         Err(why) => Outcome::Rebuild(why),
     }
 }
@@ -993,9 +1089,85 @@ mod tests {
             "the signature of a changed"
         );
         assert_eq!(
-            why(base, &format!("{base}fn b() {{}}\n")),
+            why(base, &format!("{base}struct B;\n")),
             "an item was added or removed"
         );
+        assert_eq!(
+            why(base, &base.replace("fn a(", "fn b(")),
+            "an item was added or removed"
+        );
+    }
+
+    #[test]
+    fn a_new_function_is_part_of_the_patch_under_its_own_name() {
+        let base = "// Swings.\npub fn a(x: u32) -> u32 {\n    x\n}\n";
+        let new = "// Swings.\npub fn a(x: u32) -> u32 {\n    twice::<u32>(x)\n}\n\n#[inline]\nfn twice<T: Copy + std::ops::Add<Output = T>>(x: T) -> T {\n    x + x\n}\n";
+        let Outcome::Patch { text, functions } = run(base, new) else {
+            panic!("no patch");
+        };
+        // The new function replaces none, so it has no pair.
+        assert_eq!(functions, 1);
+        assert_eq!(text.matches("crate::P(").count(), 2, "{text}");
+        assert!(has(&text, "fn twice<T: Copy"), "{text}");
+        assert!(
+            has(&text, "use ::lyracore_module::combat::swing::a;"),
+            "{text}"
+        );
+        assert!(!has(&text, "swing::twice"), "{text}");
+        // Each function stays on the line it has in the file.
+        let line = |part: &str| text.lines().position(|line| line.contains(part));
+        assert_eq!(line("twice::<u32>(x)"), Some(2), "{text}");
+        assert_eq!(line("x + x"), Some(7), "{text}");
+    }
+
+    #[test]
+    fn a_new_function_nothing_calls_yet_is_no_change() {
+        let base = "pub fn a(x: u32) -> u32 { x }\n";
+        assert!(matches!(
+            run(base, &format!("{base}fn b() {{}}\n")),
+            Outcome::Unchanged
+        ));
+    }
+
+    #[test]
+    fn a_new_function_with_a_name_the_file_used_before_rebuilds() {
+        // `c` calls the `clamp` of the import in the base, and the new one in a whole build.
+        let base = "use crate::util::*;\npub fn a(x: u32) -> u32 { clamp(x) }\npub fn c(x: u32) -> u32 { clamp(x) }\n";
+        let added = "fn clamp(x: u32) -> u32 { x + 1 }\n";
+        let why_is = "the new function clamp has a name the file used before";
+        assert_eq!(why(base, &format!("{base}{added}")), why_is);
+        assert_eq!(
+            why(
+                base,
+                &format!(
+                    "{}{added}",
+                    base.replace(
+                        "a(x: u32) -> u32 { clamp(x) }",
+                        "a(x: u32) -> u32 { clamp(x) + 1 }"
+                    )
+                )
+            ),
+            why_is
+        );
+    }
+
+    #[test]
+    fn a_new_function_the_patch_cannot_hold_rebuilds() {
+        let base = "pub fn a(x: u32) -> u32 { x }\n";
+        for (added, part) in [
+            (
+                "#[reducer]\npub fn b() {}\n",
+                "the new function b has the attribute",
+            ),
+            (
+                "fn b() -> u32 { static N: u32 = 1; N }\n",
+                "a static inside the body",
+            ),
+            ("extern \"C\" fn b() {}\n", "an extern function"),
+        ] {
+            let new = format!("{}{added}", base.replace("{ x }", "{ x + 1 }"));
+            assert!(why(base, &new).contains(part), "{added}");
+        }
     }
 
     #[test]
