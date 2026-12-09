@@ -1049,7 +1049,9 @@ Watch polls Rust source and Cargo manifests in the Module and its resolved local
 It also watches enabled Package Rust source, `build_support` inputs, the Runtime Script
 `events.json`, Cargo configuration and Rust toolchain files. It ignores build output, hidden
 inventories and dependency caches. Package symlinks work; canonical paths prevent directory cycles
-and aliases into build output from entering the watched inputs.
+and aliases into build output from entering the watched inputs. Watch reads the dependency list
+again when a watched manifest or Cargo configuration file changes. Restart it after a change to
+Cargo configuration outside the watched directories.
 
 Watch polls every 50 ms, debounces edits for 100 ms and runs one build and publish at a time. A source change observed
 during compilation discards that candidate and builds the latest source after it settles. A change
@@ -1064,8 +1066,10 @@ outcome can be unknown; inspect `dev logs` before assuming which Module is activ
 compatibility check and transaction checks remain authoritative.
 
 Watch reads the Module's column list before and after each publish. When it differs, watch calls
-`debug_repair_after_publish`, as `dev up` does, so new tables are seeded and new schedules armed.
-A reload that changes no table calls no repair or provisioning reducer.
+`debug_repair_after_publish`, as `dev up` does, so a new table is seeded and its schedule armed.
+If that call fails, the next reload makes it again. A reload that changes no table calls no repair
+or provisioning reducer, so an edit to seed data or to a schedule's interval takes effect at the
+next `dev up`.
 
 The development WASM is linked without function names, which halves what the Host reads and
 stores on each reload. A WASM backtrace then shows function indices. Panic messages keep their

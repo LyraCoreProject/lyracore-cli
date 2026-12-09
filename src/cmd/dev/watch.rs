@@ -23,6 +23,8 @@ struct Reload {
     roots: Vec<PathBuf>,
     seen: Seen,
     manifests: Option<blake3::Hash>,
+    /// A publish changed a table and the repair has not succeeded since.
+    repair_due: bool,
 }
 
 impl DevManager {
@@ -164,14 +166,12 @@ fn tables(http: &dyn HttpClient, credential: &Credential) -> Result<blake3::Hash
     Ok(blake3::hash(rows.concat().as_bytes()))
 }
 
-/// Publishes the built Module. A publish that changes a table also runs the repairs `dev up` runs,
-/// which seed new tables and arm new schedules.
+/// Publishes the built Module. True when the publish changed a table.
 fn publish_module(
     project: &ProjectLayout,
-    runner: &dyn ProcessRunner,
     inspector: &dyn ProcessInspector,
     http: &dyn HttpClient,
-) -> Result<()> {
+) -> Result<bool> {
     publish::require_native_host(project, inspector, &ProjectLayout::stdb_uri())?;
     let state = RuntimeState::load(&project.state_file())?;
     if !state.native_hot_reload {
@@ -189,24 +189,25 @@ fn publish_module(
     // A new Realm has no Module before this publish, and `watch` initializes it afterwards.
     let before = tables(http, &credential).ok();
     http.publish_module(&url, credential.token(), &wasm)?;
-    if before.is_some() && tables(http, &credential).ok() != before {
-        println!("The Module's tables changed. Repairing stored state...");
-        call_as_operator(
-            project,
-            runner,
-            http,
-            &credential,
-            ProjectLayout::DATABASE,
-            "debug_repair_after_publish",
-            &[],
-        )
-        .map_err(|error| {
-            Error::Process(format!(
-                "{error}\nThe new Module is installed, but `debug_repair_after_publish` failed."
-            ))
-        })?;
-    }
-    Ok(())
+    Ok(before.is_some() && tables(http, &credential).ok() != before)
+}
+
+/// Runs the repairs `dev up` runs, which seed a new table and arm its schedule.
+fn repair(
+    project: &ProjectLayout,
+    runner: &dyn ProcessRunner,
+    http: &dyn HttpClient,
+) -> Result<()> {
+    call_as_operator(
+        project,
+        runner,
+        http,
+        &crate::token::native_owner(project)?,
+        ProjectLayout::DATABASE,
+        "debug_repair_after_publish",
+        &[],
+    )
+    .map(|_| ())
 }
 
 impl Reload {
@@ -215,6 +216,7 @@ impl Reload {
             roots: source_roots(project),
             seen: Seen::new(),
             manifests: None,
+            repair_due: false,
         };
         reload.refresh_roots(project, runner)?;
         reload.manifests = Some(manifests(&reload.snapshot(project)?));
@@ -262,10 +264,19 @@ impl Reload {
         )))?;
         println!("Publishing development Module to the local Native Host...");
         let publish = Instant::now();
-        publish_module(project, runner, inspector, http).map_err(|error| Error::Process(format!(
+        self.repair_due |= publish_module(project, inspector, http).map_err(|error| Error::Process(format!(
             "{error}\nPublish failed. A refused Module leaves the previous one installed. docs/development-reload.md in this Core checkout lists what a reload cannot change. Build {:.2}s, publish {:.2}s, total {:.2}s.",
             build_time.as_secs_f64(), publish.elapsed().as_secs_f64(), total.elapsed().as_secs_f64()
         )))?;
+        if self.repair_due {
+            println!("The Module's tables changed. Repairing stored state...");
+            repair(project, runner, http).map_err(|error| {
+                Error::Process(format!(
+                    "{error}\nThe new Module is installed, but `debug_repair_after_publish` failed. The next reload runs it again."
+                ))
+            })?;
+            self.repair_due = false;
+        }
         println!(
             "Module updated. Build {:.2}s, publish {:.2}s, total {:.2}s.",
             build_time.as_secs_f64(),
@@ -843,13 +854,7 @@ mod tests {
         );
         assert!(build.removes_env("RUSTFLAGS"));
         fixture.artifact(b"module").unwrap();
-        publish_module(
-            project,
-            &fixture.stack.runner(),
-            &fixture.stack.inspector(),
-            &fixture.http,
-        )
-        .unwrap();
+        publish_module(project, &fixture.stack.inspector(), &fixture.http).unwrap();
         let requests = fixture.http.requests();
         let publish = requests
             .iter()
@@ -863,13 +868,7 @@ mod tests {
         );
         let record = fixture.dev.state.spacetime.clone().unwrap();
         fixture.stack.runner().terminate(record.pid).unwrap();
-        assert!(publish_module(
-            project,
-            &fixture.stack.runner(),
-            &fixture.stack.inspector(),
-            &fixture.http
-        )
-        .is_err());
+        assert!(publish_module(project, &fixture.stack.inspector(), &fixture.http).is_err());
         assert_eq!(fixture.publish_count(), 1);
     }
 
@@ -881,24 +880,17 @@ mod tests {
         let config = fixture.project().native_cli_config();
         let original = fs::read(&config).unwrap();
         fs::write(&config, "spacetimedb_token = \"other publisher\"").unwrap();
-        assert!(publish_module(
-            fixture.project(),
-            &fixture.stack.runner(),
-            &fixture.stack.inspector(),
-            &fixture.http
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("disagree"));
+        assert!(
+            publish_module(fixture.project(), &fixture.stack.inspector(), &fixture.http)
+                .unwrap_err()
+                .to_string()
+                .contains("disagree")
+        );
         fs::write(&config, original).unwrap();
         fs::remove_file(fixture.project().token_file()).unwrap();
-        assert!(publish_module(
-            fixture.project(),
-            &fixture.stack.runner(),
-            &fixture.stack.inspector(),
-            &fixture.http
-        )
-        .is_err());
+        assert!(
+            publish_module(fixture.project(), &fixture.stack.inspector(), &fixture.http).is_err()
+        );
         assert_eq!(fixture.publish_count(), 0);
     }
 
@@ -917,13 +909,7 @@ mod tests {
             )
             .unwrap());
         fixture.artifact(b"manual wasm").unwrap();
-        publish_module(
-            fixture.project(),
-            &fixture.stack.runner(),
-            &fixture.stack.inspector(),
-            &fixture.http,
-        )
-        .unwrap();
+        publish_module(fixture.project(), &fixture.stack.inspector(), &fixture.http).unwrap();
         assert!(reload
             .update(
                 fixture.project(),
@@ -1178,32 +1164,40 @@ mod tests {
         };
         let mut reload = Reload::new(fixture.project(), &fixture.stack.runner()).unwrap();
         let compiler = fixture.compiler(|| fixture.artifact(b"wasm"));
-        let mut update = |http: &FakeHttp| {
-            reload
-                .update(
-                    fixture.project(),
-                    &compiler,
-                    &fixture.stack.inspector(),
-                    http,
-                )
-                .unwrap()
-        };
+        let inspector = fixture.stack.inspector();
+        let unchanged = [columns("[1,0],[1,1]", 7), columns("[1,1],[1,0]", 9)];
+        let added = [columns("[1,0]", 7), columns("[1,0],[2,0]", 7)];
 
-        let same = FakeHttp::answering(
-            "/sql",
-            &[&columns("[1,0],[1,1]", 7), &columns("[1,1],[1,0]", 9)],
-        );
-        update(&same);
-        assert_eq!(repairs(&same), 0);
+        let http = FakeHttp::answering("/sql", &unchanged);
+        reload
+            .update(fixture.project(), &compiler, &inspector, &http)
+            .unwrap();
+        assert_eq!(repairs(&http), 0);
 
-        let added =
-            FakeHttp::answering("/sql", &[&columns("[1,0]", 7), &columns("[1,0],[2,0]", 7)]);
-        update(&added);
-        assert_eq!(repairs(&added), 1);
+        let http = FakeHttp::answering("/sql", &added);
+        reload
+            .update(fixture.project(), &compiler, &inspector, &http)
+            .unwrap();
+        assert_eq!(repairs(&http), 1);
         assert_eq!(
-            added.requests().last().unwrap().bearer.as_deref(),
+            http.requests().last().unwrap().bearer.as_deref(),
             Some(crate::proc::fake::FAKE_TOKEN)
         );
+
+        // A repair that failed is still owed after a reload that changes no table.
+        let http = FakeHttp::refusing("/call/", "operator only").answer("/sql", &added);
+        let error = reload
+            .update(fixture.project(), &compiler, &inspector, &http)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("next reload runs it again"),
+            "{error}"
+        );
+        let http = FakeHttp::answering("/sql", &unchanged);
+        reload
+            .update(fixture.project(), &compiler, &inspector, &http)
+            .unwrap();
+        assert_eq!(repairs(&http), 1);
     }
 
     #[test]

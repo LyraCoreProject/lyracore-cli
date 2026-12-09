@@ -201,11 +201,15 @@ pub mod fake {
         }
 
         /// A node that answers the requests whose URL contains `needle` with `replies`, in order.
-        pub fn answering(needle: &str, replies: &[&str]) -> Self {
-            let replies = replies.iter().map(|reply| reply.to_string()).collect();
+        pub fn answering(needle: &str, replies: &[String]) -> Self {
+            Self::default().answer(needle, replies)
+        }
+
+        /// This node, answering the requests whose URL contains `needle` with `replies`, in order.
+        pub fn answer(self, needle: &str, replies: &[String]) -> Self {
             Self {
-                answers: Arc::new(Mutex::new((needle.to_string(), replies))),
-                ..Self::default()
+                answers: Arc::new(Mutex::new((needle.to_string(), replies.to_vec().into()))),
+                ..self
             }
         }
 
