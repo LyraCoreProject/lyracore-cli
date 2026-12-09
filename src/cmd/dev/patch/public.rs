@@ -58,7 +58,11 @@ pub fn apply(source: &str, mut edits: Vec<Edit>) -> String {
 /// Names every module can use without importing them. A glob import outranks these, so an item
 /// with one of these names stays closed: opened, it would change what the name means wherever
 /// its module is glob-imported.
-const AMBIENT: [&str; 64] = [
+const AMBIENT: [&str; 68] = [
+    "size_of",
+    "size_of_val",
+    "align_of",
+    "align_of_val",
     "Option",
     "Some",
     "None",

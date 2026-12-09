@@ -1049,8 +1049,9 @@ function bodies as a patch:
 
 1. It writes the changed functions to a second crate that depends on the base, each on the line
    it has in your file, and compiles that crate alone.
-2. It links the base and the patch crate, with the base's functions and data at the addresses
-   they had before.
+2. It links the base and the patch crate so that the base's functions and data keep the
+   addresses they had. When a patch moves them anyway, the reload is still correct; the Native
+   Host compiles more, and the next build is a whole one.
 3. In the linked WASM it replaces the body of each old function with a call to the new one.
 
 The Native Host then finds every other function in its compile cache. Watch prints
@@ -1066,7 +1067,8 @@ These build whole:
 - a change inside a generic function, a function that returns `impl Trait`, a `const`, `async` or
   `extern` function, or a function with an attribute other than `doc`, `cfg`, `reducer`,
   `must_use`, `cold` and the lint attributes;
-- a change inside a generic or `unsafe` impl, a `Drop` impl, or a body that declares a `static`;
+- a change inside a generic or `unsafe` impl, a `Drop` impl, a body that declares a `static`, or
+  a method body that contains an `impl` or names an associated type as `Self::Name`;
 - a change in a file behind a `cfg`, such as `module/src/debug/`, and any change outside
   `module/src`;
 - more than 256 changed functions;
@@ -1082,6 +1084,11 @@ things follow:
 
 - The development build does not report a use of a private item from outside its module. Normal
   builds, tests and CI still do.
+- A call can resolve differently. Where a type has a private inherent method or field, and code
+  in another module calls a trait method or a `Deref` target's field of the same name on it, the
+  development build calls the inherent one. The Module has no such case today.
+- A patched function logs under the target `lyracore_hot::…`, because `module_path!()` names the
+  patch crate. File and line are the ones in your source.
 - If the copy fails to compile where your source would not, run `lyracore dev watch --whole`.
   It builds the Module as one crate from your own files on every edit.
 

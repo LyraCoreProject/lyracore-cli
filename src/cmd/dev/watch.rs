@@ -323,6 +323,9 @@ impl Reload {
             "{error}\nPublish failed. A refused Module leaves the previous one installed. docs/development-reload.md in this Core checkout lists what a reload cannot change. Build {:.2}s, publish {:.2}s, total {:.2}s.",
             build_time.as_secs_f64(), publish.elapsed().as_secs_f64(), total.elapsed().as_secs_f64()
         )))?;
+        if let Ok(patcher) = self.patcher.as_mut() {
+            patcher.published();
+        }
         if self.repair_due {
             println!("The Module's tables changed. Repairing stored state...");
             repair(project, runner, http).map_err(|error| {

@@ -123,7 +123,7 @@ fn rewrite(stream: TokenStream, scope: &Scope, edits: &mut Vec<Edit>) -> Result<
                         edits.push(Edit {
                             start,
                             end,
-                            text: "this".into(),
+                            text: "__self".into(),
                         });
                     }
                 } else if ident == "Self" {
@@ -211,9 +211,32 @@ fn cfgs(attrs: &[syn::Attribute]) -> String {
 }
 
 fn word(stream: TokenStream, words: &[&str]) -> bool {
-    stream.into_iter().any(|token| match token {
-        TokenTree::Ident(ident) => words.iter().any(|word| ident == word),
-        TokenTree::Group(group) => word(group.stream(), words),
+    // `'static` is a lifetime, not the keyword.
+    let mut lifetime = false;
+    stream.into_iter().any(|token| {
+        let named = std::mem::take(&mut lifetime);
+        match token {
+            TokenTree::Ident(ident) => !named && words.iter().any(|word| ident == word),
+            TokenTree::Group(group) => word(group.stream(), words),
+            TokenTree::Punct(punct) => {
+                lifetime = punct.as_char() == '\'';
+                false
+            }
+            TokenTree::Literal(_) => false,
+        }
+    })
+}
+
+/// Whether `stream` names one of `names` as `Self::Name`.
+fn through_self(stream: TokenStream, names: &[&syn::Ident]) -> bool {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    tokens.iter().enumerate().any(|(at, token)| match token {
+        TokenTree::Group(group) => through_self(group.stream(), names),
+        TokenTree::Ident(ident) => {
+            ident == "Self"
+                && colons(&tokens, at + 1)
+                && matches!(tokens.get(at + 3), Some(TokenTree::Ident(next)) if names.contains(&next))
+        }
         _ => false,
     })
 }
@@ -276,6 +299,31 @@ fn method_refusal(own: &syn::ItemImpl, method: &syn::ImplItemFn) -> Option<Strin
     if matches!(method.sig.inputs.first(), Some(syn::FnArg::Receiver(receiver)) if receiver.colon_token.is_some())
     {
         return Some("a typed self".into());
+    }
+    // The patch writes `self` and `Self` as the impl's own type, which is wrong inside an item
+    // that has a `Self` of its own.
+    if word(method.block.to_token_stream(), &["impl", "trait"]) {
+        return Some("an impl or trait inside the body".into());
+    }
+    // The receiver's name in the patch.
+    if word(method.block.to_token_stream(), &["__self"]) {
+        return Some("the name __self inside the body".into());
+    }
+    // `Type::Item` does not say which trait's `Item`.
+    let types: Vec<&syn::Ident> = own
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            syn::ImplItem::Type(item) => Some(&item.ident),
+            _ => None,
+        })
+        .collect();
+    let written = [method.sig.to_token_stream(), method.block.to_token_stream()];
+    if written
+        .into_iter()
+        .any(|stream| through_self(stream, &types))
+    {
+        return Some("an associated type named through Self".into());
     }
     refusal(&method.attrs, &method.sig, &method.block)
 }
@@ -682,10 +730,10 @@ impl<'a> Writer<'a> {
                     } else {
                         ""
                     };
-                    format!("this: &{lifetime}{mutable}{own}")
+                    format!("__self: &{lifetime}{mutable}{own}")
                 }
-                None if receiver.mutability.is_some() => format!("mut this: {own}"),
-                None => format!("this: {own}"),
+                None if receiver.mutability.is_some() => format!("mut __self: {own}"),
+                None => format!("__self: {own}"),
             };
             edits.push(Edit {
                 start: from,
@@ -908,11 +956,11 @@ mod tests {
         assert!(
             has(
                 &text,
-                "pub fn __hot_0<'a, '__s>(this: &'__s Hit :: < 'a >) -> &'__s u32 {"
+                "pub fn __hot_0<'a, '__s>(__self: &'__s Hit :: < 'a >) -> &'__s u32 {"
             ),
             "{text}"
         );
-        assert!(has(&text, "Hit :: < 'a >::recheck(this.of)"), "{text}");
+        assert!(has(&text, "Hit :: < 'a >::recheck(__self.of)"), "{text}");
         assert!(
             has(
                 &text,
@@ -990,5 +1038,39 @@ mod tests {
             "pub fn a() -> u8 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {}\n}\n";
         let new = "/// Says more.\npub fn a() -> u8 { 1 } // same\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert!(true); }\n    #[test]\n    fn u() {}\n}\n";
         assert!(matches!(run(base, new), Outcome::Unchanged));
+    }
+
+    #[test]
+    fn a_name_the_body_binds_is_not_taken_for_the_receiver() {
+        let base = "pub struct Unit { hp: u32 }\nimpl Unit {\n    pub fn total(&self, other: &Unit) -> u32 {\n        let this = other;\n        self.hp + this.hp\n    }\n}\n";
+        let text = patch(
+            base,
+            &base.replace("self.hp + this.hp", "self.hp + this.hp + 1"),
+        );
+        assert!(
+            has(&text, "let this = other; __self.hp + this.hp + 1"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_method_body_with_a_self_of_its_own_rebuilds() {
+        let nested = "pub struct Foo;\npub struct Bar(u8);\nimpl Foo {\n    pub fn make(&self) -> u8 {\n        impl Bar { fn mk() -> Self { Bar(2) } }\n        Bar::mk().0\n    }\n}\n";
+        assert!(
+            why(nested, &nested.replace("Bar::mk().0", "Bar::mk().0 + 1"))
+                .contains("an impl or trait inside the body")
+        );
+        let item = "pub struct Foo;\nimpl Iterator for Foo {\n    type Item = u8;\n    fn next(&mut self) -> Option<Self::Item> {\n        None\n    }\n}\n";
+        assert!(why(item, &item.replace("None", "Some(1)"))
+            .contains("an associated type named through Self"));
+    }
+
+    #[test]
+    fn a_static_lifetime_is_not_a_static() {
+        let base = "pub fn name(short: bool) -> &'static str {\n    let long: &'static str = \"long\";\n    if short { \"s\" } else { long }\n}\n";
+        assert!(matches!(
+            run(base, &base.replace("\"s\"", "\"short\"")),
+            Outcome::Patch { .. }
+        ));
     }
 }

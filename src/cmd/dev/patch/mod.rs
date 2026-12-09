@@ -156,8 +156,12 @@ pub(super) struct Patcher {
     mirrored: HashMap<PathBuf, blake3::Hash>,
     macros: Option<blake3::Hash>,
     padded: bool,
-    /// The patch crate the installed artifact was built from.
-    built: Option<blake3::Hash>,
+    /// Counts whole builds: a patch means something only on the base it was built for.
+    generation: u64,
+    /// The base and patch crate of the artifact the last build left.
+    candidate: Option<(u64, blake3::Hash)>,
+    /// The base and patch crate of the Module the Native Host runs.
+    installed: Option<(u64, blake3::Hash)>,
 }
 
 fn write(path: &Path, content: &[u8]) -> std::io::Result<()> {
@@ -303,7 +307,9 @@ impl Patcher {
             mirrored: HashMap::new(),
             macros: None,
             padded: false,
-            built: None,
+            generation: 0,
+            candidate: None,
+            installed: None,
         })
     }
 
@@ -423,8 +429,10 @@ impl Patcher {
         Ok(())
     }
 
-    /// Brings the public copy of the Module source up to date and reads the crate's shape.
-    fn sync(&mut self, project: &ProjectLayout, snapshot: &Snapshot) -> Result<Tree> {
+    /// Brings the public copy of the Module source up to date and reads the crate's shape. Also
+    /// says whether a file was saved again after `snapshot` was taken.
+    fn sync(&mut self, project: &ProjectLayout, snapshot: &Snapshot) -> Result<(Tree, bool)> {
+        let mut torn = false;
         fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
             for entry in fs::read_dir(dir)? {
                 let path = entry?.path();
@@ -483,6 +491,10 @@ impl Patcher {
                 continue;
             }
             let bytes = fs::read(file)?;
+            let read = blake3::hash(&bytes);
+            // A save between the snapshot and this read: the copy would not be the source the
+            // base is recorded as built from.
+            torn |= read != current[file];
             let rust = file.extension().is_some_and(|extension| extension == "rs");
             let public = rust
                 .then(|| String::from_utf8(bytes.clone()).ok())
@@ -493,7 +505,7 @@ impl Patcher {
                 &target,
                 public.as_ref().map_or(&bytes, |text| text.as_bytes()),
             )?;
-            self.mirrored.insert(file.clone(), current[file]);
+            self.mirrored.insert(file.clone(), read);
         }
         // The Module's build script reads every file under `src`.
         let mut copies = Vec::new();
@@ -504,7 +516,7 @@ impl Patcher {
             }
         }
         self.mirrored.retain(|file, _| current.contains_key(file));
-        Ok(tree)
+        Ok((tree, torn))
     }
 
     /// Decides how the Module at `snapshot` is built.
@@ -541,9 +553,9 @@ impl Patcher {
             let Some(relative) = path.strip_prefix(&real).ok().filter(|_| rust) else {
                 return Plan::Whole(format!("{} changed", shown(path)));
             };
-            // A file no module names is not part of the Module.
+            // No `mod` the watcher followed names this file; something else may include it.
             let Some(unit) = base.tree.files.get(path) else {
-                continue;
+                return Plan::Whole(format!("{} is in no module the watcher read", shown(path)));
             };
             if unit.test_only {
                 continue;
@@ -704,15 +716,34 @@ impl Patcher {
         snapshot: &Snapshot,
     ) -> Result<()> {
         self.base = None;
-        self.built = None;
+        self.candidate = None;
+        self.generation += 1;
         self.why = "the last whole build did not finish".into();
         self.generate(project, packages)?;
-        let tree = self.sync(project, snapshot)?;
+        let mut tries = 0;
+        let tree = loop {
+            let (tree, torn) = self.sync(project, snapshot)?;
+            if !torn {
+                break tree;
+            }
+            tries += 1;
+            if tries == 3 {
+                return Err(Error::Process(
+                    "the Module source kept changing while it was copied".into(),
+                ));
+            }
+        };
         self.hot(&[])?;
+        // A WASM this cannot read is not a mistake in the Module.
+        let unread = |why: String| {
+            Error::Process(format!(
+                "{why}. `lyracore dev watch --whole` builds without patches."
+            ))
+        };
         let layout = loop {
             runner.run_streaming(&self.cargo(project)?)?;
             let bytes = self.linked(project)?;
-            let module = wasm::Module::parse(&bytes).map_err(Error::Process)?;
+            let module = wasm::Module::parse(&bytes).map_err(unread)?;
             let layout = module.layout();
             let slack = match layout[..] {
                 [(start, len), (next, _), ..] => next.saturating_sub(start + len),
@@ -723,10 +754,7 @@ impl Patcher {
                 self.generate(project, packages)?;
                 continue;
             }
-            fs::write(
-                wasm_path(project),
-                module.patched(&[]).map_err(Error::Process)?,
-            )?;
+            fs::write(wasm_path(project), module.patched(&[]).map_err(unread)?)?;
             break layout.iter().skip(1).map(|(start, _)| *start).collect();
         };
         self.base = Some(Base {
@@ -734,7 +762,7 @@ impl Patcher {
             tree,
             layout,
         });
-        self.built = Some(digest(&[]));
+        self.candidate = Some((self.generation, digest(&[])));
         Ok(())
     }
 
@@ -752,12 +780,13 @@ impl Patcher {
         }
         if let Plan::Patch { files, functions } = plan {
             let digest = digest(&files);
-            if self.built == Some(digest) {
+            let wanted = (self.generation, digest);
+            if self.installed == Some(wanted) {
                 return Ok(Built::Same);
             }
             match self.patch(project, runner, &files, functions) {
                 Ok(fits) => {
-                    self.built = Some(digest);
+                    self.candidate = Some(wanted);
                     if !fits {
                         // Correct, but the Native Host compiles every function that reads moved data.
                         self.base = None;
@@ -774,6 +803,11 @@ impl Patcher {
         }
         self.whole(project, runner, packages, snapshot)?;
         Ok(Built::Whole)
+    }
+
+    /// Records that the Native Host runs the artifact of the last build.
+    pub(super) fn published(&mut self) {
+        self.installed = self.candidate.take();
     }
 
     /// Forgets the base after a build that source edits overtook: its copy of the source may
