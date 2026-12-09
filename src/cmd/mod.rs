@@ -45,7 +45,10 @@ pub enum Command {
         bind: ClientBind,
         topology: Topology,
     },
-    DevWatch,
+    /// `whole` builds the whole Module on every change.
+    DevWatch {
+        whole: bool,
+    },
     DevStatus,
     DevLogs {
         component: Option<Component>,
@@ -191,8 +194,9 @@ impl Command {
             }
 
             ["dev", "up", rest @ ..] => parse_dev_up(rest),
-            ["dev", "watch"] => Ok(Command::DevWatch),
-            ["dev", "watch", ..] => Err(Error::Usage("usage: lyracore dev watch".into())),
+            ["dev", "watch"] => Ok(Command::DevWatch { whole: false }),
+            ["dev", "watch", "--whole"] => Ok(Command::DevWatch { whole: true }),
+            ["dev", "watch", ..] => Err(Error::Usage("usage: lyracore dev watch [--whole]".into())),
             ["dev", "status"] => Ok(Command::DevStatus),
             ["dev", "check"] => Ok(Command::DevCheck),
             ["dev", "smoke", account, character] if !account.trim().is_empty() && !character.trim().is_empty() && !account.starts_with('-') && !character.starts_with('-') => Ok(Command::DevSmoke {
@@ -977,7 +981,14 @@ mod tests {
                 topology: Topology::Sharded,
             }
         );
-        assert_eq!(parse("dev watch").unwrap(), Command::DevWatch);
+        assert_eq!(
+            parse("dev watch").unwrap(),
+            Command::DevWatch { whole: false }
+        );
+        assert_eq!(
+            parse("dev watch --whole").unwrap(),
+            Command::DevWatch { whole: true }
+        );
         assert_eq!(parse("dev status").unwrap(), Command::DevStatus);
         assert_eq!(parse("dev check").unwrap(), Command::DevCheck);
         assert_eq!(
