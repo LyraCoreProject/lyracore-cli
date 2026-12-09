@@ -1049,14 +1049,31 @@ function bodies as a patch:
 
 1. It writes the changed functions to a second crate that depends on the base, each on the line
    it has in your file, and compiles that crate alone.
-2. It links the base and the patch crate so that the base's functions and data keep the
-   addresses they had. When a patch moves them anyway, the reload is still correct; the Native
-   Host compiles more, and the next build is a whole one.
-3. In the linked WASM it replaces the body of each old function with a call to the new one.
+2. It lays the compiled functions out as a patch: a small WASM that imports the memory, the
+   function table and the stack pointer of the installed Module. Where each function and static
+   of the base is comes from the symbol table of the last whole build, so the linker does not
+   run.
+3. It sends the patch to the publish address. The Native Host loads it into every instance of
+   the installed Module, which stays installed: nothing is published, and no table is touched.
 
-The Native Host then finds every other function in its compile cache. Watch prints
-`Building N changed function(s)...` for such a build, and `Module updated with N function(s)
-patched`. Patches add up: N counts every function that differs from the last whole build.
+For this the whole build is changed after it links. Every function of the Module crate that an
+edit can replace starts by reading its redirect word, and calls the function in that table slot
+when the word is set. A patch sets the words of the functions it replaces. Every function is in
+the function table, so a patch can call any of them.
+
+Watch prints `Building N changed function(s)...` for such a build, and `Module updated with N
+function(s) patched`. Each patch is built against the last whole build and replaces the one
+before it: N counts every function that differs from that build.
+
+Step 2 falls back to the linker when a changed function needs something the base does not
+hold, for example a function of a dependency that nothing called before. That link takes about
+a second longer. When the Native Host refuses a patch, watch publishes the whole Module with the
+same functions replaced.
+
+A patch runs no `__update__` and no `debug_repair_after_publish`, since the Module's tables
+are the ones installed. The Host holds a patch in memory. A whole publish ends it, and watch
+publishes a whole build when it starts. A Host that restarts under a running watch runs the last
+whole build until the next save.
 
 Any other edit builds the whole Module again and names the reason, for example
 `Building development Module (module/src/chat.rs: the signature of addon_payload changed)...`.
