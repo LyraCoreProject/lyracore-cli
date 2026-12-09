@@ -12,6 +12,7 @@
 
 mod delta;
 pub mod link;
+mod mini;
 mod public;
 mod tree;
 mod wasm;
@@ -27,7 +28,9 @@ type Snapshot = BTreeMap<PathBuf, blake3::Hash>;
 
 const HOT_DIR: &str = "__hot";
 const TOP_DIR: &str = "__top";
-const PREFIX: &[u8] = b"__lyra_hot_";
+const PREFIX: &str = "__lyra_hot_";
+/// The crate whose functions a patch replaces.
+const OWNER: &str = "lyracore_module";
 /// The environment variable that tells this binary it runs as rustc's linker, and where the
 /// toolchain's linker is.
 pub const LINKER: &str = "LYRACORE_LINK_LLD";
@@ -94,6 +97,8 @@ struct Base {
     tree: Tree,
     /// Where the data sections after the first start.
     layout: Vec<u32>,
+    /// What a patch may rely on in the linked WASM.
+    wasm: wasm::Base,
 }
 
 /// Why the changed functions were not built as a patch.
@@ -162,6 +167,10 @@ pub(super) struct Patcher {
     candidate: Option<(u64, blake3::Hash)>,
     /// The base and patch crate of the Module the Native Host runs.
     installed: Option<(u64, blake3::Hash)>,
+    /// The last build as a patch for the running Module, when it can be sent as one.
+    live: Option<Vec<u8>>,
+    /// Whether the last patch was built without the linker, so that no linked Module holds it.
+    unlinked: bool,
 }
 
 fn write(path: &Path, content: &[u8]) -> std::io::Result<()> {
@@ -310,6 +319,8 @@ impl Patcher {
             generation: 0,
             candidate: None,
             installed: None,
+            live: None,
+            unlinked: false,
         })
     }
 
@@ -583,7 +594,7 @@ impl Patcher {
                     ));
                 }
             };
-            let name = format!("{}{}", String::from_utf8_lossy(PREFIX), files.len());
+            let name = format!("{PREFIX}{}", files.len());
             match delta::delta(&old, &new, &unit.module, &name, &lookup, &base.tree.macros) {
                 delta::Outcome::Unchanged => {}
                 delta::Outcome::Rebuild(why) => {
@@ -606,19 +617,20 @@ impl Patcher {
         Plan::Patch { files, functions }
     }
 
-    fn cargo(&self, project: &ProjectLayout) -> Result<CommandSpec> {
+    /// The build of the patch crate alone, or with `link` of the whole Module around it.
+    fn cargo(&self, project: &ProjectLayout, link: bool) -> Result<CommandSpec> {
         let exe = std::env::current_exe()?;
         // Messages and panics then name the files the developer edits.
         let flag = toml(&format!(
             "--remap-path-prefix={HOT_DIR}/src/patch={}/src",
             ProjectLayout::MODULE_DIR
         ));
-        Ok(preflight::module_command(project, "cargo")
+        let command = preflight::module_command(project, "cargo")
             .cwd(&self.source)
             .arg("rustc")
             .arg("--lib")
             .arg("-p")
-            .arg("lyracore-top")
+            .arg(if link { "lyracore-top" } else { "lyracore-hot" })
             .arg("--target")
             .arg("wasm32-unknown-unknown")
             .arg("--profile")
@@ -626,15 +638,23 @@ impl Patcher {
             .arg(ProjectLayout::DEPLOY_FEATURES)
             .arg("--config")
             .arg(format!("target.wasm32-unknown-unknown.rustflags=[{flag}]"))
+            .env("CARGO_TARGET_DIR", target_dir(project).to_string_lossy());
+        if !link {
+            return Ok(command);
+        }
+        Ok(command
             .arg("--")
             .arg("-Clink-arg=--strip-all")
+            // The symbol table says where each function and static of the base is: which
+            // functions are the Module's own, and what a patch built without the linker
+            // refers to. `wasm.rs` drops it.
+            .arg("-Clink-arg=--emit-relocs")
             // Each newly patched function adds entries to the function table. A table with no
             // maximum keeps its size out of the code that calls through it, so the Native Host
             // does not compile those callers again.
             .arg("-Clink-arg=--growable-table")
             .arg(format!("-Clinker={}", exe.display()))
             .arg("-Clinker-flavor=wasm-ld")
-            .env("CARGO_TARGET_DIR", target_dir(project).to_string_lossy())
             .env(LINKER, self.lld.to_string_lossy()))
     }
 
@@ -661,22 +681,16 @@ impl Patcher {
 
     /// Builds the patch crate alone. `Err` says why the whole Module must be built instead.
     fn patch(
-        &self,
+        &mut self,
         project: &ProjectLayout,
         runner: &dyn ProcessRunner,
         files: &[(PathBuf, String)],
         functions: usize,
     ) -> std::result::Result<bool, Refused> {
-        let base = self
-            .base
-            .as_ref()
-            .ok_or_else(|| Refused::Patch("there is no base".into()))?;
-        let run = || -> Result<Vec<u8>> {
-            self.hot(files)?;
-            runner.run_and_wait(&self.cargo(project)?)?;
-            self.linked(project)
-        };
-        let bytes = run().map_err(|error| match error {
+        if self.base.is_none() {
+            return Err(Refused::Patch("there is no base".into()));
+        }
+        let refused = |error: Error| match error {
             Error::SubprocessFailed { message, .. } if mistake(&message) => {
                 Refused::Mistake(messages(&message).to_owned())
             }
@@ -689,10 +703,32 @@ impl Patcher {
                         .to_owned(),
                 )
             }
-        })?;
-        let patched = || -> std::result::Result<bool, String> {
+        };
+        let base = self.base.as_ref().expect("checked above");
+        let compiled = || -> Result<Vec<u8>> {
+            self.hot(files)?;
+            runner.run_and_wait(&self.cargo(project, false)?)?;
+            Ok(fs::read(target_dir(project).join(
+                "wasm32-unknown-unknown/dev-reload/liblyracore_hot.rlib",
+            ))?)
+        };
+        let library = compiled().map_err(refused)?;
+        // The linker reads the whole base again, which takes longer than the compile did.
+        if let Ok((live, count)) = mini::link(&library, &base.wasm, PREFIX) {
+            if count == functions {
+                self.live = Some(live);
+                self.unlinked = true;
+                return Ok(true);
+            }
+        }
+        let linked = || -> Result<Vec<u8>> {
+            runner.run_and_wait(&self.cargo(project, true)?)?;
+            self.linked(project)
+        };
+        let bytes = linked().map_err(refused)?;
+        let patched = || -> std::result::Result<(bool, Option<Vec<u8>>), String> {
             let module = wasm::Module::parse(&bytes)?;
-            let pairs = module.pairs(PREFIX)?;
+            let pairs = module.pairs(PREFIX.as_bytes())?;
             if pairs.len() != functions {
                 return Err(format!(
                     "{} of {functions} functions were compiled",
@@ -705,11 +741,45 @@ impl Patcher {
                 .skip(1)
                 .map(|(start, _)| *start)
                 .eq(base.layout.iter().copied());
-            fs::write(wasm_path(project), module.patched(&pairs)?)
-                .map_err(|error| error.to_string())?;
-            Ok(fits)
+            // What a patch cannot hold, the whole Module still can.
+            let live = module.patch(&base.wasm, &pairs).ok();
+            if live.is_none() {
+                fs::write(wasm_path(project), module.whole(&base.wasm, &pairs)?)
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok((fits, live))
         };
-        patched().map_err(Refused::Patch)
+        let (fits, live) = patched().map_err(Refused::Patch)?;
+        self.live = live;
+        self.unlinked = false;
+        Ok(fits)
+    }
+
+    /// The last build as a patch for the Module the Native Host runs, when it was built as one.
+    pub(super) fn live(&mut self) -> Option<Vec<u8>> {
+        self.live.take()
+    }
+
+    /// Leaves the whole Module of the last build at the artifact path, after the Native Host
+    /// refused it as a patch.
+    pub(super) fn unpatched(
+        &mut self,
+        project: &ProjectLayout,
+        runner: &dyn ProcessRunner,
+    ) -> Result<()> {
+        if std::mem::take(&mut self.unlinked) {
+            runner.run_and_wait(&self.cargo(project, true)?)?;
+        }
+        let whole = || -> std::result::Result<Vec<u8>, String> {
+            let base = self.base.as_ref().ok_or("there is no base")?;
+            let bytes = self.linked(project).map_err(|error| error.to_string())?;
+            let module = wasm::Module::parse(&bytes)?;
+            module.whole(&base.wasm, &module.pairs(PREFIX.as_bytes())?)
+        };
+        Ok(fs::write(
+            wasm_path(project),
+            whole().map_err(Error::Process)?,
+        )?)
     }
 
     fn whole(
@@ -721,6 +791,8 @@ impl Patcher {
     ) -> Result<()> {
         self.base = None;
         self.candidate = None;
+        self.live = None;
+        self.unlinked = false;
         self.generation += 1;
         self.why = "the last whole build did not finish".into();
         self.generate(project, packages)?;
@@ -744,8 +816,8 @@ impl Patcher {
                 "{why}. `lyracore dev watch --whole` builds without patches."
             ))
         };
-        let layout = loop {
-            runner.run_streaming(&self.cargo(project)?)?;
+        let (layout, wasm) = loop {
+            runner.run_streaming(&self.cargo(project, true)?)?;
             let bytes = self.linked(project)?;
             let module = wasm::Module::parse(&bytes).map_err(unread)?;
             let layout = module.layout();
@@ -758,13 +830,21 @@ impl Patcher {
                 self.generate(project, packages)?;
                 continue;
             }
-            fs::write(wasm_path(project), module.patched(&[]).map_err(unread)?)?;
-            break layout.iter().skip(1).map(|(start, _)| *start).collect();
+            let base = module.base(OWNER).map_err(unread)?;
+            fs::write(
+                wasm_path(project),
+                module.whole(&base, &[]).map_err(unread)?,
+            )?;
+            break (
+                layout.iter().skip(1).map(|(start, _)| *start).collect(),
+                base,
+            );
         };
         self.base = Some(Base {
             snapshot: snapshot.clone(),
             tree,
             layout,
+            wasm,
         });
         self.candidate = Some((self.generation, digest(&[])));
         Ok(())
@@ -788,6 +868,7 @@ impl Patcher {
             if self.installed == Some(wanted) {
                 return Ok(Built::Same);
             }
+            self.live = None;
             match self.patch(project, runner, &files, functions) {
                 Ok(fits) => {
                     self.candidate = Some(wanted);
