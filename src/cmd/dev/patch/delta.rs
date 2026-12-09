@@ -940,6 +940,16 @@ pub fn delta(
     if let Err(why) = writer.items(&base.items, &file.items) {
         return Outcome::Rebuild(why);
     }
+    // A new function takes its name from every import of the file. Functions of the base that
+    // used the name keep what they called, so only a whole build is right.
+    if let Some(taken) = writer.functions.iter().find(|function| {
+        function.added && word(base.to_token_stream(), &[&function.sig.ident.to_string()])
+    }) {
+        return Outcome::Rebuild(format!(
+            "the new function {} has a name the file used before",
+            taken.sig.ident
+        ));
+    }
     // A new function replaces none, and nothing calls it until a function of the base changes.
     let functions = writer
         .functions
@@ -1117,6 +1127,28 @@ mod tests {
             run(base, &format!("{base}fn b() {{}}\n")),
             Outcome::Unchanged
         ));
+    }
+
+    #[test]
+    fn a_new_function_with_a_name_the_file_used_before_rebuilds() {
+        // `c` calls the `clamp` of the import in the base, and the new one in a whole build.
+        let base = "use crate::util::*;\npub fn a(x: u32) -> u32 { clamp(x) }\npub fn c(x: u32) -> u32 { clamp(x) }\n";
+        let added = "fn clamp(x: u32) -> u32 { x + 1 }\n";
+        let why_is = "the new function clamp has a name the file used before";
+        assert_eq!(why(base, &format!("{base}{added}")), why_is);
+        assert_eq!(
+            why(
+                base,
+                &format!(
+                    "{}{added}",
+                    base.replace(
+                        "a(x: u32) -> u32 { clamp(x) }",
+                        "a(x: u32) -> u32 { clamp(x) + 1 }"
+                    )
+                )
+            ),
+            why_is
+        );
     }
 
     #[test]

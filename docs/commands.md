@@ -1068,6 +1068,8 @@ before it: N counts every function that differs from that build.
 A patch also holds a new free function, when the changed functions of the same file are the only
 ones that call it. The new function replaces none, so N does not count it. It can be generic. A
 call from another file builds whole: the base that file is compiled against has no such function.
+Watch does not see a file that imports the edited one with `*` and already used the name of the
+new function for something else. That file keeps its meaning until the next whole build.
 
 Step 2 falls back to the linker when a changed function needs something the base does not
 hold, for example a function of a dependency that nothing called before. That link takes about
@@ -1087,6 +1089,8 @@ These build whole:
   type, constant, static, macro or attribute;
 - a new function that is a reducer or `extern`, has an attribute other than `inline` and the ones
   below, or declares a `static` in its body;
+- a new function with a name the file used before: the functions that used the name would keep
+  what they called;
 - a new method;
 - a change inside a generic function, a function that returns `impl Trait`, a `const`, `async` or
   `extern` function, or a function with an attribute other than `doc`, `cfg`, `reducer`,
