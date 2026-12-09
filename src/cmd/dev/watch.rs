@@ -1,4 +1,5 @@
 use super::native::NativeMode;
+use super::patch::{Built, Patcher, Plan};
 use super::*;
 use crate::cmd::doctor::parse_version;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -25,6 +26,8 @@ struct Reload {
     manifests: Option<blake3::Hash>,
     /// A publish changed a table and the repair has not succeeded since.
     repair_due: bool,
+    /// Builds an edit to function bodies without rebuilding the Module. `Err` says why not.
+    patcher: std::result::Result<Patcher, String>,
 }
 
 impl DevManager {
@@ -33,6 +36,7 @@ impl DevManager {
         runner: &dyn ProcessRunner,
         inspector: &dyn ProcessInspector,
         http: &dyn HttpClient,
+        whole: bool,
     ) -> Result<()> {
         require_reload_checkout(&self.project, runner)?;
         self.project.ensure_dirs()?;
@@ -45,6 +49,11 @@ impl DevManager {
             NativeMode::HotReload,
         )?;
         let mut reload = Reload::new(&self.project, runner)?;
+        if whole {
+            reload.patcher = Err("--whole".into());
+        } else if let Err(why) = &reload.patcher {
+            println!("Every change will build the whole Module: {why}.");
+        }
         let mut observed = reload.snapshot(&self.project)?;
         let mut pending = true;
         let mut changed_at = Instant::now() - DEBOUNCE;
@@ -119,11 +128,11 @@ fn watcher_lock(project: &ProjectLayout) -> Result<File> {
     Ok(file)
 }
 
-fn target_dir(project: &ProjectLayout) -> PathBuf {
+pub(super) fn target_dir(project: &ProjectLayout) -> PathBuf {
     project.state_dir.join("dev-reload-target")
 }
 
-fn wasm_path(project: &ProjectLayout) -> PathBuf {
+pub(super) fn wasm_path(project: &ProjectLayout) -> PathBuf {
     target_dir(project).join("wasm32-unknown-unknown/dev-reload/lyracore_module.wasm")
 }
 
@@ -217,6 +226,7 @@ impl Reload {
             seen: Seen::new(),
             manifests: None,
             repair_due: false,
+            patcher: Patcher::prepare(project, runner),
         };
         reload.refresh_roots(project, runner)?;
         reload.manifests = Some(manifests(&reload.snapshot(project)?));
@@ -244,30 +254,78 @@ impl Reload {
             before = self.snapshot(project)?;
             self.manifests = Some(manifests(&before));
         }
-        println!("Building development Module...");
+        let plan = self
+            .patcher
+            .as_ref()
+            .ok()
+            .map(|patcher| patcher.plan(project, &before));
+        match &plan {
+            Some(Plan::Patch { functions: 0, .. }) => {
+                println!("Returning to the last whole build...")
+            }
+            Some(Plan::Patch { functions, .. }) => {
+                println!("Building {functions} changed function(s)...")
+            }
+            Some(Plan::Whole(why)) => println!("Building development Module ({why})..."),
+            Some(Plan::Broken(_)) => {}
+            None => println!("Building development Module..."),
+        }
         let build = Instant::now();
         let seen = self.seen.clone();
-        let (built, stale) = monitored_build(&project.root, &self.roots, before, seen, || {
-            runner.run_streaming(&build_command(project))
-        })?;
+        // The local packages the Module is built from.
+        let packages: Vec<PathBuf> = self
+            .roots
+            .iter()
+            .filter(|root| **root != project.root && root.join("Cargo.toml").is_file())
+            .cloned()
+            .collect();
+        let at = before.clone();
+        let patcher = &mut self.patcher;
+        let (built, stale) =
+            monitored_build(&project.root, &self.roots, before, seen, || {
+                match (patcher.as_mut(), plan) {
+                    (Ok(patcher), Some(plan)) => {
+                        patcher.build(project, runner, &packages, plan, &at)
+                    }
+                    _ => runner
+                        .run_streaming(&build_command(project))
+                        .map(|()| Built::Whole),
+                }
+            })?;
         let build_time = build.elapsed();
         if stale {
+            if let (Ok(patcher), Ok(built)) = (self.patcher.as_mut(), &built) {
+                patcher.discard(built);
+            }
             println!(
                 "Sources changed during build; discarding candidate. Build {:.2}s, publish 0.00s, total {:.2}s.",
                 build_time.as_secs_f64(), total.elapsed().as_secs_f64()
             );
             return Ok(false);
         }
-        built.map_err(|error| Error::Process(format!(
-            "{error}\nBuild failed; no Module was published. Build {:.2}s, publish 0.00s, total {:.2}s.",
+        let built = built.map_err(|error| Error::Process(format!(
+            "{}\nBuild failed; no Module was published. Build {:.2}s, publish 0.00s, total {:.2}s.",
+            // The compiler's own messages need no label in front.
+            match &error { Error::Process(messages) => messages.clone(), other => other.to_string() },
             build_time.as_secs_f64(), total.elapsed().as_secs_f64()
         )))?;
+        let patched = match built {
+            Built::Same => {
+                println!("The change is to no code the installed Module runs. Nothing to publish.");
+                return Ok(true);
+            }
+            Built::Patched(functions) => format!(" with {functions} function(s) patched"),
+            Built::Whole => String::new(),
+        };
         println!("Publishing development Module to the local Native Host...");
         let publish = Instant::now();
         self.repair_due |= publish_module(project, inspector, http).map_err(|error| Error::Process(format!(
             "{error}\nPublish failed. A refused Module leaves the previous one installed. docs/development-reload.md in this Core checkout lists what a reload cannot change. Build {:.2}s, publish {:.2}s, total {:.2}s.",
             build_time.as_secs_f64(), publish.elapsed().as_secs_f64(), total.elapsed().as_secs_f64()
         )))?;
+        if let Ok(patcher) = self.patcher.as_mut() {
+            patcher.published();
+        }
         if self.repair_due {
             println!("The Module's tables changed. Repairing stored state...");
             repair(project, runner, http).map_err(|error| {
@@ -278,7 +336,7 @@ impl Reload {
             self.repair_due = false;
         }
         println!(
-            "Module updated. Build {:.2}s, publish {:.2}s, total {:.2}s.",
+            "Module updated{patched}. Build {:.2}s, publish {:.2}s, total {:.2}s.",
             build_time.as_secs_f64(),
             publish.elapsed().as_secs_f64(),
             total.elapsed().as_secs_f64()
@@ -349,13 +407,13 @@ impl Reload {
     }
 }
 
-fn monitored_build(
+fn monitored_build<T>(
     project_root: &Path,
     roots: &[PathBuf],
     before: Snapshot,
     mut seen: Seen,
-    build: impl FnOnce() -> Result<()>,
-) -> Result<(Result<()>, bool)> {
+    build: impl FnOnce() -> Result<T>,
+) -> Result<(Result<T>, bool)> {
     std::thread::scope(|scope| {
         let (stop, receive) = mpsc::channel();
         let monitor = scope.spawn(move || -> Result<bool> {
@@ -771,6 +829,7 @@ mod tests {
                 &fixture.stack.runner(),
                 &fixture.stack.inspector(),
                 &FakeHttp::new(),
+                false,
             )
             .unwrap_err();
         assert!(error.to_string().contains("dev down"), "{error}");
@@ -792,6 +851,7 @@ mod tests {
                 &fixture.stack.runner(),
                 &fixture.stack.inspector(),
                 &FakeHttp::new(),
+                false,
             )
             .unwrap_err();
         assert!(error.to_string().contains("dev-reload.patch"));
@@ -807,7 +867,7 @@ mod tests {
             .with_stdout("spacetime --version", "spacetime 99.0.0");
         let error = fixture
             .dev
-            .watch(&stack.runner(), &stack.inspector(), &FakeHttp::new())
+            .watch(&stack.runner(), &stack.inspector(), &FakeHttp::new(), false)
             .unwrap_err();
         assert!(error.to_string().contains("requires spacetime"));
         assert!(fixture.dev.state.spacetime.is_none());

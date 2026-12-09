@@ -224,10 +224,13 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "libc",
+ "proc-macro2",
+ "quote",
  "rustix",
  "serde",
  "serde_json",
  "sha2",
+ "syn 2.0.119",
  "tempfile",
  "thiserror",
  "ureq",
