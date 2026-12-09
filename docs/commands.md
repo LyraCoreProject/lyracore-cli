@@ -1065,6 +1065,10 @@ Watch prints `Building N changed function(s)...` for such a build, and `Module u
 function(s) patched`. Each patch is built against the last whole build and replaces the one
 before it: N counts every function that differs from that build.
 
+A patch also holds a new free function, when the changed functions of the same file are the only
+ones that call it. The new function replaces none, so N does not count it. It can be generic. A
+call from another file builds whole: the base that file is compiled against has no such function.
+
 Step 2 falls back to the linker when a changed function needs something the base does not
 hold, for example a function of a dependency that nothing called before. That link takes about
 a second longer. When the Native Host refuses a patch, watch publishes the whole Module with the
@@ -1079,8 +1083,11 @@ Any other edit builds the whole Module again and names the reason, for example
 `Building development Module (module/src/chat.rs: the signature of addon_payload changed)...`.
 These build whole:
 
-- a new, removed or renamed item, and a change to a signature, type, constant, static, macro or
-  attribute;
+- a new item other than a free function, a removed or renamed item, and a change to a signature,
+  type, constant, static, macro or attribute;
+- a new function that is a reducer or `extern`, has an attribute other than `inline` and the ones
+  below, or declares a `static` in its body;
+- a new method;
 - a change inside a generic function, a function that returns `impl Trait`, a `const`, `async` or
   `extern` function, or a function with an attribute other than `doc`, `cfg`, `reducer`,
   `must_use`, `cold` and the lint attributes;
