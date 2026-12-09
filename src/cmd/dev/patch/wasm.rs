@@ -222,11 +222,10 @@ fn own(name: &[u8], owner: &str) -> bool {
         && !plain.contains("{closure")
 }
 
-/// An old function, the function that replaces it, and the table slot the linker gave that one.
+/// An old function and the table slot of the function that replaces it.
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub struct Pair {
     pub old: u32,
-    pub new: u32,
     pub slot: u32,
 }
 
@@ -263,6 +262,12 @@ impl Base {
         hasher.update(&self.pages.to_le_bytes());
         for function in &self.replaceable {
             hasher.update(&function.to_le_bytes());
+        }
+        // A patch reads the statics of the base and relies on what they hold.
+        for (start, bytes) in &self.data {
+            hasher.update(&start.to_le_bytes());
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
         }
         self.id = hasher.finalize();
     }
@@ -542,7 +547,7 @@ impl<'a> Module<'a> {
                 if self.kinds[old_at] != self.kinds[new_at] {
                     return Err("a patched function changed its WASM signature".into());
                 }
-                pairs.push(Pair { old, new, slot });
+                pairs.push(Pair { old, slot });
             }
         }
         Ok(pairs)
@@ -587,7 +592,7 @@ impl<'a> Module<'a> {
         if !(self.stack.starts_with(&[0x7f, 0x01, 0x41]) && self.stack.ends_with(&[0x0b])) {
             return Err("the first global is not the stack pointer".into());
         }
-        if self.table_least > SLOTS {
+        if self.table_least > OWN_SLOTS {
             return Err("the function table is too large".into());
         }
         let mut names = HashMap::new();
@@ -679,7 +684,7 @@ impl<'a> Module<'a> {
         if self.stack != base.stack || self.pages != base.pages || self.bounded {
             return Err("the memory of the base changed size".into());
         }
-        if self.table_least > SLOTS {
+        if self.table_least > OWN_SLOTS {
             return Err("the function table is too large".into());
         }
         if base
@@ -1135,14 +1140,7 @@ pub(super) mod tests {
             .unwrap();
         let linked = Module::parse(&next).unwrap();
         let pairs = linked.pairs(b"__lyra_hot_").unwrap();
-        assert_eq!(
-            pairs,
-            [Pair {
-                old: 1,
-                new: 2,
-                slot: 2
-            }]
-        );
+        assert_eq!(pairs, [Pair { old: 1, slot: 2 }]);
         let patch = linked.patch(&base, &pairs).unwrap();
         valid(&patch);
         // The call of `old` goes through its slot; the new function fills slot 2, and slot 3

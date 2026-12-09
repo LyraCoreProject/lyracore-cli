@@ -1071,8 +1071,9 @@ a second longer. When the Native Host refuses a patch, watch publishes the whole
 same functions replaced.
 
 A patch runs no `__update__` and no `debug_repair_after_publish`, since the Module's tables
-are the ones installed. The Host keeps the last patch on disk and loads it again when it
-restarts. A whole publish drops it.
+are the ones installed. The Host holds a patch in memory. A whole publish ends it, and watch
+publishes a whole build when it starts. A Host that restarts under a running watch runs the last
+whole build until the next save.
 
 Any other edit builds the whole Module again and names the reason, for example
 `Building development Module (module/src/chat.rs: the signature of addon_payload changed)...`.

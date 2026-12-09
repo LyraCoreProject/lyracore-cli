@@ -491,7 +491,10 @@ pub fn link(library: &[u8], base: &Base, prefix: &str) -> Result<(Vec<u8>, usize
         functions += object.bodies.len() as u32;
         let mut placed = Vec::new();
         for (segment, alignment) in object.segments.iter().zip(&object.alignments) {
-            let at = end.next_multiple_of(1 << alignment.min(&16));
+            if *alignment > 16 {
+                return Err("a static of the patch crate is aligned to more than a page".into());
+            }
+            let at = end.next_multiple_of(1 << alignment);
             end = at + segment.len() as u32;
             placed.push(at);
         }
@@ -599,11 +602,7 @@ pub fn link(library: &[u8], base: &Base, prefix: &str) -> Result<(Vec<u8>, usize
             if base.signature(old) != Some(signatures[new as usize]) {
                 return Err("a patched function changed its WASM signature".into());
             }
-            pairs.push(Pair {
-                old,
-                new: imported + new,
-                slot,
-            });
+            pairs.push(Pair { old, slot });
         }
     }
     let (redirects, words) = base.redirect(&pairs)?;
@@ -767,14 +766,14 @@ mod tests {
             list.extend(word.to_le_bytes());
         }
         assert!(holds(&patch, &list));
-        let (_, words) = base()
-            .redirect(&[Pair {
-                old: 1,
-                new: 1,
-                slot: OWN_SLOTS,
-            }])
-            .unwrap();
-        assert!(holds(&patch, &words));
+        let pair = Pair {
+            old: 1,
+            slot: OWN_SLOTS,
+        };
+        let (at, words) = base().redirect(&[pair]).unwrap();
+        let mut redirects = Vec::new();
+        data(at, &words, &mut redirects);
+        assert!(holds(&patch, &redirects));
     }
 
     #[test]

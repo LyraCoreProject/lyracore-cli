@@ -767,19 +767,28 @@ impl Patcher {
         project: &ProjectLayout,
         runner: &dyn ProcessRunner,
     ) -> Result<()> {
-        if std::mem::take(&mut self.unlinked) {
-            runner.run_and_wait(&self.cargo(project, true)?)?;
-        }
         let whole = || -> std::result::Result<Vec<u8>, String> {
+            if self.unlinked {
+                self.cargo(project, true)
+                    .and_then(|link| runner.run_and_wait(&link))
+                    .map_err(|error| error.to_string())?;
+            }
             let base = self.base.as_ref().ok_or("there is no base")?;
             let bytes = self.linked(project).map_err(|error| error.to_string())?;
             let module = wasm::Module::parse(&bytes)?;
             module.whole(&base.wasm, &module.pairs(PREFIX.as_bytes())?)
         };
-        Ok(fs::write(
-            wasm_path(project),
-            whole().map_err(Error::Process)?,
-        )?)
+        let whole = whole();
+        self.unlinked = false;
+        if whole.is_err() {
+            // The next build is a whole one, which needs neither the patch nor this link.
+            self.base = None;
+            self.why = "the Native Host refused the last patch".into();
+        }
+        let whole = whole.map_err(|why| {
+            Error::Process(format!("{why}\nThe next save builds the whole Module."))
+        })?;
+        Ok(fs::write(wasm_path(project), whole)?)
     }
 
     fn whole(
