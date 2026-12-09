@@ -175,11 +175,13 @@ fn tables(http: &dyn HttpClient, credential: &Credential) -> Result<blake3::Hash
     Ok(blake3::hash(rows.concat().as_bytes()))
 }
 
-/// Publishes the built Module. True when the publish changed a table.
+/// Publishes the built Module, or installs `patch` on the running one. True when the publish
+/// changed a table, which a patch cannot.
 fn publish_module(
     project: &ProjectLayout,
     inspector: &dyn ProcessInspector,
     http: &dyn HttpClient,
+    patch: Option<&[u8]>,
 ) -> Result<bool> {
     publish::require_native_host(project, inspector, &ProjectLayout::stdb_uri())?;
     let state = RuntimeState::load(&project.state_file())?;
@@ -189,12 +191,16 @@ fn publish_module(
         ));
     }
     let credential = crate::token::native_owner(project)?;
-    let wasm = fs::read(wasm_path(project))?;
     let url = format!(
         "{}/v1/database/{}?host_type=Wasm&clear=false&policy=Compatible",
         ProjectLayout::stdb_uri(),
         ProjectLayout::DATABASE
     );
+    if let Some(patch) = patch {
+        http.publish_module(&url, credential.token(), patch)?;
+        return Ok(false);
+    }
+    let wasm = fs::read(wasm_path(project))?;
     // A new Realm has no Module before this publish, and `watch` initializes it afterwards.
     let before = tables(http, &credential).ok();
     http.publish_module(&url, credential.token(), &wasm)?;
@@ -319,7 +325,26 @@ impl Reload {
         };
         println!("Publishing development Module to the local Native Host...");
         let publish = Instant::now();
-        self.repair_due |= publish_module(project, inspector, http).map_err(|error| Error::Process(format!(
+        // A patch reaches the Native Host only when the Module it was built for is installed.
+        let mut live = false;
+        if let Some(patch) = self.patcher.as_mut().ok().and_then(Patcher::live) {
+            match publish_module(project, inspector, http, Some(&patch)) {
+                Ok(_) => live = true,
+                Err(error) => {
+                    println!("The Native Host did not take the patch ({error}). Publishing the whole Module...");
+                    if let Ok(patcher) = self.patcher.as_mut() {
+                        patcher.unpatched(project, runner)?;
+                    }
+                }
+            }
+        }
+        // A patch declares the tables the installed Module has.
+        let changed = if live {
+            Ok(false)
+        } else {
+            publish_module(project, inspector, http, None)
+        };
+        self.repair_due |= changed.map_err(|error| Error::Process(format!(
             "{error}\nPublish failed. A refused Module leaves the previous one installed. docs/development-reload.md in this Core checkout lists what a reload cannot change. Build {:.2}s, publish {:.2}s, total {:.2}s.",
             build_time.as_secs_f64(), publish.elapsed().as_secs_f64(), total.elapsed().as_secs_f64()
         )))?;
@@ -914,7 +939,7 @@ mod tests {
         );
         assert!(build.removes_env("RUSTFLAGS"));
         fixture.artifact(b"module").unwrap();
-        publish_module(project, &fixture.stack.inspector(), &fixture.http).unwrap();
+        publish_module(project, &fixture.stack.inspector(), &fixture.http, None).unwrap();
         let requests = fixture.http.requests();
         let publish = requests
             .iter()
@@ -928,7 +953,7 @@ mod tests {
         );
         let record = fixture.dev.state.spacetime.clone().unwrap();
         fixture.stack.runner().terminate(record.pid).unwrap();
-        assert!(publish_module(project, &fixture.stack.inspector(), &fixture.http).is_err());
+        assert!(publish_module(project, &fixture.stack.inspector(), &fixture.http, None).is_err());
         assert_eq!(fixture.publish_count(), 1);
     }
 
@@ -940,17 +965,24 @@ mod tests {
         let config = fixture.project().native_cli_config();
         let original = fs::read(&config).unwrap();
         fs::write(&config, "spacetimedb_token = \"other publisher\"").unwrap();
-        assert!(
-            publish_module(fixture.project(), &fixture.stack.inspector(), &fixture.http)
-                .unwrap_err()
-                .to_string()
-                .contains("disagree")
-        );
+        assert!(publish_module(
+            fixture.project(),
+            &fixture.stack.inspector(),
+            &fixture.http,
+            None
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("disagree"));
         fs::write(&config, original).unwrap();
         fs::remove_file(fixture.project().token_file()).unwrap();
-        assert!(
-            publish_module(fixture.project(), &fixture.stack.inspector(), &fixture.http).is_err()
-        );
+        assert!(publish_module(
+            fixture.project(),
+            &fixture.stack.inspector(),
+            &fixture.http,
+            None
+        )
+        .is_err());
         assert_eq!(fixture.publish_count(), 0);
     }
 
@@ -969,7 +1001,13 @@ mod tests {
             )
             .unwrap());
         fixture.artifact(b"manual wasm").unwrap();
-        publish_module(fixture.project(), &fixture.stack.inspector(), &fixture.http).unwrap();
+        publish_module(
+            fixture.project(),
+            &fixture.stack.inspector(),
+            &fixture.http,
+            None,
+        )
+        .unwrap();
         assert!(reload
             .update(
                 fixture.project(),
