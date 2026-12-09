@@ -15,6 +15,8 @@ pub struct Decl {
 /// What one source file says about the shape of its crate.
 #[derive(Default)]
 pub struct Summary {
+    /// The `#![cfg]` attributes of the file.
+    cfgs: Vec<Cfg>,
     mods: Vec<Decl>,
     macros: Vec<String>,
 }
@@ -154,6 +156,7 @@ impl Summary {
     pub fn of(text: &str) -> Self {
         let mut summary = Summary::default();
         if let Ok(file) = syn::parse_file(text) {
+            summary.cfgs = cfgs(&file.attrs);
             summary.mods = decls(&file.items, &mut summary.macros);
         }
         summary
@@ -186,21 +189,47 @@ impl Tree {
         gated: bool,
         summary: &mut dyn FnMut(&Path) -> Option<&'a Summary>,
     ) {
-        // A file two modules name would have two module paths.
-        let Some(found) = summary(file).filter(|_| !self.files.contains_key(file)) else {
+        let Some(found) = summary(file) else {
             return;
         };
-        self.files.insert(
-            file.to_owned(),
-            Unit {
-                module: module.clone(),
-                test_only: test,
-                gated,
-            },
-        );
-        self.modules.insert(module.clone(), file.to_owned());
-        self.macros.extend(found.macros.iter().cloned());
-        self.decls(&found.mods, file, children, &module, test, gated, summary);
+        let (test, gated) = self.under(&found.cfgs, test, gated);
+        match self.files.get_mut(file) {
+            // A second module names the file. It is built when either module is, and it keeps
+            // the module path of the first. Its modules are read again only when that changes
+            // what is known of it, so a file that names itself ends the walk.
+            Some(known) => {
+                let (test, gated) = (test && known.test_only, gated || known.gated);
+                if (test, gated) == (known.test_only, known.gated) {
+                    return;
+                }
+                (known.test_only, known.gated) = (test, gated);
+                let module = known.module.clone();
+                self.decls(&found.mods, file, children, &module, test, gated, summary);
+            }
+            None => {
+                self.files.insert(
+                    file.to_owned(),
+                    Unit {
+                        module: module.clone(),
+                        test_only: test,
+                        gated,
+                    },
+                );
+                self.modules.insert(module.clone(), file.to_owned());
+                self.macros.extend(found.macros.iter().cloned());
+                self.decls(&found.mods, file, children, &module, test, gated, summary);
+            }
+        }
+    }
+
+    /// Whether what `cfgs` are on is left out of the build, or may be, given that for what is
+    /// around it.
+    fn under(&self, cfgs: &[Cfg], test: bool, gated: bool) -> (bool, bool) {
+        let holds: Vec<_> = cfgs.iter().map(|cfg| cfg.holds(&self.features)).collect();
+        (
+            test || holds.contains(&Some(false)),
+            gated || holds.contains(&None),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -215,13 +244,7 @@ impl Tree {
         summary: &mut dyn FnMut(&Path) -> Option<&'a Summary>,
     ) {
         for decl in mods {
-            let holds: Vec<_> = decl
-                .cfgs
-                .iter()
-                .map(|cfg| cfg.holds(&self.features))
-                .collect();
-            let test = test || holds.contains(&Some(false));
-            let gated = gated || holds.contains(&None);
+            let (test, gated) = self.under(&decl.cfgs, test, gated);
             let mut path = module.to_vec();
             path.push(decl.name.clone());
             match (&decl.inline, &decl.path) {
@@ -294,48 +317,85 @@ mod tests {
         assert_eq!(holds("any(test, feature = \"debug\")", &[]), Some(false));
     }
 
+    /// The tree of `files`, each a path under the crate and its text, built with `on`.
+    fn tree(files: &[(&str, &str)], on: &[&str]) -> (tempfile::TempDir, Tree) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut summaries = HashMap::new();
+        for (file, text) in files {
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            summaries.insert(path, Summary::of(text));
+        }
+        let lib = dir.path().join("lib.rs");
+        let tree = Tree::read(&lib, &features(on), &mut |file| summaries.get(file));
+        (dir, tree)
+    }
+
+    /// Whether the file is left out of the build, and whether only the compiler knows.
+    fn unit(dir: &tempfile::TempDir, tree: &Tree, file: &str) -> (bool, bool) {
+        let unit = &tree.files[&dir.path().join(file)];
+        (unit.test_only, unit.gated)
+    }
+
     #[test]
     fn a_file_under_a_feature_the_build_turns_on_is_an_ordinary_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let lib = dir.path().join("lib.rs");
-        let source = "#[cfg(feature = \"debug\")] mod debug;\n\
+        let lib = "#[cfg(feature = \"debug\")] mod debug;\n\
             #[cfg(feature = \"fixture\")] mod fixture;\n\
             #[cfg(test)] mod checks;\n\
             #[cfg(target_arch = \"wasm32\")] mod host;\n\
             mod plain;\n";
-        std::fs::write(&lib, source).unwrap();
-        std::fs::write(dir.path().join("debug.rs"), "mod inner;").unwrap();
-        for name in ["fixture", "checks", "host", "plain"] {
-            std::fs::write(dir.path().join(format!("{name}.rs")), "").unwrap();
-        }
-        std::fs::create_dir(dir.path().join("debug")).unwrap();
-        std::fs::write(dir.path().join("debug/inner.rs"), "").unwrap();
-        let mut summaries = HashMap::new();
-        for file in [
-            "lib.rs",
-            "debug.rs",
-            "fixture.rs",
-            "checks.rs",
-            "host.rs",
-            "plain.rs",
-            "debug/inner.rs",
-        ] {
-            let path = dir.path().join(file);
-            let summary = Summary::of(&std::fs::read_to_string(&path).unwrap());
-            summaries.insert(path, summary);
-        }
-        let tree = Tree::read(&lib, &features(&["debug"]), &mut |file| summaries.get(file));
-        let unit = |file: &str| {
-            let unit = &tree.files[&dir.path().join(file)];
-            (unit.test_only, unit.gated)
-        };
+        let files = [
+            ("lib.rs", lib),
+            ("debug.rs", "mod inner;"),
+            ("debug/inner.rs", ""),
+            ("fixture.rs", "mod inner;"),
+            ("fixture/inner.rs", ""),
+            ("checks.rs", ""),
+            ("host.rs", ""),
+            ("plain.rs", ""),
+        ];
+        let (dir, tree) = tree(&files, &["debug"]);
+        let unit = |file| unit(&dir, &tree, file);
         assert_eq!(unit("plain.rs"), (false, false));
         assert_eq!(unit("debug.rs"), (false, false));
         assert_eq!(unit("debug/inner.rs"), (false, false));
         // Not built: an edit there changes nothing the Module runs.
         assert_eq!(unit("fixture.rs"), (true, false));
+        assert_eq!(unit("fixture/inner.rs"), (true, false));
         assert_eq!(unit("checks.rs"), (true, false));
         // Only the compiler knows.
+        assert_eq!(unit("host.rs"), (false, true));
+    }
+
+    #[test]
+    fn a_file_two_modules_name_is_built_when_either_is() {
+        let lib = "#[cfg(not(feature = \"debug\"))] mod reducers;\n\
+            #[cfg(feature = \"debug\")] pub mod reducers;\n";
+        let files = [
+            ("lib.rs", lib),
+            ("reducers.rs", "mod inner;"),
+            ("reducers/inner.rs", ""),
+        ];
+        let (dir, tree) = tree(&files, &["debug"]);
+        assert_eq!(unit(&dir, &tree, "reducers.rs"), (false, false));
+        assert_eq!(unit(&dir, &tree, "reducers/inner.rs"), (false, false));
+    }
+
+    #[test]
+    fn a_cfg_at_the_top_of_a_file_gates_the_file() {
+        let files = [
+            ("lib.rs", "mod on;\nmod off;\nmod host;\n"),
+            ("on.rs", "#![cfg(feature = \"debug\")]\n"),
+            ("off.rs", "#![cfg(feature = \"fixture\")]\nmod inner;\n"),
+            ("off/inner.rs", ""),
+            ("host.rs", "#![cfg(target_arch = \"wasm32\")]\n"),
+        ];
+        let (dir, tree) = tree(&files, &["debug"]);
+        let unit = |file| unit(&dir, &tree, file);
+        assert_eq!(unit("on.rs"), (false, false));
+        assert_eq!(unit("off.rs"), (true, false));
+        assert_eq!(unit("off/inner.rs"), (true, false));
         assert_eq!(unit("host.rs"), (false, true));
     }
 }

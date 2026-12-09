@@ -211,37 +211,47 @@ fn sections(manifest: &str, wanted: impl Fn(&str) -> bool) -> String {
     out
 }
 
-/// The span of the array `key` is set to, from the key to the closing bracket.
-/// The features of the Module that a build with `wanted` turns on.
+/// The features of the Module that a build with `wanted` turns on. A name that may be one
+/// counts as one: a file wrongly taken as built costs a whole build, and one wrongly taken as
+/// left out would lose its edits.
 fn enabled(manifest: &str, wanted: &str) -> HashSet<String> {
     // Each feature and the quoted names in its list, which can span lines.
     let mut implied: Vec<(String, Vec<String>)> = Vec::new();
     for line in sections(manifest, |header| header == "[features]").lines() {
+        let line = line.split('#').next().unwrap_or_default();
+        let quoted = |c| c == '"' || c == '\'';
         let list = match line.split_once('=') {
-            Some((name, list)) if !name.contains('"') => {
-                implied.push((name.trim().to_owned(), Vec::new()));
+            Some((name, list)) => {
+                implied.push((name.trim().trim_matches(quoted).to_owned(), Vec::new()));
                 list
             }
-            _ => line,
+            None => line,
         };
         if let Some((_, names)) = implied.last_mut() {
-            names.extend(list.split('"').skip(1).step_by(2).map(str::to_owned));
+            names.extend(list.split(quoted).skip(1).step_by(2).map(str::to_owned));
         }
     }
     let mut on = HashSet::new();
     let mut next: Vec<String> = wanted.split(',').map(str::to_owned).collect();
     next.push("default".to_owned());
     while let Some(feature) = next.pop() {
-        let Some((_, names)) = implied.iter().find(|(name, _)| *name == feature) else {
+        if !on.insert(feature.clone()) {
             continue;
-        };
-        if on.insert(feature) {
-            next.extend(names.iter().cloned());
+        }
+        let names = implied.iter().find(|(name, _)| *name == feature);
+        for name in names.iter().flat_map(|(_, names)| names) {
+            // `dependency/feature` turns on the feature an optional dependency is, and
+            // `dep:dependency` does not.
+            if !name.starts_with("dep:") {
+                let name = name.split('/').next().unwrap_or_default();
+                next.push(name.trim_end_matches('?').to_owned());
+            }
         }
     }
     on
 }
 
+/// The span of the array `key` is set to, from the key to the closing bracket.
 fn array(manifest: &str, key: &str) -> Option<(usize, usize, usize)> {
     let mut at = 0;
     for line in manifest.split_inclusive('\n') {
@@ -986,17 +996,20 @@ mod tests {
 
     #[test]
     fn a_build_turns_on_the_features_it_names_and_those_they_list() {
-        let manifest = "[features]\ndefault = [\"base\"]\nbase = []\ndebug_reducers = []\nfixture = [\n  \"debug_reducers\",\n  \"dep:x\",\n]\nunused = []\n\n[dependencies]\nx = \"1\"\n";
+        let manifest = "[features]\nbase = []\ndebug_reducers = []\nfixture = [\n  # the reducers = \"too\"\n  'debug_reducers',\n  \"dep:x\",\n  \"serde/derive\",\n]\nunused = []\n\n[dependencies]\nx = \"1\"\n";
         let on = |wanted| {
             let mut on: Vec<_> = enabled(manifest, wanted).into_iter().collect();
             on.sort();
             on
         };
-        assert_eq!(on("debug_reducers"), ["base", "debug_reducers", "default"]);
+        assert_eq!(on("debug_reducers"), ["debug_reducers", "default"]);
+        // An optional dependency is a feature of its own name.
         assert_eq!(
             on("fixture"),
-            ["base", "debug_reducers", "default", "fixture"]
+            ["debug_reducers", "default", "fixture", "serde"]
         );
+        let defaults = "[features]\ndefault = [\"base\"]\nbase = []\n";
+        assert!(enabled(defaults, "debug_reducers").contains("base"));
     }
 
     #[test]
