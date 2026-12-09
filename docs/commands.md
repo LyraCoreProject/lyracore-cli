@@ -46,7 +46,7 @@ lyracore bindings [--check]
 lyracore preflight
 lyracore publish [DATABASE ...] [--skip-preflight] [--server URL]
 lyracore dev up [--single] [--lan IP]
-lyracore dev watch
+lyracore dev watch [--whole]
 lyracore dev status
 lyracore dev logs [spacetime|gateway] [--all]
 lyracore dev check
@@ -1012,12 +1012,15 @@ keeps its existing startup path and preserves Development reload when it reuses 
 `.lyracore/state.json` records this mode as `native_hot_reload`; older state defaults to false.
 
 The first watch build uses the development artifact, including on a fresh local Realm. It does
-not run the release preflight or build the Host for each edit. It runs this build from the Core
-root with `CARGO_TARGET_DIR=.lyracore/dev-reload-target`:
+not run the release preflight or build the Host for each edit. With `--whole` it runs this build
+from the Core root with `CARGO_TARGET_DIR=.lyracore/dev-reload-target`:
 
 ```text
 cargo rustc --locked --lib --crate-type=cdylib -p lyracore-module --target wasm32-unknown-unknown --profile dev-reload --features=debug_reducers
 ```
+
+Without `--whole` it runs the same profile and features from `.lyracore/dev-reload-source/`, for a
+small crate that links the base and the patch crate. See [Patched functions](#patched-functions).
 
 Core owns the incremental `dev-reload` profile. Build scripts and procedural macros use
 optimization level 3. The watcher emits only the WASM library; Rust tests retain the normal
@@ -1037,6 +1040,58 @@ client accepts literal loopback addresses only, disables proxies and redirects, 
 up to 180 seconds. A compatibility or authorization refusal reports the Host's reason. A 5xx,
 lost response or invalid confirmation reports an unknown outcome. Watch does not retry that
 request automatically.
+
+### Patched functions
+
+rustc repeats most of its work for the whole Module crate on every build, however small the edit.
+So watch builds the Module once as a library, the base, and builds an edit that changes only
+function bodies as a patch:
+
+1. It writes the changed functions to a second crate that depends on the base, each on the line
+   it has in your file, and compiles that crate alone.
+2. It links the base and the patch crate, with the base's functions and data at the addresses
+   they had before.
+3. In the linked WASM it replaces the body of each old function with a call to the new one.
+
+The Native Host then finds every other function in its compile cache. Watch prints
+`Building N changed function(s)...` for such a build, and `Module updated with N function(s)
+patched`. Patches add up: N counts every function that differs from the last whole build.
+
+Any other edit builds the whole Module again and names the reason, for example
+`Building development Module (module/src/chat.rs: the signature of addon_payload changed)...`.
+These build whole:
+
+- a new, removed or renamed item, and a change to a signature, type, constant, static, macro or
+  attribute;
+- a change inside a generic function, a function that returns `impl Trait`, a `const`, `async` or
+  `extern` function, or a function with an attribute other than `doc`, `cfg`, `reducer`,
+  `must_use`, `cold` and the lint attributes;
+- a change inside a generic or `unsafe` impl, a `Drop` impl, or a body that declares a `static`;
+- a change in a file behind a `cfg`, such as `module/src/debug/`, and any change outside
+  `module/src`;
+- more than 256 changed functions;
+- a patch the compiler refuses for a name it cannot find. Watch says so and builds whole.
+
+A whole build takes a few seconds longer than it did before patches, because the base is linked
+as a library first.
+
+The patch crate must name the base's private items. Watch therefore builds from a copy of the
+Module source, in `.lyracore/dev-reload-source/`, in which items, fields and inherent methods are
+public. The files you edit are never changed, and compiler messages and panics name them. Two
+things follow:
+
+- The development build does not report a use of a private item from outside its module. Normal
+  builds, tests and CI still do.
+- If the copy fails to compile where your source would not, run `lyracore dev watch --whole`.
+  It builds the Module as one crate from your own files on every edit.
+
+A mistake inside a changed body, such as a type error, is reported from the patch crate in about a
+second. A file that does not parse is reported before any build. Neither starts a whole build, so
+the edit that mends it is a patch again.
+
+Watch requires `opt-level = 0` for `lyracore-module` in Core's `dev-reload` profile to patch: an
+optimised base copies a function into its callers. Without it, or without `rust-lld` in the
+toolchain, watch says why and builds whole on every edit.
 
 The Native Host decides what a reload can change, so the answer depends on the Core checkout. A
 current Core accepts a change SpacetimeDB can migrate without disconnecting its clients, such as
