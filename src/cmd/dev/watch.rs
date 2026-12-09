@@ -1,18 +1,30 @@
 use super::native::NativeMode;
 use super::*;
 use crate::cmd::doctor::parse_version;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::time::SystemTime;
 
-const POLL: Duration = Duration::from_millis(200);
-const DEBOUNCE: Duration = Duration::from_millis(400);
+const POLL: Duration = Duration::from_millis(50);
+// Long enough to join an editor's save with the formatter's rewrite that follows it.
+const DEBOUNCE: Duration = Duration::from_millis(100);
+// The coarsest modification time a supported filesystem keeps.
+const TIMESTAMP_GRAIN: Duration = Duration::from_secs(2);
 
 type Snapshot = BTreeMap<PathBuf, blake3::Hash>;
 
+/// Hashes of files whose size and modification time have not changed since they were read, so a
+/// poll reads only the files that were just saved.
+type Seen = HashMap<PathBuf, (SystemTime, u64, blake3::Hash)>;
+
 struct Reload {
     roots: Vec<PathBuf>,
+    seen: Seen,
+    manifests: Option<blake3::Hash>,
+    /// A publish changed a table and the repair has not succeeded since.
+    repair_due: bool,
 }
 
 impl DevManager {
@@ -33,12 +45,12 @@ impl DevManager {
             NativeMode::HotReload,
         )?;
         let mut reload = Reload::new(&self.project, runner)?;
-        let mut observed = snapshot(&self.project.root, &reload.roots)?;
+        let mut observed = reload.snapshot(&self.project)?;
         let mut pending = true;
         let mut changed_at = Instant::now() - DEBOUNCE;
         println!("Watching Module source. Ctrl+C stops watch and leaves the Native Host running.");
         loop {
-            let current = match snapshot(&self.project.root, &reload.roots) {
+            let current = match reload.snapshot(&self.project) {
                 Ok(current) => current,
                 Err(error) => {
                     eprintln!("Cannot read watched source: {error}. Retrying.");
@@ -128,14 +140,38 @@ fn build_command(project: &ProjectLayout) -> CommandSpec {
         .arg("--profile")
         .arg("dev-reload")
         .arg(ProjectLayout::DEPLOY_FEATURES)
+        // Function names are over half of the WASM, and the Native Host reads and stores all of it.
+        .arg("--")
+        .arg("-Clink-arg=--strip-all")
         .env("CARGO_TARGET_DIR", target_dir(project).to_string_lossy())
 }
 
+/// A digest of every column of every table the installed Module defines.
+fn tables(http: &dyn HttpClient, credential: &Credential) -> Result<blake3::Hash> {
+    let url = format!(
+        "{}/v1/database/{}/sql",
+        ProjectLayout::stdb_uri(),
+        ProjectLayout::DATABASE
+    );
+    let reply = http.post_json(&url, Some(credential.token()), "SELECT * FROM st_column")?;
+    let reply: serde_json::Value = serde_json::from_str(&reply)?;
+    // The reply also holds its own timings, and it promises no row order.
+    let mut rows: Vec<_> = reply[0]["rows"]
+        .as_array()
+        .ok_or_else(|| Error::Http("the Native Host did not list the Module's columns".into()))?
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect();
+    rows.sort();
+    Ok(blake3::hash(rows.concat().as_bytes()))
+}
+
+/// Publishes the built Module. True when the publish changed a table.
 fn publish_module(
     project: &ProjectLayout,
     inspector: &dyn ProcessInspector,
     http: &dyn HttpClient,
-) -> Result<()> {
+) -> Result<bool> {
     publish::require_native_host(project, inspector, &ProjectLayout::stdb_uri())?;
     let state = RuntimeState::load(&project.state_file())?;
     if !state.native_hot_reload {
@@ -150,16 +186,45 @@ fn publish_module(
         ProjectLayout::stdb_uri(),
         ProjectLayout::DATABASE
     );
-    http.publish_module(&url, credential.token(), &wasm)
+    // A new Realm has no Module before this publish, and `watch` initializes it afterwards.
+    let before = tables(http, &credential).ok();
+    http.publish_module(&url, credential.token(), &wasm)?;
+    Ok(before.is_some() && tables(http, &credential).ok() != before)
+}
+
+/// Runs the repairs `dev up` runs, which seed a new table and arm its schedule.
+fn repair(
+    project: &ProjectLayout,
+    runner: &dyn ProcessRunner,
+    http: &dyn HttpClient,
+) -> Result<()> {
+    call_as_operator(
+        project,
+        runner,
+        http,
+        &crate::token::native_owner(project)?,
+        ProjectLayout::DATABASE,
+        "debug_repair_after_publish",
+        &[],
+    )
+    .map(|_| ())
 }
 
 impl Reload {
     fn new(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<Self> {
         let mut reload = Self {
             roots: source_roots(project),
+            seen: Seen::new(),
+            manifests: None,
+            repair_due: false,
         };
         reload.refresh_roots(project, runner)?;
+        reload.manifests = Some(manifests(&reload.snapshot(project)?));
         Ok(reload)
+    }
+
+    fn snapshot(&mut self, project: &ProjectLayout) -> Result<Snapshot> {
+        snapshot_with(&project.root, &self.roots, &mut self.seen)
     }
 
     /// False means sources changed during compilation; retry after they settle.
@@ -171,11 +236,18 @@ impl Reload {
         http: &dyn HttpClient,
     ) -> Result<bool> {
         let total = Instant::now();
-        self.refresh_roots(project, runner)?;
-        let before = snapshot(&project.root, &self.roots)?;
+        let mut before = self.snapshot(project)?;
+        // Only a manifest or Cargo configuration change can move the dependency roots.
+        let current = manifests(&before);
+        if self.manifests != Some(current) {
+            self.refresh_roots(project, runner)?;
+            before = self.snapshot(project)?;
+            self.manifests = Some(manifests(&before));
+        }
         println!("Building development Module...");
         let build = Instant::now();
-        let (built, stale) = monitored_build(&project.root, &self.roots, before, || {
+        let seen = self.seen.clone();
+        let (built, stale) = monitored_build(&project.root, &self.roots, before, seen, || {
             runner.run_streaming(&build_command(project))
         })?;
         let build_time = build.elapsed();
@@ -192,10 +264,19 @@ impl Reload {
         )))?;
         println!("Publishing development Module to the local Native Host...");
         let publish = Instant::now();
-        publish_module(project, inspector, http).map_err(|error| Error::Process(format!(
-            "{error}\nPublish failed. The previous Module remains installed after a compatibility refusal. For Module definition changes, see docs/quickstart.md#development-reload in this Core checkout. Build {:.2}s, publish {:.2}s, total {:.2}s.",
+        self.repair_due |= publish_module(project, inspector, http).map_err(|error| Error::Process(format!(
+            "{error}\nPublish failed. A refused Module leaves the previous one installed. docs/development-reload.md in this Core checkout lists what a reload cannot change. Build {:.2}s, publish {:.2}s, total {:.2}s.",
             build_time.as_secs_f64(), publish.elapsed().as_secs_f64(), total.elapsed().as_secs_f64()
         )))?;
+        if self.repair_due {
+            println!("The Module's tables changed. Repairing stored state...");
+            repair(project, runner, http).map_err(|error| {
+                Error::Process(format!(
+                    "{error}\nThe new Module is installed, but `debug_repair_after_publish` failed. The next reload runs it again."
+                ))
+            })?;
+            self.repair_due = false;
+        }
         println!(
             "Module updated. Build {:.2}s, publish {:.2}s, total {:.2}s.",
             build_time.as_secs_f64(),
@@ -272,6 +353,7 @@ fn monitored_build(
     project_root: &Path,
     roots: &[PathBuf],
     before: Snapshot,
+    mut seen: Seen,
     build: impl FnOnce() -> Result<()>,
 ) -> Result<(Result<()>, bool)> {
     std::thread::scope(|scope| {
@@ -280,7 +362,7 @@ fn monitored_build(
             let mut stale = false;
             loop {
                 let finished = receive.recv_timeout(POLL) != Err(mpsc::RecvTimeoutError::Timeout);
-                stale |= snapshot(project_root, roots)? != before;
+                stale |= snapshot_with(project_root, roots, &mut seen)? != before;
                 if finished {
                     return Ok(stale);
                 }
@@ -313,7 +395,51 @@ fn source_roots(project: &ProjectLayout) -> Vec<PathBuf> {
     .collect()
 }
 
+fn manifests(snapshot: &Snapshot) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    for (path, hash) in snapshot {
+        if path.extension().is_none_or(|extension| extension != "rs") {
+            hasher.update(path.as_os_str().as_encoded_bytes());
+            hasher.update(&[0]);
+            hasher.update(hash.as_bytes());
+        }
+    }
+    hasher.finalize()
+}
+
+#[cfg(test)]
 fn snapshot(project_root: &Path, roots: &[PathBuf]) -> Result<Snapshot> {
+    snapshot_with(project_root, roots, &mut Seen::new())
+}
+
+fn hash_file(path: &Path, seen: &mut Seen) -> std::io::Result<blake3::Hash> {
+    let metadata = fs::metadata(path)?;
+    let stamp = metadata
+        .modified()
+        .ok()
+        .map(|modified| (modified, metadata.len()));
+    if let (Some((modified, len)), Some((seen_modified, seen_len, hash))) = (stamp, seen.get(path))
+    {
+        if modified == *seen_modified && len == *seen_len {
+            return Ok(*hash);
+        }
+    }
+    let read = SystemTime::now();
+    let hash = blake3::hash(&fs::read(path)?);
+    seen.remove(path);
+    if let Some((modified, len)) = stamp {
+        // A later save inside the same timestamp grain would otherwise keep the old hash.
+        if read
+            .duration_since(modified)
+            .is_ok_and(|age| age >= TIMESTAMP_GRAIN)
+        {
+            seen.insert(path.to_path_buf(), (modified, len, hash));
+        }
+    }
+    Ok(hash)
+}
+
+fn snapshot_with(project_root: &Path, roots: &[PathBuf], seen: &mut Seen) -> Result<Snapshot> {
     fn excluded(path: &Path) -> bool {
         path.components().any(|component| {
             let name = component.as_os_str().to_string_lossy();
@@ -336,6 +462,7 @@ fn snapshot(project_root: &Path, roots: &[PathBuf]) -> Result<Snapshot> {
         source_root: &Path,
         visited: &mut BTreeSet<PathBuf>,
         files: &mut Snapshot,
+        seen: &mut Seen,
     ) -> Result<()> {
         let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
@@ -400,7 +527,7 @@ fn snapshot(project_root: &Path, roots: &[PathBuf]) -> Result<Snapshot> {
             for entry in paths {
                 let name = entry.file_name().unwrap_or_default().to_string_lossy();
                 if !name.starts_with('.') && !excluded(Path::new(name.as_ref())) {
-                    visit(&entry, project_root, source_root, visited, files)?;
+                    visit(&entry, project_root, source_root, visited, files, seen)?;
                 }
             }
         } else if path.is_file() {
@@ -421,9 +548,9 @@ fn snapshot(project_root: &Path, roots: &[PathBuf]) -> Result<Snapshot> {
                     .components()
                     .any(|part| part.as_os_str() == "build_support")
             {
-                match fs::read(path) {
-                    Ok(bytes) => {
-                        files.insert(path.to_path_buf(), blake3::hash(&bytes));
+                match hash_file(path, seen) {
+                    Ok(hash) => {
+                        files.insert(path.to_path_buf(), hash);
                     }
                     Err(error) if absent(&error) => {}
                     Err(error) => return Err(error.into()),
@@ -436,7 +563,14 @@ fn snapshot(project_root: &Path, roots: &[PathBuf]) -> Result<Snapshot> {
     let mut files = BTreeMap::new();
     let mut visited = BTreeSet::new();
     for root in roots {
-        visit(root, &project_root, &project_root, &mut visited, &mut files)?;
+        visit(
+            root,
+            &project_root,
+            &project_root,
+            &mut visited,
+            &mut files,
+            seen,
+        )?;
     }
     Ok(files)
 }
@@ -708,7 +842,9 @@ mod tests {
                 "wasm32-unknown-unknown",
                 "--profile",
                 "dev-reload",
-                "--features=debug_reducers"
+                "--features=debug_reducers",
+                "--",
+                "-Clink-arg=--strip-all"
             ]
         );
         assert_eq!(build.cwd_value(), Some(project.root.as_path()));
@@ -720,8 +856,10 @@ mod tests {
         fixture.artifact(b"module").unwrap();
         publish_module(project, &fixture.stack.inspector(), &fixture.http).unwrap();
         let requests = fixture.http.requests();
-        let publish = requests.last().unwrap();
-        assert_eq!(publish.method, "PUT");
+        let publish = requests
+            .iter()
+            .find(|request| request.method == "PUT")
+            .unwrap();
         assert_eq!(publish.url, "http://127.0.0.1:3000/v1/database/lyracore?host_type=Wasm&clear=false&policy=Compatible");
         assert_eq!(publish.body, "module");
         assert_eq!(
@@ -782,6 +920,81 @@ mod tests {
             .unwrap());
         assert_eq!(fixture.publish_count(), 3);
         assert_eq!(fs::read(wasm_path(fixture.project())).unwrap(), b"wasm A");
+    }
+
+    #[test]
+    fn dependency_roots_are_read_again_only_after_a_manifest_changes() {
+        let mut fixture = Fixture::new();
+        fixture.start();
+        let metadata_runs = |fixture: &Fixture| {
+            fixture
+                .stack
+                .rendered()
+                .iter()
+                .filter(|command| command.contains("cargo metadata"))
+                .count()
+        };
+        let mut reload = Reload::new(fixture.project(), &fixture.stack.runner()).unwrap();
+        let compiler = fixture.compiler(|| fixture.artifact(b"wasm"));
+        let update = |reload: &mut Reload| {
+            assert!(reload
+                .update(
+                    fixture.project(),
+                    &compiler,
+                    &fixture.stack.inspector(),
+                    &fixture.http
+                )
+                .unwrap());
+        };
+        assert_eq!(metadata_runs(&fixture), 1);
+        fs::write(
+            fixture.project().root.join("module/src/lib.rs"),
+            "fn after() {}\n",
+        )
+        .unwrap();
+        update(&mut reload);
+        assert_eq!(metadata_runs(&fixture), 1);
+        fs::write(
+            fixture.project().root.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        update(&mut reload);
+        assert_eq!(metadata_runs(&fixture), 2);
+    }
+
+    #[test]
+    fn a_second_save_of_the_same_length_is_seen_at_once() {
+        let fixture = Fixture::new();
+        let source = fixture.project().root.join("module/src/lib.rs");
+        let roots = source_roots(fixture.project());
+        let mut seen = Seen::new();
+        let scan = |seen: &mut Seen| snapshot_with(&fixture.project().root, &roots, seen).unwrap();
+        fs::write(&source, "fn one() {}\n").unwrap();
+        let first = scan(&mut seen);
+        fs::write(&source, "fn two() {}\n").unwrap();
+        let second = scan(&mut seen);
+        assert_ne!(first, second);
+        assert_eq!(second, snapshot(&fixture.project().root, &roots).unwrap());
+    }
+
+    #[test]
+    fn a_settled_file_is_not_read_again_until_its_stamp_changes() {
+        let fixture = Fixture::new();
+        let source = fixture.project().root.join("module/src/lib.rs");
+        let settled = SystemTime::now() - TIMESTAMP_GRAIN * 5;
+        File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_modified(settled)
+            .unwrap();
+        let mut seen = Seen::new();
+        let first = hash_file(&source, &mut seen).unwrap();
+        assert_eq!(seen.get(&source).map(|entry| entry.2), Some(first));
+        fs::write(&source, "fn longer_than_before() {}\n").unwrap();
+        assert_ne!(hash_file(&source, &mut seen).unwrap(), first);
+        assert!(!seen.contains_key(&source));
     }
 
     #[test]
@@ -934,6 +1147,57 @@ mod tests {
                 .unwrap();
             assert_eq!(fixture.publish_count(), 2);
         }
+    }
+
+    #[test]
+    fn only_a_publish_that_changes_a_table_repairs_stored_state() {
+        let mut fixture = Fixture::new();
+        fixture.start();
+        let columns = |rows: &str, micros: u32| {
+            format!(r#"[{{"rows":[{rows}],"total_duration_micros":{micros}}}]"#)
+        };
+        let repairs = |http: &FakeHttp| {
+            http.requests()
+                .iter()
+                .filter(|request| request.url.ends_with("/call/debug_repair_after_publish"))
+                .count()
+        };
+        let mut reload = Reload::new(fixture.project(), &fixture.stack.runner()).unwrap();
+        let compiler = fixture.compiler(|| fixture.artifact(b"wasm"));
+        let inspector = fixture.stack.inspector();
+        let unchanged = [columns("[1,0],[1,1]", 7), columns("[1,1],[1,0]", 9)];
+        let added = [columns("[1,0]", 7), columns("[1,0],[2,0]", 7)];
+
+        let http = FakeHttp::answering("/sql", &unchanged);
+        reload
+            .update(fixture.project(), &compiler, &inspector, &http)
+            .unwrap();
+        assert_eq!(repairs(&http), 0);
+
+        let http = FakeHttp::answering("/sql", &added);
+        reload
+            .update(fixture.project(), &compiler, &inspector, &http)
+            .unwrap();
+        assert_eq!(repairs(&http), 1);
+        assert_eq!(
+            http.requests().last().unwrap().bearer.as_deref(),
+            Some(crate::proc::fake::FAKE_TOKEN)
+        );
+
+        // A repair that failed is still owed after a reload that changes no table.
+        let http = FakeHttp::refusing("/call/", "operator only").answer("/sql", &added);
+        let error = reload
+            .update(fixture.project(), &compiler, &inspector, &http)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("next reload runs it again"),
+            "{error}"
+        );
+        let http = FakeHttp::answering("/sql", &unchanged);
+        reload
+            .update(fixture.project(), &compiler, &inspector, &http)
+            .unwrap();
+        assert_eq!(repairs(&http), 1);
     }
 
     #[test]
