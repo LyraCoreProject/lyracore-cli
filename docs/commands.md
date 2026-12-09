@@ -1086,8 +1086,9 @@ These build whole:
   `must_use`, `cold` and the lint attributes;
 - a change inside a generic or `unsafe` impl, a `Drop` impl, a body that declares a `static`, or
   a method body that contains an `impl` or names an associated type as `Self::Name`;
-- a change in a file behind a `cfg`, such as `module/src/debug/`, and any change outside
-  `module/src`;
+- a change in a file behind a `cfg` that watch cannot decide, such as a target, and any change
+  outside `module/src`. Watch decides `test` and the Module's features: a file under
+  `#[cfg(feature = "debug_reducers")]`, such as `module/src/debug/`, patches like any other;
 - more than 256 changed functions;
 - a patch the compiler refuses for a name it cannot find. Watch says so and builds whole.
 
