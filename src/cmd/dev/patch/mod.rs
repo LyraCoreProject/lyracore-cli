@@ -19,7 +19,7 @@ mod wasm;
 
 use super::watch::{target_dir, wasm_path};
 use super::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tree::{Summary, Tree};
@@ -212,6 +212,36 @@ fn sections(manifest: &str, wanted: impl Fn(&str) -> bool) -> String {
 }
 
 /// The span of the array `key` is set to, from the key to the closing bracket.
+/// The features of the Module that a build with `wanted` turns on.
+fn enabled(manifest: &str, wanted: &str) -> HashSet<String> {
+    // Each feature and the quoted names in its list, which can span lines.
+    let mut implied: Vec<(String, Vec<String>)> = Vec::new();
+    for line in sections(manifest, |header| header == "[features]").lines() {
+        let list = match line.split_once('=') {
+            Some((name, list)) if !name.contains('"') => {
+                implied.push((name.trim().to_owned(), Vec::new()));
+                list
+            }
+            _ => line,
+        };
+        if let Some((_, names)) = implied.last_mut() {
+            names.extend(list.split('"').skip(1).step_by(2).map(str::to_owned));
+        }
+    }
+    let mut on = HashSet::new();
+    let mut next: Vec<String> = wanted.split(',').map(str::to_owned).collect();
+    next.push("default".to_owned());
+    while let Some(feature) = next.pop() {
+        let Some((_, names)) = implied.iter().find(|(name, _)| *name == feature) else {
+            continue;
+        };
+        if on.insert(feature) {
+            next.extend(names.iter().cloned());
+        }
+    }
+    on
+}
+
 fn array(manifest: &str, key: &str) -> Option<(usize, usize, usize)> {
     let mut at = 0;
     for line in manifest.split_inclusive('\n') {
@@ -478,7 +508,11 @@ impl Patcher {
             }
         }
         let summaries = &self.summaries;
-        let tree = Tree::read(&real.join("lib.rs"), &mut |file| {
+        let features = enabled(
+            &fs::read_to_string(project.module_manifest())?,
+            ProjectLayout::DEPLOY_FEATURES.trim_start_matches("--features="),
+        );
+        let tree = Tree::read(&real.join("lib.rs"), &features, &mut |file| {
             summaries.get(file).map(|(_, summary)| summary)
         });
         // Which imports open depends on the crate's macro names, so a new name redoes every file.
@@ -572,7 +606,10 @@ impl Patcher {
                 continue;
             }
             if unit.gated {
-                return Plan::Whole(format!("{} is behind a cfg", shown(path)));
+                return Plan::Whole(format!(
+                    "{} is behind a cfg the watcher cannot decide",
+                    shown(path)
+                ));
             }
             let texts = fs::read_to_string(self.module().join("src").join(relative))
                 .ok()
@@ -945,6 +982,21 @@ mod tests {
         ] {
             assert!(!mistake(other), "{other}");
         }
+    }
+
+    #[test]
+    fn a_build_turns_on_the_features_it_names_and_those_they_list() {
+        let manifest = "[features]\ndefault = [\"base\"]\nbase = []\ndebug_reducers = []\nfixture = [\n  \"debug_reducers\",\n  \"dep:x\",\n]\nunused = []\n\n[dependencies]\nx = \"1\"\n";
+        let on = |wanted| {
+            let mut on: Vec<_> = enabled(manifest, wanted).into_iter().collect();
+            on.sort();
+            on
+        };
+        assert_eq!(on("debug_reducers"), ["base", "debug_reducers", "default"]);
+        assert_eq!(
+            on("fixture"),
+            ["base", "debug_reducers", "default", "fixture"]
+        );
     }
 
     #[test]
