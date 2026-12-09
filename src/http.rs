@@ -171,6 +171,8 @@ pub mod fake {
         failure: Option<String>,
         /// Refuse only the requests whose URL contains this — one reducer, not the whole node.
         refused: Option<String>,
+        /// The successive replies to requests whose URL contains the first string.
+        answers: Arc<Mutex<(String, std::collections::VecDeque<String>)>>,
     }
 
     impl FakeHttp {
@@ -195,6 +197,19 @@ pub mod fake {
                 failure: Some(message.to_string()),
                 refused: Some(needle.to_string()),
                 ..Self::default()
+            }
+        }
+
+        /// A node that answers the requests whose URL contains `needle` with `replies`, in order.
+        pub fn answering(needle: &str, replies: &[String]) -> Self {
+            Self::default().answer(needle, replies)
+        }
+
+        /// This node, answering the requests whose URL contains `needle` with `replies`, in order.
+        pub fn answer(self, needle: &str, replies: &[String]) -> Self {
+            Self {
+                answers: Arc::new(Mutex::new((needle.to_string(), replies.to_vec().into()))),
+                ..self
             }
         }
 
@@ -232,6 +247,12 @@ pub mod fake {
                     .is_none_or(|n| url.contains(n.as_str()));
                 if refused {
                     return Err(Error::Http(format!("{url} answered HTTP 400: {message}")));
+                }
+            }
+            let mut answers = self.answers.lock().unwrap();
+            if !answers.0.is_empty() && url.contains(answers.0.as_str()) {
+                if let Some(reply) = answers.1.pop_front() {
+                    return Ok(reply);
                 }
             }
             Ok(if url.ends_with("/v1/identity") {
