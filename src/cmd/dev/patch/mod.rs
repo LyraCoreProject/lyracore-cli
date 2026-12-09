@@ -628,6 +628,10 @@ impl Patcher {
             .arg(format!("target.wasm32-unknown-unknown.rustflags=[{flag}]"))
             .arg("--")
             .arg("-Clink-arg=--strip-all")
+            // Each newly patched function adds entries to the function table. A table with no
+            // maximum keeps its size out of the code that calls through it, so the Native Host
+            // does not compile those callers again.
+            .arg("-Clink-arg=--growable-table")
             .arg(format!("-Clinker={}", exe.display()))
             .arg("-Clinker-flavor=wasm-ld")
             .env("CARGO_TARGET_DIR", target_dir(project).to_string_lossy())
