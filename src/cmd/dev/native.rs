@@ -141,7 +141,8 @@ pub(crate) fn prepare_host_command(
         .arg(checkout.to_string_lossy())
         .cwd(&project.root);
     if build {
-        command.arg("--build")
+        // The callers read the Host from the checkout's own target folder.
+        command.arg("--build").env_remove("CARGO_TARGET_DIR")
     } else {
         command
     }
@@ -172,13 +173,16 @@ impl DevManager {
             }
         }
         let current = self.status_for(Component::Spacetime, inspector);
-        if matches!(
-            current,
-            ComponentStatus::External | ComponentStatus::Unhealthy(_)
-        ) {
-            return Err(Error::Process(
-                "the Native Host needs its own local process; inspect `lyracore dev status` and stop the conflicting process before retrying".into(),
-            ));
+        if let ComponentStatus::Unhealthy(why) = &current {
+            return Err(Error::Process(format!(
+                "the Native Host needs its own local process: {why}"
+            )));
+        }
+        if current == ComponentStatus::External {
+            return Err(Error::Process(format!(
+                "the Native Host needs its own local process; inspect `{}` and stop the conflicting process before retrying",
+                self.project.status_command()
+            )));
         }
         if matches!(
             current,

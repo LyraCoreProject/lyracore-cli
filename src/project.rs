@@ -523,6 +523,13 @@ impl ProjectLayout {
         }
     }
 
+    pub fn status_command(&self) -> &'static str {
+        match self.release {
+            Some(_) => "lyracore status",
+            None => "lyracore dev status",
+        }
+    }
+
     fn is_workspace_root(dir: &Path) -> bool {
         std::fs::read_to_string(dir.join("Cargo.toml"))
             .map(|manifest| manifest.contains("[workspace]"))

@@ -137,7 +137,9 @@ pub enum Command {
     Start {
         bind: ClientBind,
     },
-    Stop,
+    Stop {
+        forget: bool,
+    },
     Status,
     Logs {
         all: bool,
@@ -178,10 +180,9 @@ impl Command {
                 bind: ClientBind::parse_lan(ip)?,
             }),
             ["start", ..] => Err(Error::Usage("usage: lyracore start [--lan IP]".into())),
-            ["stop"] => Ok(Command::Stop),
-            ["stop", other, ..] => Err(Error::Usage(format!(
-                "`stop` takes no arguments (got '{other}')"
-            ))),
+            ["stop"] => Ok(Command::Stop { forget: false }),
+            ["stop", "--forget"] => Ok(Command::Stop { forget: true }),
+            ["stop", ..] => Err(Error::Usage("usage: lyracore stop [--forget]".into())),
             ["status"] => Ok(Command::Status),
             ["status", other, ..] => Err(Error::Usage(format!(
                 "`status` takes no arguments (got '{other}')"
@@ -443,7 +444,7 @@ impl Command {
             | Command::Init { .. }
             | Command::ProductionStatus(_) => Place::Anywhere,
             Command::Start { .. } => Place::ProjectFolder("lyracore dev up"),
-            Command::Stop => Place::ProjectFolder("lyracore dev down"),
+            Command::Stop { .. } => Place::ProjectFolder("lyracore dev down"),
             Command::Status => Place::ProjectFolder("lyracore dev status"),
             Command::Logs { .. } => Place::ProjectFolder("lyracore dev logs"),
             Command::AccountCreate { .. }
@@ -1273,6 +1274,16 @@ mod tests {
             }
         );
         assert!(parse("dev logs realm-core").is_err());
+    }
+
+    #[test]
+    fn stop_takes_forget_and_nothing_else() {
+        assert_eq!(parse("stop").unwrap(), Command::Stop { forget: false });
+        assert_eq!(
+            parse("stop --forget").unwrap(),
+            Command::Stop { forget: true }
+        );
+        assert!(parse("stop --all").is_err());
     }
 
     #[test]

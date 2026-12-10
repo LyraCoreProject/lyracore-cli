@@ -56,7 +56,7 @@ commands! {
     "build", "build [--version VERSION] [--out DIR]", "Make a Release for this machine from a Source Checkout: the Native Host, the Module with debug_reducers and the enabled Packages' Rust, the importer, Bun and a private SpacetimeDB CLI. Writes a .tar.gz under target/lyracore-release/ unless --out names another folder.";
     "init", "init FOLDER", "Make a project folder for this Release. Run the Release commands inside it.";
     "start", "start [--lan IP]", "Start a Release's Realm from its project folder, with the Release's prebuilt Native Host and Module. --lan serves game clients on a private address.";
-    "stop", "stop", "Stop the Realm that start started.";
+    "stop", "stop [--forget]", "Stop the Realm that start started. --forget drops the process records without signalling them.";
     "status", "status", "Report the Realm's Native Host, listeners and Shard.";
     "logs", "logs [--all]", "Show the last 100 lines (up to 64 KiB) of the Native Host log. --all streams the complete file.";
     "bindings", "bindings [--check]", "Prepare Gateway Rust bindings outside the source tree. --check reports freshness as JSON without generating files.";

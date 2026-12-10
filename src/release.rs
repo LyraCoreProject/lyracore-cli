@@ -126,9 +126,21 @@ impl Release {
 /// user reads a sentence instead of a loader error.
 pub const LAUNCHER_SCRIPT: &str = r#"#!/bin/sh
 set -eu
-self=$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")
+# Follow links by hand: macOS before 12.3 has no `readlink -f`.
+self=$0
+while [ -L "$self" ]; do
+    link=$(readlink -- "$self")
+    case $link in
+        /*) self=$link ;;
+        *) self=$(dirname -- "$self")/$link ;;
+    esac
+done
 release=$(CDPATH= cd -- "$(dirname -- "$self")/.." && pwd -P)
 manifest=$release/release.json
+if [ ! -f "$manifest" ]; then
+    printf 'lyracore: %s has no release.json; this launcher runs only inside a Release.\n' "$release" >&2
+    exit 1
+fi
 field() {
     sed -n "s/^  \"$1\": \"\(.*\)\",\{0,1\}$/\1/p" "$manifest"
 }
@@ -224,7 +236,16 @@ pub(crate) mod tests {
     fn launch(manifest: &Manifest) -> std::process::Output {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().join("lyracore");
-        release(&dir, manifest);
+        install_launcher(&dir, manifest);
+        std::process::Command::new("sh")
+            .arg(dir.join(Release::LAUNCHER))
+            .arg("start")
+            .output()
+            .unwrap()
+    }
+
+    fn install_launcher(dir: &Path, manifest: &Manifest) {
+        release(dir, manifest);
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         std::fs::write(dir.join(Release::LAUNCHER), LAUNCHER_SCRIPT).unwrap();
         std::fs::write(
@@ -241,11 +262,38 @@ pub(crate) mod tests {
             )
             .unwrap();
         }
-        std::process::Command::new("sh")
-            .arg(dir.join(Release::LAUNCHER))
-            .arg("start")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_launcher_finds_its_release_through_a_chain_of_relative_links() {
+        let tmp = TempDir::new().unwrap();
+        install_launcher(&tmp.path().join("releases/r1"), &manifest());
+        let bin = tmp.path().join("home/.local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink("../../../releases/r1/bin/lyracore", bin.join("current"))
+            .unwrap();
+        std::os::unix::fs::symlink("current", bin.join("lyracore")).unwrap();
+        let output = std::process::Command::new("sh")
+            .arg(bin.join("lyracore"))
+            .arg("status")
             .output()
-            .unwrap()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "ran status\n");
+    }
+
+    #[test]
+    fn the_launcher_outside_a_release_says_so() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("lyracore"), LAUNCHER_SCRIPT).unwrap();
+        let output = std::process::Command::new("sh")
+            .arg(tmp.path().join("lyracore"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("has no release.json"), "{stderr}");
     }
 
     #[test]

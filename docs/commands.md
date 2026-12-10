@@ -72,8 +72,9 @@ Downloads are cached under `.lyracore/downloads/`.
 
 `release.json` records `version`, `core_commit`, `os`, `arch`, `glibc` (the build machine's, which
 is the oldest the Release runs on; `null` on macOS), `module_features` and `packages`, the Packages
-whose Rust the Module carries. `bin/lyracore` compares the first four with the machine and prints
-a sentence instead of a loader error when they do not match.
+whose Rust the Module carries. `bin/lyracore` compares `os`, `arch` and `glibc` with the machine and
+prints a sentence instead of a loader error when they do not match. It does not check `libstdc++`,
+which the Native Host also links; every glibc distribution from the same era ships one.
 
 ### Project folders
 
@@ -90,7 +91,7 @@ A checkout's own CLI refuses a project folder, and a Release's CLI refuses a che
 | In a project folder | In a Source Checkout |
 | --- | --- |
 | `start [--lan IP]` | `dev up [--lan IP]` |
-| `stop` | `dev down` |
+| `stop [--forget]` | `dev down [--forget]` |
 | `status` | `dev status` |
 | `logs [--all]` | `dev logs` |
 
@@ -99,7 +100,7 @@ A checkout's own CLI refuses a project folder, and a Release's CLI refuses a che
 `debug_repair_after_publish`, provisions the Realm and checks that the world listener answers
 with an authentication challenge, as `dev up` does. It mints the publisher identity from the
 local node and never reads your own `spacetime login`. It prints one line saying the Module runs
-with `debug_reducers`.
+with `debug_reducers`. Like `dev up`, it needs `openssl` to make the Native Host's signing keys.
 
 `account create`, `character gm`, `sql`, `config` and the `import` and `packages` commands work in a
 project folder too. Every other command needs a Source Checkout, and `dev …` names its
@@ -114,7 +115,7 @@ lyracore doctor
 lyracore build [--version VERSION] [--out DIR]
 lyracore init FOLDER
 lyracore start [--lan IP]
-lyracore stop
+lyracore stop [--forget]
 lyracore status
 lyracore logs [--all]
 lyracore bindings [--check]

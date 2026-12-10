@@ -140,8 +140,8 @@ pub fn mint(http: &dyn HttpClient, node_uri: &str) -> Result<String> {
     let body = http.post_json(&url, None, "").map_err(|e| {
         Error::PrerequisiteMissing(format!(
             "could not mint a local identity from the SpacetimeDB node ({e}). The node must be \
-             running before a coordinator credential can be issued — check `lyracore dev status` \
-             and `lyracore dev logs spacetime`."
+             running before a coordinator credential can be issued — check `lyracore status` \
+             (`lyracore dev status` in a Source Checkout) and its logs."
         ))
     })?;
 
@@ -477,7 +477,7 @@ mod tests {
 
         assert_eq!(error.exit_code(), crate::error::EXIT_FAILURE);
         assert!(error.to_string().contains("SpacetimeDB node"), "{error}");
-        assert!(error.to_string().contains("dev logs spacetime"), "{error}");
+        assert!(error.to_string().contains("lyracore status"), "{error}");
         assert!(!store(&tmp).exists(), "a failed mint must persist nothing");
     }
 

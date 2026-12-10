@@ -68,14 +68,15 @@ fn check_place(command: &Command, args: &[String], release: Option<&Release>) ->
     let project = match ProjectLayout::discover() {
         Ok(project) => project,
         // `doctor` reports a missing layout as one of its checks.
-        Err(_) if matches!(command, Command::Doctor) => return Ok(()),
+        // A Release has no prerequisites for `doctor` to check.
+        Err(_) if matches!(command, Command::Doctor) && release.is_none() => return Ok(()),
         Err(error) => return Err(error),
     };
     command.check_place(&project, &command_name(args))?;
     if let Some(release) = release {
         if !matches!(
             command,
-            Command::Stop | Command::Status | Command::Logs { .. }
+            Command::Stop { .. } | Command::Status | Command::Logs { .. }
         ) {
             cmd::init::require_made_by(&project, release)?;
         }
@@ -112,9 +113,14 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
             )
             .map(|_| EXIT_OK)
         }
-        Command::Stop => {
-            let mut dev = cmd::dev::DevManager::new(ProjectLayout::discover()?)?;
-            dev.down(&runner, &inspector, false).map(|_| EXIT_OK)
+        Command::Stop { forget } => {
+            let project = ProjectLayout::discover()?;
+            let mut dev = if forget {
+                cmd::dev::DevManager::new_forgetting(project)
+            } else {
+                cmd::dev::DevManager::new(project)?
+            };
+            dev.down(&runner, &inspector, forget).map(|_| EXIT_OK)
         }
         Command::Status => {
             let dev = cmd::dev::DevManager::new(ProjectLayout::discover()?)?;

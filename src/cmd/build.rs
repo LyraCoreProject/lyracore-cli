@@ -146,9 +146,11 @@ pub fn run(
 
     println!("== Native Host and SpacetimeDB CLI");
     let checkout = project.host_checkout();
+    // Both builds write to the checkout's own target folder, where the copies below read them.
     runner.run_streaming(&prepare_host_command(project, &checkout, true))?;
     runner.run_streaming(
         &CommandSpec::new("cargo")
+            .env_remove("CARGO_TARGET_DIR")
             .arg(format!("+{channel}"))
             .arg("build")
             .arg("--release")
@@ -442,8 +444,9 @@ fn copy(from: &Path, to: &Path) -> Result<()> {
     }
     std::fs::copy(from, to).map_err(|error| {
         Error::Process(format!(
-            "cannot copy {} into the Release: {error}",
-            from.display()
+            "cannot copy {} to {}: {error}",
+            from.display(),
+            to.display()
         ))
     })?;
     Ok(())
@@ -456,8 +459,9 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from).map_err(|error| {
         Error::Process(format!(
-            "cannot copy {} into the Release: {error}",
-            from.display()
+            "cannot copy {} to {}: {error}",
+            from.display(),
+            to.display()
         ))
     })? {
         let entry = entry?;
