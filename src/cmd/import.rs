@@ -339,11 +339,12 @@ pub fn run_world(
         floors.insert(profile, selected);
     }
 
-    let credential = crate::token::resolve_existing(runner, &project.token_file())?;
+    let credential = crate::token::operator(project, runner)?;
     let owner_config = temporary_owner_config(&credential)?;
 
     let total = 3 + 3 * destinations.len() as u8;
 
+    crate::cmd::doctor::require_python(runner, "`lyracore import` fetches the World Source")?;
     stage(1, total, "fetching the current vmangos SQLite snapshot");
     runner.run_streaming(&pull_command(project)).map_err(|e| {
         stage_failure(
@@ -364,18 +365,12 @@ pub fn run_world(
     stage(
         3,
         total,
-        "building the importer (cargo build --bin lyracore-importer)",
+        match project.release() {
+            Some(_) => "checking the Release's prebuilt importer",
+            None => "building the importer (cargo build --bin lyracore-importer)",
+        },
     );
-    runner
-        .run_and_wait(&build_importer_command(project))
-        .map_err(|e| {
-            stage_failure(
-                "building the importer",
-                "The importer builds with the checkout's own pinned toolchain — `lyracore doctor` \
-                 checks the prerequisites.",
-                e,
-            )
-        })?;
+    prepare_importer(project, runner)?;
 
     // ---- the modes, the re-arm and the floors, per destination, interleaved -------------------
     // Interleaved rather than all-modes-then-all-floors so a failure part way leaves one COMPLETE
@@ -533,7 +528,7 @@ pub fn run_check(
     profile_shards: &[String],
 ) -> Result<()> {
     let destinations = import_destinations(project.local_topology()?, profile_shards)?;
-    let credential = crate::token::resolve_existing(runner, &project.token_file())?;
+    let credential = crate::token::operator(project, runner)?;
     let mut failures = Vec::new();
     for destination in destinations {
         match call_as_operator(
@@ -722,16 +717,7 @@ pub fn run_vmaps(
     let data = resolve_client_data(project, prompt, options.client_data.as_deref())?;
     println!("   client data: {}", data.display());
 
-    runner
-        .run_and_wait(&build_importer_command(project))
-        .map_err(|e| {
-            stage_failure(
-                "building the importer",
-                "The importer builds with the checkout's own pinned toolchain — `lyracore doctor` \
-                 checks the prerequisites.",
-                e,
-            )
-        })?;
+    prepare_importer(project, runner)?;
 
     let destinations = import_destinations(project.local_topology()?, &options.profile_shards)?;
     let owner_config = if project.token_file().is_file() {
@@ -968,18 +954,26 @@ pub fn inspect_client_data(path: &Path) -> Result<Vec<String>> {
 fn pull_command(project: &ProjectLayout) -> CommandSpec {
     CommandSpec::new("python3")
         .arg(project.pull_vmangos_script().display().to_string())
+        .arg("--output")
+        .arg(project.world_source_dir().display().to_string())
         .cwd(project.root.clone())
 }
 
-/// Shared with `cmd/client.rs`: `client sync` builds the same pinned importer binary before
-/// driving its `--pack-client` mode.
-pub(crate) fn build_importer_command(project: &ProjectLayout) -> CommandSpec {
-    CommandSpec::new("cargo")
-        .arg("build")
-        .arg("-q")
-        .arg("--bin")
-        .arg("lyracore-importer")
-        .cwd(project.root.clone())
+/// Builds the importer in a Source Checkout; a Release ships it built. Shared with
+/// `cmd/client.rs`: `client sync` drives the same importer's `--pack-client` mode.
+pub(crate) fn prepare_importer(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<()> {
+    let Some(build) = project.importer_build() else {
+        return Ok(());
+    };
+    runner.run_and_wait(&build).map_err(|e| {
+        stage_failure(
+            "building the importer",
+            "The importer builds with the checkout's own pinned toolchain — `lyracore doctor` \
+             checks the prerequisites.",
+            e,
+        )
+    })?;
+    Ok(())
 }
 
 /// Name the destination Shard, local HTTP node and native publisher explicitly.
@@ -3140,6 +3134,92 @@ pub(crate) mod tests {
         assert_eq!(got, expected);
     }
 
+    fn project_folder(tmp: &TempDir) -> (ProjectLayout, crate::release::Release) {
+        let release = crate::release::tests::release(
+            &tmp.path().join("release"),
+            &crate::release::tests::manifest(),
+        );
+        std::fs::create_dir_all(release.importer_scripts_dir()).unwrap();
+        for name in ["pull-vmangos.py", "import-manifest.sh"] {
+            std::fs::write(release.importer_scripts_dir().join(name), "").unwrap();
+        }
+        let folder = crate::cmd::init::run(&tmp.path().join("realm"), Some(&release)).unwrap();
+        let project = ProjectLayout::from_project_folder(&folder, release.clone()).unwrap();
+        stage_test_snapshot(&project);
+        std::fs::write(project.token_file(), "retained-operator-token").unwrap();
+        (project, release)
+    }
+
+    #[test]
+    fn a_project_folder_imports_with_the_releases_prebuilt_tools() {
+        let tmp = TempDir::new().unwrap();
+        let (project, release) = project_folder(&tmp);
+        let data = client_data(&tmp);
+        // The retained token goes in through `--config-path`, ahead of `sql`.
+        let stack = healthy().with_stdout("sql --server", SQL_ROWS);
+
+        run_world(
+            &project,
+            &stack.runner(),
+            &FakeHttp::new(),
+            &ScriptedPrompt::new(&[]),
+            &accepted(&data),
+        )
+        .unwrap();
+
+        let calls = rendered(&stack);
+        assert!(calls.contains(&format!(
+            "python3 {} --output {}",
+            release
+                .importer_scripts_dir()
+                .join("pull-vmangos.py")
+                .display(),
+            project.root.join(".import/vmangos").display()
+        )));
+        assert!(
+            calls.iter().all(|call| !call.starts_with("cargo")),
+            "{calls:?}"
+        );
+        assert!(
+            calls.iter().all(|call| !call.contains("login show")),
+            "{calls:?}"
+        );
+        let importer = release.importer_bin().to_string_lossy().to_string();
+        assert!(calls
+            .iter()
+            .any(|call| call.starts_with(&format!("{importer} --db lyracore"))));
+        assert!(calls.iter().any(|call| call.contains(
+            &release
+                .importer_scripts_dir()
+                .join("import-manifest.sh")
+                .to_string_lossy()
+                .to_string()
+        )));
+    }
+
+    #[test]
+    fn an_import_without_python_says_so_before_fetching_anything() {
+        let tmp = TempDir::new().unwrap();
+        let (project, _) = project_folder(&tmp);
+        let stack = healthy().fail_on("python3 --version", "not found");
+        let error = run_world(
+            &project,
+            &stack.runner(),
+            &FakeHttp::new(),
+            &ScriptedPrompt::new(&[]),
+            &accepted(&client_data(&tmp)),
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("fetches the World Source with python3"),
+            "{message}"
+        );
+        assert!(rendered(&stack)
+            .iter()
+            .all(|call| !call.contains("pull-vmangos")));
+    }
+
     #[test]
     fn the_flow_orders_floors_pull_build_etl_repair_assertions() {
         let tmp = TempDir::new().unwrap();
@@ -3181,6 +3261,7 @@ pub(crate) mod tests {
         // The long children stream; the bookkeeping ones are captured.
         for call in stack.calls() {
             match call {
+                Call::Wait(spec) if spec.render() == "python3 --version" => {}
                 Call::Stream(spec) | Call::Wait(spec) if !spec.render().contains("login show") => {
                     assert_eq!(
                         spec.cwd_value(),

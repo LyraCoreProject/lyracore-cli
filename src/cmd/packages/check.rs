@@ -60,8 +60,10 @@ pub(crate) fn prepare(
                 .any(|name| !enabled.scripts.iter().any(|a| &a.package == name))
     };
     let mut rebuild = missing() || !script::stale(project, &enabled.script_paths())?.is_empty();
-    if !enabled.deltas.is_empty() {
+    if !enabled.deltas.is_empty() && project.release().is_none() {
         runner.run_streaming(&build::typegen_command(project))?;
+    }
+    if !enabled.deltas.is_empty() {
         for delta in &enabled.deltas {
             let (problems, _) = check_one(project, delta)?;
             if problems.is_empty() {
@@ -82,7 +84,7 @@ pub(crate) fn prepare(
         if !datascripts.is_empty() && !project.base_snapshot_file().is_file() {
             let data = import::resolve_client_data(project, prompt, client_data)?;
             let snapshot = import::world_snapshot(project)?;
-            runner.run_streaming(&import::build_importer_command(project))?;
+            import::prepare_importer(project, runner)?;
             runner.run_streaming(
                 &CommandSpec::new(project.importer_bin().display().to_string())
                     .arg("--dump")
@@ -194,19 +196,22 @@ pub fn run(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<()> {
     // The typings are an input of a Package Delta only, so a checkout that ships Runtime Scripts
     // and no Datascript is checked without building the module wasm at all.
     if !enabled.deltas.is_empty() {
-        println!(
-            "regenerating Module schema typings -> {} (so a schema change is visible even on a \
-             clean checkout)",
-            project.datascript_types_dir().display()
-        );
-        runner
-            .run_streaming(&build::typegen_command(project))
-            .map_err(|e| {
-                Error::Process(format!(
-                    "could not extract the Module schema as TypeScript, so `packages check` cannot \
-                     tell whether the generated typings are current. Nothing was checked.\n  ({e})"
-                ))
-            })?;
+        if project.release().is_none() {
+            println!(
+                "regenerating Module schema typings -> {} (so a schema change is visible even on \
+                 a clean checkout)",
+                project.datascript_types_dir().display()
+            );
+            runner
+                .run_streaming(&build::typegen_command(project))
+                .map_err(|e| {
+                    Error::Process(format!(
+                        "could not extract the Module schema as TypeScript, so `packages check` \
+                         cannot tell whether the generated typings are current. Nothing was \
+                         checked.\n  ({e})"
+                    ))
+                })?;
+        }
 
         for artifact in &enabled.deltas {
             let (found, unverifiable) = check_one(project, artifact)?;

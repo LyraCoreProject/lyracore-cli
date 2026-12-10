@@ -101,6 +101,29 @@ pub fn retained_or_mint(http: &dyn HttpClient, store: &Path, node_uri: &str) -> 
     })
 }
 
+/// The operator credential a command uses on this project's Realm. A Release has only its
+/// retained one, because the user's own `spacetime login` belongs to another server.
+pub fn operator(
+    project: &crate::project::ProjectLayout,
+    runner: &dyn ProcessRunner,
+) -> Result<Credential> {
+    if project.release().is_none() {
+        return resolve_existing(runner, &project.token_file());
+    }
+    read_store(&project.token_file())
+        .map(|token| Credential {
+            token,
+            source: Source::Persisted,
+        })
+        .ok_or_else(|| {
+            Error::PrerequisiteMissing(format!(
+                "no operator credential at {}. Run `lyracore start` first: it mints one from the \
+                 local node and claims the operator with it.",
+                project.token_file().display()
+            ))
+        })
+}
+
 /// `account create`: the same ladder WITHOUT the mint.
 ///
 /// Minting here would be actively wrong: a fresh identity has not claimed the operator, so

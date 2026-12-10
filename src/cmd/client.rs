@@ -34,14 +34,7 @@ pub fn sync(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<()> {
     println!("client data: {}", path.display());
 
     println!("building the importer (cargo build --bin lyracore-importer)");
-    runner
-        .run_and_wait(&import::build_importer_command(project))
-        .map_err(|e| {
-            Error::Process(format!(
-                "building the importer failed. The importer builds with the checkout's own \
-                 pinned toolchain — `lyracore doctor` checks the prerequisites.\n  ({e})"
-            ))
-        })?;
+    import::prepare_importer(project, runner)?;
 
     println!(
         "packing patch-3.MPQ and this checkout's addons into {}",
@@ -154,14 +147,7 @@ pub fn pack(
     prepare_out(&out, ours)?;
 
     println!("building the importer (cargo build --bin lyracore-importer)");
-    runner
-        .run_and_wait(&import::build_importer_command(project))
-        .map_err(|e| {
-            Error::Process(format!(
-                "building the importer failed. The importer builds with the checkout's own \
-                 pinned toolchain — `lyracore doctor` checks the prerequisites.\n  ({e})"
-            ))
-        })?;
+    import::prepare_importer(project, runner)?;
 
     println!(
         "packing package-authored client content into {}",

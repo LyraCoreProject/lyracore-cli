@@ -353,6 +353,7 @@ fn update_one(
         .candidate_path(&clone, &package.name)
         .map_err(&candidate)?;
     super::validate_shape(&candidate_path).map_err(&candidate)?;
+    super::refuse_rust_in_release(project, package.name.as_str(), &candidate_path)?;
     let review = TrustReview::scan(&project.root, &candidate_path).map_err(&candidate)?;
     // Computed before the question, so the tree the operator was shown is the tree that is
     // installed if they say yes.
@@ -429,7 +430,10 @@ fn update_one(
     if !compiled_in {
         println!("  lyracore packages enable {name}");
     }
-    print!("{}", super::activation_steps(&package.dir));
+    print!(
+        "{}",
+        super::activation_steps(&package.dir, project.release().is_some())
+    );
     Ok(true)
 }
 

@@ -38,7 +38,7 @@ fn create_with_password(
     }
     let username = NormalizedString::new(user)
         .map_err(|_| Error::Usage("username must contain 1-16 non-control ASCII bytes".into()))?;
-    let credential = crate::token::resolve_existing(runner, &project.token_file())?;
+    let credential = crate::token::operator(project, runner)?;
     let topology = project.local_topology()?;
     let password = password()?;
     validate(&password)?;

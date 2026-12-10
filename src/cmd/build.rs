@@ -75,7 +75,7 @@ pub fn run(
         packages: rust_packages(project)?,
     };
     let bun = bun_download(project, &manifest.platform())?;
-    doctor::require_python(runner)?;
+    doctor::require_python(runner, crate::cmd::doctor::HOST_BUILD_NEEDS_PYTHON)?;
     doctor::ensure_host_toolchain(project, runner)?;
     let channel = doctor::host_channel(project)?;
 
@@ -452,7 +452,7 @@ fn copy(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     if from.is_file() {
         return copy(from, to);
     }

@@ -374,6 +374,7 @@ pub fn run(
         ));
     }
     databases(&shards)?;
+    super::refuse_enabled_rust_in_release(project)?;
     publish::require_native_host(project, inspector, &ProjectLayout::stdb_uri())?;
     check::prepare(project, runner, prompt, options.client_data.as_deref())?;
     // Disabled Rust may still be deployed if it was disabled without a running local stack.
@@ -534,7 +535,7 @@ pub fn run(
         println!();
         println!("=== check: the plan, per Shard, writing nothing ===");
         if spell_check_wanted {
-            runner.run_streaming(&import::build_importer_command(project))?;
+            import::prepare_importer(project, runner)?;
         }
         for target in &targets {
             println!();
@@ -602,7 +603,7 @@ pub fn run(
     // Only the spell family runs through the importer. A run that has nothing but Runtime Scripts
     // to carry does not build it.
     if wanted.iter().any(|t| t.spell.is_none()) {
-        runner.run_streaming(&import::build_importer_command(project))?;
+        import::prepare_importer(project, runner)?;
     }
     if !publish_shards.is_empty() {
         preflight::run(project, runner)?;

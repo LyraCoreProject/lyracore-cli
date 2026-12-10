@@ -347,6 +347,7 @@ impl ProjectLayout {
     pub const PULL_VMANGOS_FILE: &'static str = "pull-vmangos.py";
     pub const VMANGOS_LOCK_FILE: &'static str = "vmangos.lock";
     pub const IMPORT_MANIFEST_FILE: &'static str = "import-manifest.sh";
+    pub const WORLD_SOURCE_DIR: &'static str = ".import/vmangos";
 
     /// Marks a project folder: `lyracore init` writes it, naming the Release that made it.
     pub const PROJECT_FILE: &'static str = ".lyracore/project.json";
@@ -694,11 +695,42 @@ impl ProjectLayout {
         self.importer_scripts_dir().join(Self::IMPORT_MANIFEST_FILE)
     }
 
+    pub fn world_source_dir(&self) -> PathBuf {
+        self.root.join(Self::WORLD_SOURCE_DIR)
+    }
+
     pub fn importer_bin(&self) -> PathBuf {
         match &self.release {
             Some(release) => release.importer_bin(),
             None => self.root.join(Self::IMPORTER_BIN),
         }
+    }
+
+    /// The command that builds the importer, or `None` where a Release ships it prebuilt.
+    pub fn importer_build(&self) -> Option<CommandSpec> {
+        self.release.is_none().then(|| {
+            CommandSpec::new("cargo")
+                .arg("build")
+                .arg("-q")
+                .arg("--bin")
+                .arg("lyracore-importer")
+                .cwd(self.root.clone())
+        })
+    }
+
+    /// The authoritative Package artifact checker, ready for its arguments.
+    pub fn delta_check(&self) -> CommandSpec {
+        match &self.release {
+            Some(release) => CommandSpec::new(release.delta_check_bin().to_string_lossy()),
+            None => CommandSpec::new("cargo")
+                .arg("run")
+                .arg("-p")
+                .arg("lyracore-package-delta")
+                .arg("--bin")
+                .arg("lyracore-delta-check")
+                .arg("--"),
+        }
+        .cwd(self.root.clone())
     }
 
     pub fn wire_harness_pin(&self) -> PathBuf {
