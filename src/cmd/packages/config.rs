@@ -330,7 +330,7 @@ fn set(
     package: &PackageName,
     write: &Write,
 ) -> Result<()> {
-    let credential = crate::token::resolve_existing(runner, &project.token_file())?;
+    let credential = crate::token::operator(project, runner)?;
     // Serialized rather than concatenated: the value is arbitrary Operator text, and hand-escaping
     // it would be one more place to forget a quote or a newline.
     let arguments =

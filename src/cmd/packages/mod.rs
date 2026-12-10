@@ -256,6 +256,10 @@ fn check_not_tracked(
     name: &PackageName,
     source: &str,
 ) -> Result<()> {
+    // A project folder is not a Git checkout and tracks no Package.
+    if project.release().is_some() {
+        return Ok(());
+    }
     let relative = format!("{}/{}", ProjectLayout::PACKAGES_DIR, name.as_str());
     let tracked = runner.run_and_wait(
         &CommandSpec::new("git")
@@ -460,6 +464,38 @@ impl Origin<'_> {
     }
 }
 
+/// A Release cannot compile Rust, so it refuses a Package whose Rust its Module does not carry.
+pub(crate) fn refuse_rust_in_release(
+    project: &ProjectLayout,
+    name: &str,
+    dir: &Path,
+) -> Result<()> {
+    let Some(release) = project.release() else {
+        return Ok(());
+    };
+    if !dir.join("src/mod.rs").is_file() || release.compiles_in(name) {
+        return Ok(());
+    }
+    Err(Error::Usage(format!(
+        "Package '{name}' contains Rust (src/mod.rs), which a Release cannot compile. Use it from \
+         a Source Checkout: clone LyraCore, add the Package there, and run `lyracore build` to \
+         make a Custom Release that carries it. Nothing was changed."
+    )))
+}
+
+/// Refuse every enabled Package a Release cannot run.
+pub(crate) fn refuse_enabled_rust_in_release(project: &ProjectLayout) -> Result<()> {
+    if project.release().is_none() {
+        return Ok(());
+    }
+    for package in inventory(project)? {
+        if package.state == PackageState::Enabled {
+            refuse_rust_in_release(project, package.name.as_str(), &package.dir)?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether this tree contributes server content or enables a legacy Datascript.
 pub(crate) fn affects_server(project: &ProjectLayout, dir: &Path) -> bool {
     ["src", "data", "scripts", "datascripts"]
@@ -500,6 +536,7 @@ pub(crate) fn install(
     origin: &Origin,
     yes: bool,
 ) -> Result<()> {
+    refuse_rust_in_release(project, name.as_str(), source)?;
     let destination = project.packages_dir().join(name.as_str());
     check_not_tracked(project, runner, name, &origin.named())?;
     check_collision(project, name)?;
@@ -558,7 +595,10 @@ pub(crate) fn install(
 
     println!();
     println!("'{}' is installed.", name.as_str());
-    print!("{}", activation_steps(&destination));
+    print!(
+        "{}",
+        activation_steps(&destination, project.release().is_some())
+    );
     Ok(())
 }
 
@@ -943,7 +983,7 @@ fn validate_scaffold_names(reference: &Path, name: &PackageName) -> Result<()> {
     Ok(())
 }
 
-fn activation_steps(package_dir: &Path) -> String {
+fn activation_steps(package_dir: &Path, in_release: bool) -> String {
     let mut text = String::new();
     if ["src", "scripts", "datascripts", "data"]
         .iter()
@@ -951,7 +991,12 @@ fn activation_steps(package_dir: &Path) -> String {
     {
         text.push_str("  lyracore packages apply   prepare and activate installed Packages on your development topology\n");
     }
-    if package_dir.join("client").is_dir() {
+    if package_dir.join("client").is_dir() && in_release {
+        text.push_str(
+            "  client content installs with `lyracore client sync` in a Source Checkout; a Release \
+             does not install it\n",
+        );
+    } else if package_dir.join("client").is_dir() {
         text.push_str("  lyracore client sync      install enabled client content\n");
     }
     text
@@ -976,7 +1021,7 @@ fn scaffold_next_steps(package_dir: &Path) -> String {
              using this copy beside another. Keep its generated Delta local.\n\n",
         );
     }
-    text.push_str(&activation_steps(package_dir));
+    text.push_str(&activation_steps(package_dir, false));
     text
 }
 
@@ -1237,6 +1282,56 @@ pub(super) mod tests {
     }
 
     // ---- the name contract, mirrored from module/build.rs ----
+
+    #[test]
+    fn a_release_refuses_rust_its_module_does_not_carry() {
+        let tmp = TempDir::new().unwrap();
+        let release = crate::release::tests::release(
+            &tmp.path().join("release"),
+            &crate::release::Manifest {
+                packages: vec!["bots".into()],
+                ..crate::release::tests::manifest()
+            },
+        );
+        let folder = crate::cmd::init::run(&tmp.path().join("realm"), Some(&release)).unwrap();
+        let project = ProjectLayout::from_project_folder(&folder, release).unwrap();
+        let source = tmp.path().join("source");
+        std::fs::create_dir_all(source.join("src")).unwrap();
+        std::fs::write(source.join("src/mod.rs"), "pub fn register() {}\n").unwrap();
+
+        let error = refuse_rust_in_release(&project, "quests", &source).unwrap_err();
+        assert!(error.to_string().contains("Source Checkout"), "{error}");
+        assert!(error.to_string().contains("lyracore build"), "{error}");
+        refuse_rust_in_release(&project, "bots", &source).unwrap();
+        std::fs::remove_file(source.join("src/mod.rs")).unwrap();
+        refuse_rust_in_release(&project, "quests", &source).unwrap();
+
+        std::fs::create_dir_all(project.packages_dir().join("quests/src")).unwrap();
+        std::fs::write(project.packages_dir().join("quests/src/mod.rs"), "").unwrap();
+        assert!(refuse_enabled_rust_in_release(&project).is_err());
+    }
+
+    #[test]
+    fn a_project_folder_asks_git_nothing_before_an_install() {
+        let tmp = TempDir::new().unwrap();
+        let release = crate::release::tests::release(
+            &tmp.path().join("release"),
+            &crate::release::tests::manifest(),
+        );
+        let folder = crate::cmd::init::run(&tmp.path().join("realm"), Some(&release)).unwrap();
+        let project = ProjectLayout::from_project_folder(&folder, release).unwrap();
+        let stack =
+            crate::proc::fake::FakeStack::new().fail_on("git ls-files", "not a git repository");
+
+        check_not_tracked(
+            &project,
+            &stack.runner(),
+            &PackageName::parse("quests").unwrap(),
+            "a folder",
+        )
+        .unwrap();
+        assert!(stack.calls().is_empty());
+    }
 
     #[test]
     fn a_name_is_usable_exactly_when_the_server_build_would_accept_it() {

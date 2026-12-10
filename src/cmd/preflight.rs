@@ -580,6 +580,10 @@ fn check_db_threading(project: &ProjectLayout, failures: &mut Failures) {
 
 /// Run every check. Returns `Err` if any of them failed.
 pub fn run(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<()> {
+    if project.release().is_some() {
+        println!("The Release's Module was checked when it was built; nothing to preflight.");
+        return Ok(());
+    }
     run_with_schema_skip(project, runner, std::env::var_os(SKIP_SCHEMA_VAR).is_some())
 }
 
