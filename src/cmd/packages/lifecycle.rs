@@ -52,6 +52,7 @@ pub fn enable(project: &ProjectLayout, name: &str) -> Result<()> {
             package.dir.display()
         )));
     }
+    super::refuse_rust_in_release(project, name.as_str(), &package.dir)?;
 
     let destination = project.packages_dir().join(name.as_str());
     let moved = move_package(project, &package, &destination, "enable")?;
@@ -62,7 +63,10 @@ pub fn enable(project: &ProjectLayout, name: &str) -> Result<()> {
     print!("{}", super::provenance_report(package.stamp.as_ref()));
 
     println!();
-    print!("{}", super::activation_steps(&destination));
+    print!(
+        "{}",
+        super::activation_steps(&destination, project.release().is_some())
+    );
     println!();
     println!(
         "undo this move with `lyracore packages disable {}`.",
@@ -123,7 +127,10 @@ pub fn disable(project: &ProjectLayout, realm: &Realm, name: &str, yes: bool) ->
     print!("{}", super::provenance_report(package.stamp.as_ref()));
 
     println!();
-    print!("{}", super::activation_steps(&destination));
+    print!(
+        "{}",
+        super::activation_steps(&destination, project.release().is_some())
+    );
     println!();
     println!(
         "re-enable the source with `lyracore packages enable {}`. This does not restore data deleted by Package Teardown.",

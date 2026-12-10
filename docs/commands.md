@@ -114,7 +114,9 @@ Script and data Packages work in a project folder. Their Datascripts are copied 
 `.lyracore/datascript-stage/` next to a link to the Release's `share/datascripts`, so the same
 relative imports resolve as in a checkout, and the Release's Bun runs them. A Package with Rust
 (`src/mod.rs`) is refused unless the Release's manifest lists it in `packages`; to change Rust,
-work in a Source Checkout and `lyracore build` a Custom Release.
+work in a Source Checkout and `lyracore build` a Custom Release. `packages update` and
+`packages enable` refuse such a Package before they change anything. A Release does not install a
+Package's client content: `client sync` needs a Source Checkout.
 
 ## Commands
 

@@ -256,6 +256,10 @@ fn check_not_tracked(
     name: &PackageName,
     source: &str,
 ) -> Result<()> {
+    // A project folder is not a Git checkout and tracks no Package.
+    if project.release().is_some() {
+        return Ok(());
+    }
     let relative = format!("{}/{}", ProjectLayout::PACKAGES_DIR, name.as_str());
     let tracked = runner.run_and_wait(
         &CommandSpec::new("git")
@@ -591,7 +595,10 @@ pub(crate) fn install(
 
     println!();
     println!("'{}' is installed.", name.as_str());
-    print!("{}", activation_steps(&destination));
+    print!(
+        "{}",
+        activation_steps(&destination, project.release().is_some())
+    );
     Ok(())
 }
 
@@ -976,7 +983,7 @@ fn validate_scaffold_names(reference: &Path, name: &PackageName) -> Result<()> {
     Ok(())
 }
 
-fn activation_steps(package_dir: &Path) -> String {
+fn activation_steps(package_dir: &Path, in_release: bool) -> String {
     let mut text = String::new();
     if ["src", "scripts", "datascripts", "data"]
         .iter()
@@ -984,7 +991,12 @@ fn activation_steps(package_dir: &Path) -> String {
     {
         text.push_str("  lyracore packages apply   prepare and activate installed Packages on your development topology\n");
     }
-    if package_dir.join("client").is_dir() {
+    if package_dir.join("client").is_dir() && in_release {
+        text.push_str(
+            "  client content installs with `lyracore client sync` in a Source Checkout; a Release \
+             does not install it\n",
+        );
+    } else if package_dir.join("client").is_dir() {
         text.push_str("  lyracore client sync      install enabled client content\n");
     }
     text
@@ -1009,7 +1021,7 @@ fn scaffold_next_steps(package_dir: &Path) -> String {
              using this copy beside another. Keep its generated Delta local.\n\n",
         );
     }
-    text.push_str(&activation_steps(package_dir));
+    text.push_str(&activation_steps(package_dir, false));
     text
 }
 
@@ -1297,6 +1309,28 @@ pub(super) mod tests {
         std::fs::create_dir_all(project.packages_dir().join("quests/src")).unwrap();
         std::fs::write(project.packages_dir().join("quests/src/mod.rs"), "").unwrap();
         assert!(refuse_enabled_rust_in_release(&project).is_err());
+    }
+
+    #[test]
+    fn a_project_folder_asks_git_nothing_before_an_install() {
+        let tmp = TempDir::new().unwrap();
+        let release = crate::release::tests::release(
+            &tmp.path().join("release"),
+            &crate::release::tests::manifest(),
+        );
+        let folder = crate::cmd::init::run(&tmp.path().join("realm"), Some(&release)).unwrap();
+        let project = ProjectLayout::from_project_folder(&folder, release).unwrap();
+        let stack =
+            crate::proc::fake::FakeStack::new().fail_on("git ls-files", "not a git repository");
+
+        check_not_tracked(
+            &project,
+            &stack.runner(),
+            &PackageName::parse("quests").unwrap(),
+            "a folder",
+        )
+        .unwrap();
+        assert!(stack.calls().is_empty());
     }
 
     #[test]

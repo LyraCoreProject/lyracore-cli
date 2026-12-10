@@ -230,11 +230,11 @@ fn verify_base_snapshot(project: &ProjectLayout, packages: &[String]) -> Result<
         "no Base Snapshot at {snapshot}. {n} enabled Package(s) carry a Datascript ({names}), and \
          a Datascript reads its base spell data only from it. Build one first, from the fetched vmangos SQLite snapshot and your 1.12.1 \
          client's Data/ directory:\n  \
-         ./{importer_bin} --dump <vmangos SQLite from .import/vmangos/current.json> --dbc <client Data/ dir> --spell-snapshot {snapshot}\nNothing was run.",
+         {importer_bin} --dump <vmangos SQLite from .import/vmangos/current.json> --dbc <client Data/ dir> --spell-snapshot {snapshot}\nNothing was run.",
         snapshot = snapshot.display(),
         n = packages.len(),
         names = packages.join(", "),
-        importer_bin = ProjectLayout::IMPORTER_BIN,
+        importer_bin = project.importer_bin().display(),
     )))
 }
 
