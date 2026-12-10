@@ -338,7 +338,7 @@ impl ProjectLayout {
     pub const IMPORT_MANIFEST_SCRIPT: &'static str = "importer/scripts/import-manifest.sh";
     /// The importer binary `import world` / `import vmaps` build and drive — the machinery stays
     /// in the core repo; this CLI only orders its modes.
-    pub const IMPORTER_BIN: &'static str = "target/debug/lyracore-importer";
+    pub const IMPORTER_BIN: &'static str = "target/release/lyracore-importer";
 
     /// The standalone supervisor artifact tracked in the checkout, installed by `service
     /// reconcile`. The service contract a host must end up with — descriptor limit, stderr
