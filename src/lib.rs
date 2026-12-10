@@ -12,6 +12,7 @@ pub mod http;
 pub mod ops;
 pub mod proc;
 pub mod project;
+pub mod release;
 pub mod rls;
 pub mod state;
 pub mod token;

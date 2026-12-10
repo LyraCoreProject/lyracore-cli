@@ -1,6 +1,6 @@
 //! See docs/commands.md for local Realm startup and process ownership.
 
-mod native;
+pub(crate) mod native;
 pub mod patch;
 mod watch;
 
@@ -146,7 +146,7 @@ impl DevManager {
         let live = record.and_then(|r| inspector.identity(r.pid));
         let serving =
             inspector.serving(&component.health_host(&self.bind), component.health_port());
-        classify(record, live.as_deref(), serving)
+        classify(&self.project, record, live.as_deref(), serving)
     }
 
     // ---- up ----
@@ -186,7 +186,7 @@ impl DevManager {
             ComponentStatus::Healthy | ComponentStatus::External
         ) && gateway == ComponentStatus::Healthy
         {
-            println!("dev stack already up — nothing to do.");
+            println!("the Realm is already up — nothing to do.");
             self.print_status(runner, inspector);
             return Ok(());
         }
@@ -227,7 +227,7 @@ impl DevManager {
         // Before the verification, so a realm that came up wrong is still one `dev down` can stop.
         self.state.save(&self.project.state_file())?;
         self.verify_topology()?;
-        println!("✓ dev stack is up for Account provisioning and world import.");
+        println!("✓ the Realm is up for Account provisioning and world import.");
         println!("  Before play, run `lyracore import`, then `lyracore dev check`.");
         if let ClientBind::Lan(ip) = &self.bind {
             println!(
@@ -351,8 +351,10 @@ impl DevManager {
     /// table", so "which ones are current?" is the question the operator is about to ask, and the
     /// run that knows the answer is this one.
     fn publish(&self, runner: &dyn ProcessRunner) -> Result<()> {
-        println!("· preflight (offline: build, schema, visibility filters)...");
-        preflight::run(&self.project, runner)?;
+        if self.project.release().is_none() {
+            println!("· preflight (offline: build, schema, visibility filters)...");
+            preflight::run(&self.project, runner)?;
+        }
 
         let databases = self.topology.databases();
         let mut published: Vec<&str> = Vec::new();
@@ -368,9 +370,10 @@ impl DevManager {
                 return Err(Error::Process(format!(
                     "{e}\n  publishing {database} failed. Published so far: {}. Still to do: {}.\n  \
                      Every database runs the SAME module, so a partial publish is a schema skew — \
-                     fix the failure and re-run `lyracore dev up`, which republishes all of them.",
+                     fix the failure and re-run `{}`, which republishes all of them.",
                     render_list(&published),
-                    render_list(&databases[published.len() + 1..])
+                    render_list(&databases[published.len() + 1..]),
+                    self.project.start_command()
                 )));
             }
             published.push(database);
@@ -765,10 +768,11 @@ impl DevManager {
         ) {
             return "not checked — SpacetimeDB is not serving".to_string();
         }
-        let Ok(_) = runner.run_and_wait(&describe_command(database)) else {
+        let Ok(_) = runner.run_and_wait(&describe_in(&self.project, database)) else {
             return format!(
-                "UNREACHABLE on {} — run `lyracore dev up` to publish it",
-                ProjectLayout::stdb_uri()
+                "UNREACHABLE on {} — run `{}` to publish it",
+                ProjectLayout::stdb_uri(),
+                self.project.start_command()
             );
         };
         match connected {
@@ -868,7 +872,10 @@ impl DevManager {
             match super::logs::show(&path, all, &mut std::io::stdout().lock()) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    println!("(no log yet — `lyracore dev up` has not started this component)");
+                    println!(
+                        "(no log yet — `{}` has not started this component)",
+                        self.project.start_command()
+                    );
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -957,7 +964,7 @@ impl DevManager {
         match refusal {
             Some(error) => Err(error),
             None => {
-                println!("✓ dev stack stopped.");
+                println!("✓ the Realm stopped.");
                 Ok(())
             }
         }
@@ -1058,19 +1065,22 @@ pub(crate) fn operator_call_failure(
     let message = error.to_string();
     if message.contains("operator not claimed") {
         Error::Process(format!(
-            "{error}\n  the operator identity is not claimed on {database} — run `lyracore dev \
-             up` first (it mints and claims one automatically)."
+            "{error}\n  the operator identity is not claimed on {database} — run `{}` first (it \
+             mints and claims one automatically).",
+            project.start_command()
         ))
     } else if message.contains("operator only") {
         Error::Process(format!(
             "{error}\n  {database} is claimed by a DIFFERENT identity than the one in {} — delete \
-             that file and re-run `lyracore dev up` to fall back to the identity that IS the \
-             operator there.",
-            project.token_file().display()
+             that file and re-run `{}` to fall back to the identity that IS the operator \
+             there.",
+            project.token_file().display(),
+            project.start_command()
         ))
     } else {
         Error::Process(format!(
-            "{error}\n  — is the stack up? check `lyracore dev status`"
+            "{error}\n  — is the stack up? check `{}`",
+            project.status_command()
         ))
     }
 }
@@ -1082,6 +1092,22 @@ fn describe_command(database: &str) -> CommandSpec {
         .arg("--json")
         .arg("-s")
         .arg(ProjectLayout::STDB_SERVER)
+        .arg(database)
+}
+
+/// The probe for this project. A Release asks as its own publisher, never as the user's
+/// `spacetime login`.
+fn describe_in(project: &ProjectLayout, database: &str) -> CommandSpec {
+    if project.release().is_none() {
+        return describe_command(database);
+    }
+    CommandSpec::new("spacetime")
+        .arg("--config-path")
+        .arg(project.native_cli_config().to_string_lossy().to_string())
+        .arg("describe")
+        .arg("--json")
+        .arg("-s")
+        .arg(ProjectLayout::stdb_uri())
         .arg(database)
 }
 
@@ -1127,6 +1153,7 @@ fn smoke_command(
 }
 
 fn classify(
+    project: &ProjectLayout,
     record: Option<&ProcessRecord>,
     live_identity: Option<&str>,
     port_serving: bool,
@@ -1135,13 +1162,16 @@ fn classify(
         (None, _) if port_serving => ComponentStatus::External,
         (None, _) => ComponentStatus::Stopped,
         (Some(record), None) => ComponentStatus::Unhealthy(format!(
-            "recorded PID {} is gone; run `lyracore dev down` then `lyracore dev up`",
-            record.pid
+            "recorded PID {} is gone; run `{}` then `{}`",
+            record.pid,
+            project.stop_command(),
+            project.start_command()
         )),
         (Some(record), Some(found)) if found != record.identity => {
             ComponentStatus::Unhealthy(format!(
-                "PID {} has been reused by another process; run `lyracore dev down --forget`",
-                record.pid
+                "PID {} has been reused by another process; run `{} --forget`",
+                record.pid,
+                project.stop_command()
             ))
         }
         (Some(_), Some(_)) if port_serving => ComponentStatus::Healthy,
@@ -1893,6 +1923,25 @@ mod tests {
     }
 
     #[test]
+    fn a_release_probes_as_its_own_publisher() {
+        let tmp = TempDir::new().unwrap();
+        let release = crate::release::tests::release(
+            &tmp.path().join("release"),
+            &crate::release::tests::manifest(),
+        );
+        let folder = crate::cmd::init::run(&tmp.path().join("realm"), Some(&release)).unwrap();
+        let project = ProjectLayout::from_project_folder(&folder, release).unwrap();
+        assert_eq!(
+            describe_in(&project, "lyracore").render(),
+            format!(
+                "spacetime --config-path {} describe --json -s {} lyracore",
+                project.native_cli_config().display(),
+                ProjectLayout::stdb_uri()
+            )
+        );
+    }
+
+    #[test]
     fn the_database_probe_reads_schema_and_never_writes() {
         for database in Topology::Sharded.databases() {
             let cmd = describe_command(database).render();
@@ -1935,31 +1984,41 @@ mod tests {
 
     #[test]
     fn status_distinguishes_all_four_states() {
+        let tmp = TempDir::new().unwrap();
+        let layout = project(&tmp);
         let ours = record(7, "ours");
-        assert_eq!(classify(None, None, false), ComponentStatus::Stopped);
         assert_eq!(
-            classify(Some(&ours), Some("ours"), false),
+            classify(&layout, None, None, false),
+            ComponentStatus::Stopped
+        );
+        assert_eq!(
+            classify(&layout, Some(&ours), Some("ours"), false),
             ComponentStatus::Starting
         );
         assert_eq!(
-            classify(Some(&ours), Some("ours"), true),
+            classify(&layout, Some(&ours), Some("ours"), true),
             ComponentStatus::Healthy
         );
         assert!(matches!(
-            classify(Some(&ours), None, false),
+            classify(&layout, Some(&ours), None, false),
             ComponentStatus::Unhealthy(_)
         ));
         assert!(matches!(
-            classify(Some(&ours), Some("theirs"), true),
+            classify(&layout, Some(&ours), Some("theirs"), true),
             ComponentStatus::Unhealthy(_)
         ));
-        assert_eq!(classify(None, None, true), ComponentStatus::External);
+        assert_eq!(
+            classify(&layout, None, None, true),
+            ComponentStatus::External
+        );
     }
 
     #[test]
     fn unhealthy_diagnostics_name_the_next_command() {
+        let tmp = TempDir::new().unwrap();
+        let layout = project(&tmp);
         let ours = record(7, "ours");
-        let ComponentStatus::Unhealthy(why) = classify(Some(&ours), None, false) else {
+        let ComponentStatus::Unhealthy(why) = classify(&layout, Some(&ours), None, false) else {
             panic!("expected unhealthy");
         };
         assert!(

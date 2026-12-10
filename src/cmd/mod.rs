@@ -1,5 +1,6 @@
 pub mod account;
 pub mod bindings;
+pub mod build;
 pub mod character;
 pub mod client;
 pub mod config;
@@ -8,6 +9,7 @@ pub mod doctor;
 pub mod editor;
 mod gateway_log;
 pub mod import;
+pub mod init;
 mod logs;
 pub mod packages;
 pub mod preflight;
@@ -16,13 +18,13 @@ pub mod publish;
 pub mod sql;
 pub mod update;
 
-use crate::project::{ClientBind, Component, Topology};
+use crate::project::{ClientBind, Component, ProjectLayout, Topology};
 use crate::{Error, Result};
 use account::PasswordSource;
 use import::{ImportOptions, VmapOptions};
 
 pub mod help;
-pub use help::{USAGE, USAGE_ALL};
+pub use help::{RELEASE_USAGE, USAGE, USAGE_ALL};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -128,6 +130,20 @@ pub enum Command {
     Update {
         reset_mirror: bool,
     },
+    Build(build::BuildOptions),
+    Init {
+        folder: String,
+    },
+    Start {
+        bind: ClientBind,
+    },
+    Stop {
+        forget: bool,
+    },
+    Status,
+    Logs {
+        all: bool,
+    },
     Help,
     HelpAll,
     HelpTopic(String),
@@ -152,6 +168,28 @@ impl Command {
             },
 
             ["doctor"] => Ok(Command::Doctor),
+            ["build", rest @ ..] => parse_build(rest),
+            ["init", folder] if !folder.starts_with('-') => Ok(Command::Init {
+                folder: (*folder).to_string(),
+            }),
+            ["init", ..] => Err(Error::Usage("usage: lyracore init FOLDER".into())),
+            ["start"] => Ok(Command::Start {
+                bind: ClientBind::Loopback,
+            }),
+            ["start", "--lan", ip] => Ok(Command::Start {
+                bind: ClientBind::parse_lan(ip)?,
+            }),
+            ["start", ..] => Err(Error::Usage("usage: lyracore start [--lan IP]".into())),
+            ["stop"] => Ok(Command::Stop { forget: false }),
+            ["stop", "--forget"] => Ok(Command::Stop { forget: true }),
+            ["stop", ..] => Err(Error::Usage("usage: lyracore stop [--forget]".into())),
+            ["status"] => Ok(Command::Status),
+            ["status", other, ..] => Err(Error::Usage(format!(
+                "`status` takes no arguments (got '{other}')"
+            ))),
+            ["logs"] => Ok(Command::Logs { all: false }),
+            ["logs", "--all"] => Ok(Command::Logs { all: true }),
+            ["logs", ..] => Err(Error::Usage("usage: lyracore logs [--all]".into())),
             ["bindings"] => Ok(Command::Bindings { check: false }),
             ["bindings", "--check"] => Ok(Command::Bindings { check: true }),
             ["bindings", ..] => Err(Error::Usage("usage: lyracore bindings [--check]".into())),
@@ -352,6 +390,125 @@ impl Command {
             ))),
 
             [other, ..] => Err(Error::Usage(format!("unknown command '{other}'"))),
+        }
+    }
+}
+
+fn parse_build(args: &[&str]) -> Result<Command> {
+    let mut options = build::BuildOptions::default();
+    let mut rest = args;
+    while let Some((flag, tail)) = rest.split_first() {
+        let slot = match *flag {
+            "--version" => &mut options.version,
+            "--out" => &mut options.out,
+            other => {
+                return Err(Error::Usage(format!(
+                    "unknown `build` option '{other}'; usage: lyracore build [--version VERSION] \
+                     [--out DIR]"
+                )))
+            }
+        };
+        match tail.split_first() {
+            Some((value, after)) if slot.is_none() && !value.starts_with('-') => {
+                *slot = Some((*value).to_string());
+                rest = after;
+            }
+            _ => {
+                return Err(Error::Usage(format!(
+                    "`build {flag}` needs one value, given once"
+                )))
+            }
+        }
+    }
+    Ok(Command::Build(options))
+}
+
+/// Where a command may run.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Place {
+    /// Anywhere, including outside any Realm.
+    Anywhere,
+    /// In a Source Checkout or a project folder.
+    Either,
+    SourceCheckout,
+    /// In a project folder. The Source Checkout's own command for the same job.
+    ProjectFolder(&'static str),
+}
+
+impl Command {
+    pub fn place(&self) -> Place {
+        match self {
+            Command::Help
+            | Command::HelpAll
+            | Command::HelpTopic(_)
+            | Command::Init { .. }
+            | Command::ProductionStatus(_) => Place::Anywhere,
+            Command::Start { .. } => Place::ProjectFolder("lyracore dev up"),
+            Command::Stop { .. } => Place::ProjectFolder("lyracore dev down"),
+            Command::Status => Place::ProjectFolder("lyracore dev status"),
+            Command::Logs { .. } => Place::ProjectFolder("lyracore dev logs"),
+            Command::AccountCreate { .. }
+            | Command::CharacterGm { .. }
+            | Command::Sql { .. }
+            | Command::ImportWorld(_)
+            | Command::ImportCheck { .. }
+            | Command::ImportVmaps { .. }
+            | Command::ConfigShow
+            | Command::ConfigSetClientData { .. }
+            | Command::PackagesAdd { .. }
+            | Command::PackagesUpdate { .. }
+            | Command::PackagesList
+            | Command::PackagesBuild
+            | Command::PackagesCheck
+            | Command::PackagesEnable { .. }
+            | Command::PackagesDisable { .. }
+            | Command::PackagesRemove { .. }
+            | Command::PackagesApply(_)
+            | Command::PackagesConfig(_) => Place::Either,
+            Command::Doctor
+            | Command::Preflight
+            | Command::Editor
+            | Command::Bindings { .. }
+            | Command::Publish { .. }
+            | Command::DevUp { .. }
+            | Command::DevWatch { .. }
+            | Command::DevStatus
+            | Command::DevLogs { .. }
+            | Command::DevCheck
+            | Command::DevSmoke { .. }
+            | Command::DevDown { .. }
+            | Command::ClientSync
+            | Command::ClientPack { .. }
+            | Command::PackagesNew { .. }
+            | Command::Update { .. }
+            | Command::Build(_) => Place::SourceCheckout,
+        }
+    }
+
+    /// Refuse a command run in the wrong kind of folder, naming the command that fits.
+    pub fn check_place(&self, project: &ProjectLayout, name: &str) -> Result<()> {
+        match (self.place(), project.release().is_some()) {
+            (Place::SourceCheckout, true) => Err(Error::Usage(match self {
+                Command::DevUp { .. }
+                | Command::DevDown { .. }
+                | Command::DevStatus
+                | Command::DevLogs { .. } => format!(
+                    "`lyracore {name}` is for a Source Checkout. In a project folder, use \
+                     `lyracore start`, `stop`, `status` and `logs`."
+                ),
+                Command::Build(_) => "`lyracore build` makes a Release from a Source Checkout; \
+                     clone LyraCore to build one."
+                    .to_string(),
+                _ => format!(
+                    "`lyracore {name}` needs a Source Checkout; a project folder runs a Release's \
+                     prebuilt Module."
+                ),
+            })),
+            (Place::ProjectFolder(checkout), false) => Err(Error::Usage(format!(
+                "`lyracore {name}` runs a Release's project folder. In a Source Checkout, use \
+                 `{checkout}`."
+            ))),
+            _ => Ok(()),
         }
     }
 }
@@ -922,6 +1079,83 @@ fn parse_import_vmaps(args: &[&str]) -> Result<Command> {
 
 #[cfg(test)]
 mod tests {
+    fn command(args: &[&str]) -> Command {
+        Command::parse(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>()).unwrap()
+    }
+
+    #[test]
+    fn a_project_folder_refuses_source_checkout_commands_and_names_the_release_ones() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let release = crate::release::tests::release(
+            &tmp.path().join("release"),
+            &crate::release::tests::manifest(),
+        );
+        let folder = init::run(&tmp.path().join("realm"), Some(&release)).unwrap();
+        let project = ProjectLayout::from_project_folder(&folder, release).unwrap();
+        let error = command(&["dev", "up"])
+            .check_place(&project, "dev up")
+            .unwrap_err();
+        assert!(error.to_string().contains("`lyracore start`"), "{error}");
+        for args in [
+            &["build"][..],
+            &["publish"],
+            &["preflight"],
+            &["packages", "new", "x"],
+        ] {
+            let error = command(args).check_place(&project, args[0]).unwrap_err();
+            assert_eq!(error.exit_code(), crate::error::EXIT_USAGE, "{args:?}");
+        }
+        for args in [
+            &["start"][..],
+            &["stop"],
+            &["status"],
+            &["logs"],
+            &["import", "--accept"],
+            &["account", "create", "ALICE"],
+            &["packages", "apply"],
+        ] {
+            command(args).check_place(&project, args[0]).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_source_checkout_refuses_the_release_commands_and_names_dev() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        let project = ProjectLayout::from_root(tmp.path()).unwrap();
+        for (args, named) in [
+            (&["start"][..], "lyracore dev up"),
+            (&["stop"], "lyracore dev down"),
+            (&["status"], "lyracore dev status"),
+            (&["logs"], "lyracore dev logs"),
+        ] {
+            let error = command(args).check_place(&project, args[0]).unwrap_err();
+            assert!(error.to_string().contains(named), "{error}");
+        }
+        command(&["build", "--version", "0.1.0"])
+            .check_place(&project, "build")
+            .unwrap();
+    }
+
+    #[test]
+    fn build_takes_a_version_and_an_output_folder_once_each() {
+        assert_eq!(
+            command(&["build", "--out", "dist", "--version", "0.1.0-alpha.1"]),
+            Command::Build(build::BuildOptions {
+                version: Some("0.1.0-alpha.1".into()),
+                out: Some("dist".into()),
+            })
+        );
+        let args = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        for bad in [
+            &["build", "--version"][..],
+            &["build", "--version", "1", "--version", "2"],
+            &["build", "--target", "x"],
+        ] {
+            assert!(Command::parse(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
     use super::*;
 
     fn parse(line: &str) -> Result<Command> {
@@ -1040,6 +1274,16 @@ mod tests {
             }
         );
         assert!(parse("dev logs realm-core").is_err());
+    }
+
+    #[test]
+    fn stop_takes_forget_and_nothing_else() {
+        assert_eq!(parse("stop").unwrap(), Command::Stop { forget: false });
+        assert_eq!(
+            parse("stop --forget").unwrap(),
+            Command::Stop { forget: true }
+        );
+        assert!(parse("stop --all").is_err());
     }
 
     #[test]

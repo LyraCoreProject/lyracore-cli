@@ -18,6 +18,23 @@ USAGE:
 
 Run `lyracore help --all` to see every command.";
 
+pub const RELEASE_USAGE: &str = "\
+lyracore: run a LyraCore vanilla WoW Realm from this Release
+
+USAGE:
+  lyracore init FOLDER     make a project folder, then run the rest inside it
+  lyracore start           start the Realm
+  lyracore account create USER
+                           provision an Account with your chosen password
+  lyracore import          import world content from public game data and
+                           your own 1.12.1 client before play
+  lyracore packages add NAME
+                           install a script or data Package
+  lyracore status          report the Realm's processes and Shard
+  lyracore stop            stop the Realm
+
+Run `lyracore help --all` to see every command.";
+
 struct Entry {
     path: &'static str,
     usage: &'static str,
@@ -36,6 +53,12 @@ macro_rules! commands {
 }
 commands! {
     "doctor", "doctor", "Check prerequisites for dev up.";
+    "build", "build [--version VERSION] [--out DIR]", "Make a Release for this machine from a Source Checkout: the Native Host, the Module with debug_reducers and the enabled Packages' Rust, the importer, Bun and a private SpacetimeDB CLI. Writes a .tar.gz under target/lyracore-release/ unless --out names another folder.";
+    "init", "init FOLDER", "Make a project folder for this Release. Run the Release commands inside it.";
+    "start", "start [--lan IP]", "Start a Release's Realm from its project folder, with the Release's prebuilt Native Host and Module. --lan serves game clients on a private address.";
+    "stop", "stop [--forget]", "Stop the Realm that start started. --forget drops the process records without signalling them.";
+    "status", "status", "Report the Realm's Native Host, listeners and Shard.";
+    "logs", "logs [--all]", "Show the last 100 lines (up to 64 KiB) of the Native Host log. --all streams the complete file.";
     "bindings", "bindings [--check]", "Prepare Gateway Rust bindings outside the source tree. --check reports freshness as JSON without generating files.";
     "preflight", "preflight", "Validate the deploy build, schema, filters and artifact identities offline.";
     "publish", "publish [DATABASE ...] [--skip-preflight] [--server URL]", "Publish the Module. Native checkouts accept an explicit loopback HTTP URL with --server and use their private publisher credential. --skip-preflight skips the offline checks. Legacy checkouts retain their upgrade Gates. Data-wiping flags are refused.";

@@ -139,24 +139,26 @@ fn publish_command_to(
             .arg("--config-path")
             .arg(project.native_cli_config().to_string_lossy());
     }
-    Ok(command
-        .arg("publish")
-        .arg("-s")
-        .arg(server)
-        .arg("-p")
-        .arg(project.module_dir().to_string_lossy().to_string())
-        .arg(format!(
-            "--build-options={}",
-            ProjectLayout::DEPLOY_FEATURES
-        ))
-        .arg("--yes")
-        .arg(database))
+    command = command.arg("publish").arg("-s").arg(server);
+    command = match project.release() {
+        Some(release) => command
+            .arg("--bin-path")
+            .arg(release.module_wasm().to_string_lossy()),
+        None => command
+            .arg("-p")
+            .arg(project.module_dir().to_string_lossy().to_string())
+            .arg(format!(
+                "--build-options={}",
+                ProjectLayout::DEPLOY_FEATURES
+            )),
+    };
+    Ok(command.arg("--yes").arg(database))
 }
 
 fn require_native_configuration(project: &ProjectLayout, server: &str) -> Result<()> {
     validate_native_server(server)?;
     if !project.native_cli_config().is_file() {
-        return Err(Error::Usage("native publishing requires its private publisher configuration; run `lyracore dev up` to prepare it".into()));
+        return Err(Error::Usage(format!("native publishing requires its private publisher configuration; run `{}` to prepare it", project.start_command())));
     }
     let state = RuntimeState::load(&project.state_file())?;
     let port = server
@@ -171,7 +173,10 @@ fn require_native_configuration(project: &ProjectLayout, server: &str) -> Result
     if port == Some(ProjectLayout::STDB_PORT)
         && (!state.native_runtime || state.spacetime.is_none())
     {
-        return Err(Error::Usage("native publishing on port 3000 requires a recorded Native Host; run `lyracore dev up` first".into()));
+        return Err(Error::Usage(format!(
+            "native publishing on port 3000 requires a recorded Native Host; run `{}` first",
+            project.start_command()
+        )));
     }
     Ok(())
 }
@@ -193,7 +198,7 @@ pub(crate) fn require_native_host(
                 inspector.identity(record.pid).as_deref() == Some(record.identity.as_str())
             });
             if !live || !inspector.serving(&address.ip().to_string(), address.port()) {
-                return Err(Error::Usage("native publishing on port 3000 requires the recorded Native Host to be running; run `lyracore dev up` first".into()));
+                return Err(Error::Usage(format!("native publishing on port 3000 requires the recorded Native Host to be running; run `{}` first", project.start_command())));
             }
         }
     }

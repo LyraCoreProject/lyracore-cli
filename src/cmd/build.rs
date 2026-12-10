@@ -1,0 +1,796 @@
+//! `lyracore build`: make a Release for this machine from a Source Checkout. The layout is in
+//! docs/commands.md#releases.
+use crate::cmd::dev::native::prepare_host_command;
+use crate::cmd::doctor;
+use crate::cmd::preflight::module_command;
+use crate::proc::{CommandSpec, ProcessRunner};
+use crate::project::ProjectLayout;
+use crate::release::{Manifest, Release, LAUNCHER_SCRIPT, MODULE_FEATURES};
+use crate::{Error, Result};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct BuildOptions {
+    pub version: Option<String>,
+    pub out: Option<String>,
+}
+
+/// `datascripts/bun-downloads.json`: the Bun each platform's Release ships, pinned by digest.
+#[derive(Deserialize)]
+struct BunDownloads {
+    version: String,
+    license_sha256: String,
+    assets: BTreeMap<String, BunAsset>,
+}
+
+#[derive(Deserialize)]
+struct BunAsset {
+    name: String,
+    sha256: String,
+}
+
+const BUN_DOWNLOADS: &str = "datascripts/bun-downloads.json";
+
+/// The Datascript toolchain a Release carries, without tests or local output.
+const DATASCRIPT_ENTRIES: [&str; 6] = [
+    "package.json",
+    "bun.lock",
+    "tsconfig.json",
+    "lib",
+    "runtime-scripts",
+    "src",
+];
+
+/// Returns the archive it wrote.
+pub fn run(
+    project: &ProjectLayout,
+    runner: &dyn ProcessRunner,
+    options: &BuildOptions,
+) -> Result<PathBuf> {
+    let (os, arch, glibc) = host_platform(runner)?;
+    let core_commit = runner
+        .run_and_wait(
+            &CommandSpec::new("git")
+                .arg("rev-parse")
+                .arg("HEAD")
+                .cwd(&project.root),
+        )?
+        .trim()
+        .to_string();
+    let version = match &options.version {
+        Some(version) => version.clone(),
+        None => format!("custom-{}", &core_commit[..core_commit.len().min(8)]),
+    };
+    validate_version(&version)?;
+    let manifest = Manifest {
+        version,
+        core_commit,
+        os,
+        arch,
+        glibc,
+        module_features: MODULE_FEATURES.iter().map(|f| f.to_string()).collect(),
+        packages: rust_packages(project)?,
+    };
+    let bun = bun_download(project, &manifest.platform())?;
+    doctor::require_python(runner)?;
+    doctor::ensure_host_toolchain(project, runner)?;
+    let channel = doctor::host_channel(project)?;
+
+    let out = options.out.as_ref().map_or_else(
+        || project.root.join("target/lyracore-release"),
+        PathBuf::from,
+    );
+    let name = manifest.archive_name();
+    let stage = out.join(&name);
+    if stage.exists() {
+        std::fs::remove_dir_all(&stage)?;
+    }
+    for dir in ["bin", Release::TOOLS_DIR, "share/importer", "licenses"] {
+        std::fs::create_dir_all(stage.join(dir))?;
+    }
+    let tools = stage.join(Release::TOOLS_DIR);
+    println!(
+        "Building LyraCore {} for {} into {}",
+        manifest.version,
+        manifest.platform(),
+        stage.display()
+    );
+    if !manifest.packages.is_empty() {
+        println!(
+            "Compiling the Rust of these Packages into the Module: {}",
+            manifest.packages.join(", ")
+        );
+    }
+
+    println!("== Module ({})", MODULE_FEATURES.join(", "));
+    runner.run_streaming(
+        &module_command(project, "cargo")
+            .arg("build")
+            .arg("--locked")
+            .arg("--release")
+            .arg("--target")
+            .arg("wasm32-unknown-unknown")
+            .arg("-p")
+            .arg(ProjectLayout::MODULE_PACKAGE)
+            .arg(format!("--features={}", MODULE_FEATURES.join(","))),
+    )?;
+    let target = target_dir(project, runner)?;
+    let wasm = stage.join("share/module.wasm");
+    copy(
+        &target.join("wasm32-unknown-unknown/release/lyracore_module.wasm"),
+        &wasm,
+    )?;
+
+    println!("== importer and Package checker");
+    runner.run_streaming(
+        &CommandSpec::new("cargo")
+            .arg("build")
+            .arg("--locked")
+            .arg("--release")
+            .arg("-p")
+            .arg("lyracore-importer")
+            .arg("--bin")
+            .arg("lyracore-importer")
+            .arg("-p")
+            .arg("lyracore-package-delta")
+            .arg("--bin")
+            .arg("lyracore-delta-check")
+            .cwd(&project.root),
+    )?;
+    for binary in ["lyracore-importer", "lyracore-delta-check"] {
+        copy(&target.join("release").join(binary), &tools.join(binary))?;
+    }
+
+    println!("== Native Host and SpacetimeDB CLI");
+    let checkout = project.host_checkout();
+    // Both builds write to the checkout's own target folder, where the copies below read them.
+    runner.run_streaming(&prepare_host_command(project, &checkout, true))?;
+    runner.run_streaming(
+        &CommandSpec::new("cargo")
+            .env_remove("CARGO_TARGET_DIR")
+            .arg(format!("+{channel}"))
+            .arg("build")
+            .arg("--release")
+            .arg("--locked")
+            .arg("-p")
+            .arg("spacetimedb-cli")
+            // The profile prepare-host.py builds the Host with, so the shared crates are reused.
+            .env("CARGO_PROFILE_RELEASE_DEBUG", "0")
+            .env("CARGO_PROFILE_RELEASE_LTO", "false")
+            .cwd(&checkout),
+    )?;
+    let host_target = checkout.join("target/release");
+    copy(
+        &host_target.join("spacetimedb-standalone"),
+        &tools.join("spacetimedb-standalone"),
+    )?;
+    copy(
+        &host_target.join("spacetimedb-cli"),
+        &tools.join("spacetime"),
+    )?;
+    copy(
+        &checkout.join("LICENSE.txt"),
+        &stage.join("licenses/SpacetimeDB-LICENSE.txt"),
+    )?;
+
+    println!("== Bun {}", bun.version);
+    let downloads = project.state_dir.join("downloads");
+    std::fs::create_dir_all(&downloads)?;
+    let asset = &bun.assets[&manifest.platform()];
+    let archive = downloads.join(format!("{}-{}.zip", asset.name, bun.version));
+    fetch(
+        runner,
+        &format!(
+            "https://github.com/oven-sh/bun/releases/download/bun-v{}/{}.zip",
+            bun.version, asset.name
+        ),
+        &archive,
+        &asset.sha256,
+    )?;
+    let unpacked = downloads.join(format!("bun-{}", bun.version));
+    runner.run_and_wait(
+        &CommandSpec::new("unzip")
+            .arg("-q")
+            .arg("-o")
+            .arg(archive.to_string_lossy())
+            .arg("-d")
+            .arg(unpacked.to_string_lossy()),
+    )?;
+    copy(&unpacked.join(&asset.name).join("bun"), &tools.join("bun"))?;
+    let bun_license = downloads.join(format!("bun-{}-LICENSE.md", bun.version));
+    fetch(
+        runner,
+        &format!(
+            "https://raw.githubusercontent.com/oven-sh/bun/bun-v{}/LICENSE.md",
+            bun.version
+        ),
+        &bun_license,
+        &bun.license_sha256,
+    )?;
+    copy(&bun_license, &stage.join("licenses/Bun-LICENSE.md"))?;
+
+    println!("== Datascript toolchain");
+    let datascripts = stage.join("share/datascripts");
+    for entry in DATASCRIPT_ENTRIES {
+        copy_tree(
+            &project.datascripts_dir().join(entry),
+            &datascripts.join(entry),
+        )?;
+    }
+    runner.run_streaming(
+        &CommandSpec::new(tools.join("bun").to_string_lossy())
+            .arg("install")
+            .arg("--frozen-lockfile")
+            .cwd(&datascripts),
+    )?;
+    runner.run_streaming(
+        &CommandSpec::new(tools.join("spacetime").to_string_lossy())
+            .arg("generate")
+            .arg("--lang")
+            .arg("typescript")
+            .arg("--bin-path")
+            .arg(wasm.to_string_lossy())
+            .arg("--out-dir")
+            .arg(
+                datascripts
+                    .join(ProjectLayout::DATASCRIPT_TYPES_DIR)
+                    .to_string_lossy(),
+            )
+            .arg("--no-config")
+            .arg("-y")
+            .cwd(&datascripts),
+    )?;
+
+    for file in [
+        ProjectLayout::PULL_VMANGOS_FILE,
+        ProjectLayout::VMANGOS_LOCK_FILE,
+        ProjectLayout::IMPORT_MANIFEST_FILE,
+    ] {
+        copy(
+            &project.importer_scripts_dir().join(file),
+            &stage.join("share/importer").join(file),
+        )?;
+    }
+    for file in ["LICENSE-MIT", "LICENSE-APACHE"] {
+        copy(&project.root.join(file), &stage.join("licenses").join(file))?;
+    }
+    std::fs::write(
+        stage.join("licenses/README.md"),
+        licence_notice(&bun.version),
+    )?;
+
+    copy(&std::env::current_exe()?, &tools.join("lyracore"))?;
+    for binary in [
+        "lyracore",
+        "lyracore-importer",
+        "lyracore-delta-check",
+        "spacetimedb-standalone",
+        "spacetime",
+    ] {
+        runner
+            .run_and_wait(&CommandSpec::new("strip").arg(tools.join(binary).to_string_lossy()))?;
+    }
+    write_executable(&stage.join(Release::LAUNCHER), LAUNCHER_SCRIPT)?;
+    std::fs::write(
+        stage.join(Release::MANIFEST),
+        serde_json::to_string_pretty(&manifest)? + "\n",
+    )?;
+
+    let tarball = out.join(format!("{name}.tar.gz"));
+    runner.run_and_wait(
+        &CommandSpec::new("tar")
+            .arg("-czf")
+            .arg(tarball.to_string_lossy())
+            .arg("-C")
+            .arg(out.to_string_lossy())
+            .arg(&name),
+    )?;
+    std::fs::write(
+        out.join(format!("{name}.tar.gz.sha256")),
+        format!("{}  {name}.tar.gz\n", sha256(&tarball)?),
+    )?;
+    println!("Built {}", tarball.display());
+    Ok(tarball)
+}
+
+fn host_platform(runner: &dyn ProcessRunner) -> Result<(String, String, Option<String>)> {
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    if !matches!(os, "linux" | "macos") || !matches!(arch, "x86_64" | "aarch64") {
+        return Err(Error::Usage(format!(
+            "`lyracore build` makes Releases for Linux and macOS on x86_64 or aarch64, not {os} \
+             {arch}"
+        )));
+    }
+    let glibc = if os == "linux" {
+        let banner = runner
+            .run_and_wait(&CommandSpec::new("getconf").arg("GNU_LIBC_VERSION"))
+            .ok();
+        let version = banner
+            .as_deref()
+            .and_then(|banner| banner.trim().strip_prefix("glibc "))
+            .map(str::to_string)
+            .ok_or_else(|| {
+                Error::PrerequisiteMissing(
+                    "`lyracore build` needs a glibc Linux; `getconf GNU_LIBC_VERSION` named none"
+                        .into(),
+                )
+            })?;
+        Some(version)
+    } else {
+        None
+    };
+    Ok((os.to_string(), arch.to_string(), glibc))
+}
+
+fn validate_version(version: &str) -> Result<()> {
+    let valid = !version.is_empty()
+        && version.len() <= 64
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+        && version.as_bytes()[0].is_ascii_alphanumeric();
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::Usage(format!(
+            "a Release version holds letters, digits, `.`, `-` and `+`, such as 0.1.0-alpha.1; \
+             got '{version}'"
+        )))
+    }
+}
+
+/// The enabled Packages whose Rust `module/build.rs` compiles into the Module.
+fn rust_packages(project: &ProjectLayout) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    let dir = project.packages_dir();
+    if !dir.is_dir() {
+        return Ok(names);
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.path().join("src/mod.rs").is_file() {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn bun_download(project: &ProjectLayout, platform: &str) -> Result<BunDownloads> {
+    let path = project.root.join(BUN_DOWNLOADS);
+    let downloads: BunDownloads =
+        serde_json::from_slice(&std::fs::read(&path).map_err(|error| {
+            Error::PrerequisiteMissing(format!("cannot read {}: {error}", path.display()))
+        })?)?;
+    let required = doctor::required_bun(project)?.to_string();
+    if downloads.version != required {
+        return Err(Error::PrerequisiteMissing(format!(
+            "{} pins Bun {}, but datascripts/package.json requires {required}; update the pins",
+            path.display(),
+            downloads.version
+        )));
+    }
+    if !downloads.assets.contains_key(platform) {
+        return Err(Error::PrerequisiteMissing(format!(
+            "{} pins no Bun for {platform}",
+            path.display()
+        )));
+    }
+    Ok(downloads)
+}
+
+fn target_dir(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<PathBuf> {
+    let metadata = runner.run_and_wait(
+        &CommandSpec::new("cargo")
+            .arg("metadata")
+            .arg("--format-version")
+            .arg("1")
+            .arg("--no-deps")
+            .arg("--locked")
+            .cwd(&project.root),
+    )?;
+    let value: serde_json::Value = serde_json::from_str(&metadata)?;
+    value["target_directory"]
+        .as_str()
+        .map(PathBuf::from)
+        .ok_or_else(|| Error::Process("`cargo metadata` named no target directory".into()))
+}
+
+/// Download `url` to `path` unless a file with the pinned digest is already there.
+fn fetch(runner: &dyn ProcessRunner, url: &str, path: &Path, digest: &str) -> Result<()> {
+    if path.is_file() && sha256(path)? == digest {
+        return Ok(());
+    }
+    let partial = path.with_extension("partial");
+    runner.run_and_wait(
+        &CommandSpec::new("curl")
+            .arg("--fail")
+            .arg("--location")
+            .arg("--retry")
+            .arg("3")
+            .arg("--silent")
+            .arg("--show-error")
+            .arg("--output")
+            .arg(partial.to_string_lossy())
+            .arg(url),
+    )?;
+    let found = sha256(&partial)
+        .map_err(|error| Error::Process(format!("downloading {url} left no file ({error})")))?;
+    if found != digest {
+        let _ = std::fs::remove_file(&partial);
+        return Err(Error::Process(format!(
+            "{url} has SHA-256 {found}, not the pinned {digest}; nothing was built from it"
+        )));
+    }
+    std::fs::rename(&partial, path)?;
+    Ok(())
+}
+
+fn sha256(path: &Path) -> Result<String> {
+    let bytes = std::fs::read(path)?;
+    Ok(Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+fn copy(from: &Path, to: &Path) -> Result<()> {
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(from, to).map_err(|error| {
+        Error::Process(format!(
+            "cannot copy {} to {}: {error}",
+            from.display(),
+            to.display()
+        ))
+    })?;
+    Ok(())
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    if from.is_file() {
+        return copy(from, to);
+    }
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from).map_err(|error| {
+        Error::Process(format!(
+            "cannot copy {} to {}: {error}",
+            from.display(),
+            to.display()
+        ))
+    })? {
+        let entry = entry?;
+        if entry.file_name() == "node_modules" {
+            continue;
+        }
+        copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+    }
+    Ok(())
+}
+
+fn write_executable(path: &Path, text: &str) -> Result<()> {
+    std::fs::write(path, text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+fn licence_notice(bun_version: &str) -> String {
+    format!(
+        "# Licences\n\n\
+         - LyraCore (`libexec/lyracore`, `libexec/lyracore-importer`, \
+         `libexec/lyracore-delta-check`, `share/module.wasm`, `share/datascripts/` outside \
+         `node_modules/`, `share/importer/`): MIT or Apache 2.0, at your option. See LICENSE-MIT \
+         and LICENSE-APACHE.\n\
+         - `libexec/spacetimedb-standalone` (the Native Host, SpacetimeDB with LyraCore's \
+         patches) and `libexec/spacetime` (the SpacetimeDB CLI): Business Source License 1.1. See \
+         SpacetimeDB-LICENSE.txt.\n\
+         - `libexec/bun` (Bun {bun_version}): MIT, with statically linked libraries under their \
+         own licences. See Bun-LICENSE.md.\n\
+         - `share/datascripts/node_modules/`: each package's own licence file.\n"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proc::fake::{Call, FakeStack, FAKE_RUST_VERSION};
+    use tempfile::TempDir;
+
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn platform() -> String {
+        format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    /// A checkout whose build outputs already exist, so the fake runner's builds "produce" them.
+    fn checkout(tmp: &TempDir) -> ProjectLayout {
+        let root = tmp.path();
+        write(&root.join("Cargo.toml"), "[workspace]\n");
+        write(
+            &root.join("native-host/rust-toolchain.toml"),
+            &format!("[toolchain]\nchannel = \"{FAKE_RUST_VERSION}\"\n"),
+        );
+        write(&root.join("native-host/prepare-host.py"), "");
+        write(
+            &root.join("datascripts/package.json"),
+            r#"{"engines":{"bun":"1.4.3"}}"#,
+        );
+        for file in [
+            "bun.lock",
+            "tsconfig.json",
+            "lib/index.ts",
+            "runtime-scripts/build-scripts.ts",
+            "src/reference.ts",
+        ] {
+            write(&root.join("datascripts").join(file), "{}");
+        }
+        write(&root.join("datascripts/node_modules/left-out.js"), "");
+        write(&root.join("datascripts/tests/left-out.test.ts"), "");
+        let bun_zip = b"bun archive";
+        let licence = b"Bun itself is MIT-licensed.";
+        write(
+            &root.join(BUN_DOWNLOADS),
+            &serde_json::json!({
+                "version": "1.4.3",
+                "license_sha256": hex(licence),
+                "assets": { platform(): { "name": "bun-test", "sha256": hex(bun_zip) } },
+            })
+            .to_string(),
+        );
+        let downloads = root.join(".lyracore/downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::write(downloads.join("bun-test-1.4.3.zip"), bun_zip).unwrap();
+        std::fs::write(downloads.join("bun-1.4.3-LICENSE.md"), licence).unwrap();
+        write(&downloads.join("bun-1.4.3/bun-test/bun"), "bun");
+        for file in ["pull-vmangos.py", "vmangos.lock", "import-manifest.sh"] {
+            write(&root.join("importer/scripts").join(file), file);
+        }
+        for file in ["LICENSE-MIT", "LICENSE-APACHE"] {
+            write(&root.join(file), file);
+        }
+        write(
+            &root.join("target/wasm32-unknown-unknown/release/lyracore_module.wasm"),
+            "wasm",
+        );
+        for binary in ["lyracore-importer", "lyracore-delta-check"] {
+            write(&root.join("target/release").join(binary), binary);
+        }
+        let host = root.join(".lyracore/native-host/SpacetimeDB");
+        for binary in ["spacetimedb-standalone", "spacetimedb-cli"] {
+            write(&host.join("target/release").join(binary), binary);
+        }
+        write(&host.join("LICENSE.txt"), "Business Source License 1.1");
+        for version in ["0.1.0-alpha.1", "custom-01234567"] {
+            write(
+                &root.join(format!(
+                    "target/lyracore-release/lyracore-{version}-{}.tar.gz",
+                    platform()
+                )),
+                "the archive tar writes",
+            );
+        }
+        write(&root.join("packages/README.md"), "");
+        write(&root.join("packages/bots/src/mod.rs"), "");
+        write(&root.join("packages/quests/data/x.json"), "");
+        ProjectLayout::from_root(root).unwrap()
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    fn stack(project: &ProjectLayout) -> FakeStack {
+        FakeStack::new()
+            .with_stdout("git rev-parse HEAD", &format!("{COMMIT}\n"))
+            .with_stdout("getconf GNU_LIBC_VERSION", "glibc 2.35\n")
+            .with_stdout(
+                "cargo metadata",
+                &serde_json::json!({ "target_directory": project.root.join("target") }).to_string(),
+            )
+    }
+
+    fn build(project: &ProjectLayout, stack: &FakeStack) -> Result<PathBuf> {
+        run(
+            project,
+            &stack.runner(),
+            &BuildOptions {
+                version: Some("0.1.0-alpha.1".into()),
+                out: None,
+            },
+        )
+    }
+
+    #[test]
+    fn a_build_lays_out_a_release_with_its_manifest_and_archive() {
+        let tmp = TempDir::new().unwrap();
+        let project = checkout(&tmp);
+        let stack = stack(&project);
+
+        let tarball = build(&project, &stack).unwrap();
+
+        let name = format!("lyracore-0.1.0-alpha.1-{}", platform());
+        let out = project.root.join("target/lyracore-release");
+        assert_eq!(tarball, out.join(format!("{name}.tar.gz")));
+        let release = Release::load(&out.join(&name)).unwrap();
+        assert_eq!(release.manifest.version, "0.1.0-alpha.1");
+        assert_eq!(release.manifest.core_commit, COMMIT);
+        assert_eq!(release.manifest.platform(), platform());
+        if cfg!(target_os = "linux") {
+            assert_eq!(release.manifest.glibc.as_deref(), Some("2.35"));
+        }
+        assert_eq!(release.manifest.module_features, ["debug_reducers"]);
+        assert_eq!(release.manifest.packages, ["bots"]);
+        for file in [
+            "bin/lyracore",
+            "libexec/lyracore",
+            "libexec/spacetimedb-standalone",
+            "libexec/spacetime",
+            "libexec/lyracore-importer",
+            "libexec/lyracore-delta-check",
+            "libexec/bun",
+            "share/module.wasm",
+            "share/importer/pull-vmangos.py",
+            "share/importer/vmangos.lock",
+            "share/importer/import-manifest.sh",
+            "share/datascripts/lib/index.ts",
+            "share/datascripts/runtime-scripts/build-scripts.ts",
+            "licenses/SpacetimeDB-LICENSE.txt",
+            "licenses/Bun-LICENSE.md",
+            "licenses/LICENSE-MIT",
+            "licenses/README.md",
+        ] {
+            assert!(release.dir.join(file).is_file(), "{file} is missing");
+        }
+        assert!(!release
+            .dir
+            .join("share/datascripts/node_modules/left-out.js")
+            .exists());
+        assert!(!release.dir.join("share/datascripts/tests").exists());
+        assert_eq!(
+            std::fs::read_to_string(release.dir.join("libexec/spacetime")).unwrap(),
+            "spacetimedb-cli"
+        );
+        let rendered = stack.rendered();
+        assert!(rendered
+            .iter()
+            .any(|call| call.ends_with(&format!("-C {} {name}", out.display()))));
+        let checksum = std::fs::read_to_string(out.join(format!("{name}.tar.gz.sha256"))).unwrap();
+        assert!(
+            checksum.ends_with(&format!("  {name}.tar.gz\n")),
+            "{checksum}"
+        );
+    }
+
+    #[test]
+    fn the_module_is_built_with_debug_reducers_and_no_test_fixture() {
+        let tmp = TempDir::new().unwrap();
+        let project = checkout(&tmp);
+        let stack = stack(&project);
+        build(&project, &stack).unwrap();
+        let rendered = stack.rendered();
+        let module = rendered
+            .iter()
+            .find(|call| call.contains("-p lyracore-module"))
+            .expect("the Module is built");
+        assert!(module.ends_with("--features=debug_reducers"), "{module}");
+        assert!(
+            rendered.iter().all(|call| !call.contains("fixture")),
+            "{rendered:?}"
+        );
+        let publish_typings = rendered
+            .iter()
+            .find(|call| call.contains("generate --lang typescript"))
+            .unwrap();
+        assert!(publish_typings.contains("--bin-path"), "{publish_typings}");
+        assert!(rendered
+            .iter()
+            .all(|call| !call.contains("spacetime publish")));
+    }
+
+    #[test]
+    fn a_cached_download_with_its_pinned_digest_is_not_fetched_again() {
+        let tmp = TempDir::new().unwrap();
+        let project = checkout(&tmp);
+        let stack = stack(&project);
+        build(&project, &stack).unwrap();
+        assert!(stack
+            .rendered()
+            .iter()
+            .all(|call| !call.starts_with("curl")));
+    }
+
+    #[test]
+    fn a_download_with_another_digest_builds_nothing_from_it() {
+        let tmp = TempDir::new().unwrap();
+        let project = checkout(&tmp);
+        std::fs::write(
+            project.root.join(".lyracore/downloads/bun-test-1.4.3.zip"),
+            b"tampered",
+        )
+        .unwrap();
+        let stack = stack(&project);
+        let partial = project
+            .root
+            .join(".lyracore/downloads/bun-test-1.4.3.partial");
+        std::fs::write(&partial, b"tampered").unwrap();
+
+        let error = build(&project, &stack).unwrap_err();
+
+        assert!(error.to_string().contains("not the pinned"), "{error}");
+        assert!(!partial.exists());
+        assert!(!stack.calls().iter().any(|call| matches!(
+            call,
+            Call::Wait(spec) if spec.program() == "tar"
+        )));
+    }
+
+    #[test]
+    fn a_version_that_is_not_a_plain_name_is_refused_before_anything_builds() {
+        for version in ["", "../x", "0.1 alpha", "-rc"] {
+            let tmp = TempDir::new().unwrap();
+            let project = checkout(&tmp);
+            let stack = stack(&project);
+            let error = run(
+                &project,
+                &stack.runner(),
+                &BuildOptions {
+                    version: Some(version.into()),
+                    out: None,
+                },
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("Release version"), "{error}");
+            assert!(stack
+                .rendered()
+                .iter()
+                .all(|call| !call.starts_with("cargo build")));
+        }
+    }
+
+    #[test]
+    fn a_custom_release_is_named_after_its_commit_by_default() {
+        let tmp = TempDir::new().unwrap();
+        let project = checkout(&tmp);
+        let stack = stack(&project);
+        let tarball = run(&project, &stack.runner(), &BuildOptions::default()).unwrap();
+        assert!(tarball
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("lyracore-custom-01234567-"));
+    }
+
+    #[test]
+    fn a_bun_pin_that_disagrees_with_the_datascript_toolchain_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let project = checkout(&tmp);
+        write(
+            &project.root.join("datascripts/package.json"),
+            r#"{"engines":{"bun":"1.5.0"}}"#,
+        );
+        let stack = stack(&project);
+        let error = build(&project, &stack).unwrap_err();
+        assert!(error.to_string().contains("update the pins"), "{error}");
+        assert!(stack
+            .rendered()
+            .iter()
+            .all(|call| !call.starts_with("cargo build")));
+    }
+}

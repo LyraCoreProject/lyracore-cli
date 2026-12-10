@@ -9,6 +9,7 @@
 //! code, or output format changed.
 
 use crate::proc::CommandSpec;
+use crate::release::Release;
 use crate::{Error, Result};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -256,10 +257,14 @@ impl Component {
     }
 }
 
+#[derive(Debug)]
 pub struct ProjectLayout {
     pub root: PathBuf,
     pub state_dir: PathBuf,
     pub logs_dir: PathBuf,
+    /// `Some` for a project folder, which runs this Release's prebuilt programs; `None` for a
+    /// Source Checkout, which builds them.
+    pub(crate) release: Option<Release>,
 }
 
 impl ProjectLayout {
@@ -339,6 +344,12 @@ impl ProjectLayout {
     /// The importer binary `import world` / `import vmaps` build and drive — the machinery stays
     /// in the core repo; this CLI only orders its modes.
     pub const IMPORTER_BIN: &'static str = "target/debug/lyracore-importer";
+    pub const PULL_VMANGOS_FILE: &'static str = "pull-vmangos.py";
+    pub const VMANGOS_LOCK_FILE: &'static str = "vmangos.lock";
+    pub const IMPORT_MANIFEST_FILE: &'static str = "import-manifest.sh";
+
+    /// Marks a project folder: `lyracore init` writes it, naming the Release that made it.
+    pub const PROJECT_FILE: &'static str = ".lyracore/project.json";
 
     /// The standalone supervisor artifact tracked in the checkout, installed by `service
     /// reconcile`. The service contract a host must end up with — descriptor limit, stderr
@@ -428,22 +439,94 @@ impl ProjectLayout {
     /// Walk up from the current directory to the workspace root, so `lyracore` works from any
     /// subdirectory of a checkout.
     pub fn discover() -> Result<Self> {
-        let start = std::env::current_dir()?;
-        let mut dir = start.as_path();
+        Self::discover_from(&std::env::current_dir()?, Release::current()?)
+    }
+
+    /// Walk up from `start` to a Source Checkout or a project folder. The checkout wins where a
+    /// folder is both, which is the case once a project folder is copied into a checkout.
+    pub fn discover_from(start: &Path, release: Option<Release>) -> Result<Self> {
+        let mut dir = start;
         loop {
             if Self::is_workspace_root(dir) {
+                if release.is_some() {
+                    return Err(Error::ProjectLayout(format!(
+                        "{} is a Source Checkout; run its own `./lyracore`, not a Release's",
+                        dir.display()
+                    )));
+                }
                 return Self::from_root(dir);
+            }
+            if dir.join(Self::PROJECT_FILE).is_file() {
+                let release = release.ok_or_else(|| {
+                    Error::ProjectLayout(format!(
+                        "{} is a project folder; run it with the `lyracore` of a LyraCore Release",
+                        dir.display()
+                    ))
+                })?;
+                return Self::from_project_folder(dir, release);
             }
             match dir.parent() {
                 Some(parent) => dir = parent,
                 None => {
-                    return Err(Error::ProjectLayout(format!(
-                        "not inside a {} checkout (no workspace Cargo.toml above {})",
-                        Self::DATABASE,
-                        start.display()
-                    )))
+                    return Err(Error::ProjectLayout(match release {
+                        Some(_) => format!(
+                            "not inside a project folder (no {} above {}); make one with \
+                             `lyracore init <folder>`",
+                            Self::PROJECT_FILE,
+                            start.display()
+                        ),
+                        None => format!(
+                            "not inside a {} checkout (no workspace Cargo.toml above {})",
+                            Self::DATABASE,
+                            start.display()
+                        ),
+                    }))
                 }
             }
+        }
+    }
+
+    pub fn from_project_folder(root: &Path, release: Release) -> Result<Self> {
+        if !root.join(Self::PROJECT_FILE).is_file() {
+            return Err(Error::ProjectLayout(format!(
+                "{} is not a project folder (no {})",
+                root.display(),
+                Self::PROJECT_FILE
+            )));
+        }
+        let state_dir = root.join(".lyracore");
+        Ok(Self {
+            root: root.to_path_buf(),
+            logs_dir: state_dir.join("logs"),
+            state_dir,
+            release: Some(release),
+        })
+    }
+
+    pub fn release(&self) -> Option<&Release> {
+        self.release.as_ref()
+    }
+
+    /// How to start this Realm, for messages.
+    pub fn start_command(&self) -> &'static str {
+        match self.release {
+            Some(_) => "lyracore start",
+            None => "lyracore dev up",
+        }
+    }
+
+    /// How to stop this Realm, for messages.
+    pub fn stop_command(&self) -> &'static str {
+        match self.release {
+            Some(_) => "lyracore stop",
+            None => "lyracore dev down",
+        }
+    }
+
+    pub fn status_command(&self) -> &'static str {
+        match self.release {
+            Some(_) => "lyracore status",
+            None => "lyracore dev status",
         }
     }
 
@@ -465,6 +548,7 @@ impl ProjectLayout {
             root: root.to_path_buf(),
             logs_dir: state_dir.join("logs"),
             state_dir,
+            release: None,
         })
     }
 
@@ -502,8 +586,13 @@ impl ProjectLayout {
         }
     }
 
+    /// The patched SpacetimeDB checkout the Native Host builds from.
+    pub fn host_checkout(&self) -> PathBuf {
+        self.state_dir.join("native-host/SpacetimeDB")
+    }
+
     pub fn has_native_host(&self) -> bool {
-        self.root.join("native-host/prepare-host.py").is_file()
+        self.release.is_some() || self.root.join("native-host/prepare-host.py").is_file()
     }
 
     pub fn gateway_bin(&self) -> PathBuf {
@@ -531,7 +620,10 @@ impl ProjectLayout {
     }
 
     pub fn datascripts_dir(&self) -> PathBuf {
-        self.root.join(Self::DATASCRIPTS_DIR)
+        match &self.release {
+            Some(release) => release.datascripts_dir(),
+            None => self.root.join(Self::DATASCRIPTS_DIR),
+        }
     }
 
     pub fn datascript_types_dir(&self) -> PathBuf {
@@ -551,7 +643,10 @@ impl ProjectLayout {
     /// The Base Snapshot a Datascript reads. Git-ignored, and not written by this CLI — an author
     /// builds it once with `lyracore-importer --spell-snapshot`.
     pub fn base_snapshot_file(&self) -> PathBuf {
-        self.datascript_types_dir().join(Self::BASE_SNAPSHOT_FILE)
+        match self.release {
+            Some(_) => self.state_dir.join(Self::BASE_SNAPSHOT_FILE),
+            None => self.datascript_types_dir().join(Self::BASE_SNAPSHOT_FILE),
+        }
     }
 
     /// The pinned Runtime Script toolchain, e.g. `datascripts/runtime-scripts/`.
@@ -585,19 +680,25 @@ impl ProjectLayout {
     }
 
     pub fn importer_scripts_dir(&self) -> PathBuf {
-        self.root.join(Self::IMPORTER_SCRIPTS_DIR)
+        match &self.release {
+            Some(release) => release.importer_scripts_dir(),
+            None => self.root.join(Self::IMPORTER_SCRIPTS_DIR),
+        }
     }
 
     pub fn pull_vmangos_script(&self) -> PathBuf {
-        self.root.join(Self::PULL_VMANGOS_SCRIPT)
+        self.importer_scripts_dir().join(Self::PULL_VMANGOS_FILE)
     }
 
     pub fn import_manifest_script(&self) -> PathBuf {
-        self.root.join(Self::IMPORT_MANIFEST_SCRIPT)
+        self.importer_scripts_dir().join(Self::IMPORT_MANIFEST_FILE)
     }
 
     pub fn importer_bin(&self) -> PathBuf {
-        self.root.join(Self::IMPORTER_BIN)
+        match &self.release {
+            Some(release) => release.importer_bin(),
+            None => self.root.join(Self::IMPORTER_BIN),
+        }
     }
 
     pub fn wire_harness_pin(&self) -> PathBuf {

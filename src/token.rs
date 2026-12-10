@@ -84,6 +84,23 @@ pub fn resolve_or_mint(
     })
 }
 
+/// A Release's ladder: the retained credential, else a minted one. It never adopts the user's own
+/// `spacetime login`, which belongs to another server.
+pub fn retained_or_mint(http: &dyn HttpClient, store: &Path, node_uri: &str) -> Result<Credential> {
+    if let Some(token) = read_store(store) {
+        return Ok(Credential {
+            token,
+            source: Source::Persisted,
+        });
+    }
+    let token = mint(http, node_uri)?;
+    persist(store, &token)?;
+    Ok(Credential {
+        token,
+        source: Source::ServerIssued,
+    })
+}
+
 /// `account create`: the same ladder WITHOUT the mint.
 ///
 /// Minting here would be actively wrong: a fresh identity has not claimed the operator, so
@@ -93,7 +110,7 @@ pub fn resolve_existing(runner: &dyn ProcessRunner, store: &Path) -> Result<Cred
     existing(runner, store).ok_or_else(|| {
         Error::PrerequisiteMissing(format!(
             "no coordinator credential — {} does not exist and `spacetime login show --token` \
-             printed no token. Run `lyracore dev up` first: it mints a server-issued identity from \
+             printed no token. Run `lyracore dev up` first (`lyracore start` in a project folder): it mints a server-issued identity from \
              the local node and claims it as the operator (no spacetimedb.com account needed).",
             store.display()
         ))
@@ -123,8 +140,8 @@ pub fn mint(http: &dyn HttpClient, node_uri: &str) -> Result<String> {
     let body = http.post_json(&url, None, "").map_err(|e| {
         Error::PrerequisiteMissing(format!(
             "could not mint a local identity from the SpacetimeDB node ({e}). The node must be \
-             running before a coordinator credential can be issued — check `lyracore dev status` \
-             and `lyracore dev logs spacetime`."
+             running before a coordinator credential can be issued — check `lyracore status` \
+             (`lyracore dev status` in a Source Checkout) and its logs."
         ))
     })?;
 
@@ -460,7 +477,7 @@ mod tests {
 
         assert_eq!(error.exit_code(), crate::error::EXIT_FAILURE);
         assert!(error.to_string().contains("SpacetimeDB node"), "{error}");
-        assert!(error.to_string().contains("dev logs spacetime"), "{error}");
+        assert!(error.to_string().contains("lyracore status"), "{error}");
         assert!(!store(&tmp).exists(), "a failed mint must persist nothing");
     }
 
