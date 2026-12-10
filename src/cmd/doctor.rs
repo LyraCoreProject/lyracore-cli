@@ -183,11 +183,27 @@ pub(crate) fn probe_host_toolchain(
     project: &ProjectLayout,
     runner: &dyn ProcessRunner,
 ) -> Result<HostToolchain> {
+    let channel = host_channel(project)?;
+    let probe = CommandSpec::new("cargo")
+        .arg(format!("+{channel}"))
+        .arg("--version")
+        .env("RUSTUP_AUTO_INSTALL", "0");
+    Ok(match runner.run_and_wait(&probe) {
+        Ok(banner) => HostToolchain::Installed(banner.trim().to_owned()),
+        Err(error) => HostToolchain::Missing {
+            channel,
+            detail: error.to_string(),
+        },
+    })
+}
+
+/// The Rust channel `native-host/rust-toolchain.toml` pins for the Native Host.
+pub(crate) fn host_channel(project: &ProjectLayout) -> Result<String> {
     let path = project
         .root
         .join("native-host")
         .join(ProjectLayout::RUST_TOOLCHAIN);
-    let channel = std::fs::read_to_string(&path)
+    std::fs::read_to_string(&path)
         .ok()
         .and_then(|text| {
             let line = text
@@ -203,18 +219,7 @@ pub(crate) fn probe_host_toolchain(
                 "cannot read the Native Host toolchain `channel` from {}",
                 path.display()
             ))
-        })?;
-    let probe = CommandSpec::new("cargo")
-        .arg(format!("+{channel}"))
-        .arg("--version")
-        .env("RUSTUP_AUTO_INSTALL", "0");
-    Ok(match runner.run_and_wait(&probe) {
-        Ok(banner) => HostToolchain::Installed(banner.trim().to_owned()),
-        Err(error) => HostToolchain::Missing {
-            channel,
-            detail: error.to_string(),
-        },
-    })
+        })
 }
 
 fn rustup_present(runner: &dyn ProcessRunner) -> bool {
@@ -831,6 +836,7 @@ mod tests {
             root: root.into(),
             state_dir: Path::new(root).join(".lyracore"),
             logs_dir: Path::new(root).join(".lyracore/logs"),
+            release: None,
         };
         for root in ["/mnt/c/Users/me/LyraCore", "/mnt/D/LyraCore"] {
             let check = check_checkout_drive(Some(&at(root)));

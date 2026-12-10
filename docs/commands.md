@@ -36,12 +36,88 @@ was private, which meant a fresh clone's very first command failed for anyone bu
 
 **To bump the CLI:** put the new commit SHA in `.lyracore-cli-rev` and commit it.
 
+## Releases
+
+A **Release** is a prebuilt LyraCore for one platform. An **Official Release** is the one Core CI
+builds on a tag; a **Custom Release** is the same thing made by `lyracore build` from a Source
+Checkout, with that checkout's enabled Packages' Rust compiled into the Module. They are identical
+at runtime. A Release user installs no Rust and no SpacetimeDB CLI.
+
+### `build`
+
+`lyracore build [--version VERSION] [--out DIR]` runs in a Source Checkout and builds for the
+machine it runs on: Linux builds Linux, macOS builds macOS, and the architecture follows the host.
+It writes `DIR/lyracore-VERSION-OS-ARCH/`, the same folder as a `.tar.gz`, and the archive's
+SHA-256 beside it. `DIR` defaults to `target/lyracore-release/`; `VERSION` defaults to
+`custom-<first 8 characters of the Core commit>`.
+
+It builds the Module with `debug_reducers` and no other feature, the importer, the Package checker,
+the Native Host and the SpacetimeDB CLI from the patched checkout `dev up` uses, then downloads the
+Bun that `datascripts/package.json` pins and checks it against `datascripts/bun-downloads.json`.
+Downloads are cached under `.lyracore/downloads/`.
+
+| Path | Contents |
+| --- | --- |
+| `release.json` | The manifest below |
+| `bin/lyracore` | A shell launcher that refuses a machine the Release was not built for, then runs `libexec/lyracore` |
+| `libexec/lyracore` | This CLI |
+| `libexec/spacetimedb-standalone` | The Native Host |
+| `libexec/spacetime` | The SpacetimeDB CLI, private to the Release |
+| `libexec/lyracore-importer`, `libexec/lyracore-delta-check` | Core's importer and Package checker |
+| `libexec/bun` | Bun |
+| `share/module.wasm` | The Module |
+| `share/importer/` | `pull-vmangos.py`, its `vmangos.lock` and the import floors |
+| `share/datascripts/` | The Datascript toolchain with its dependencies and Module typings |
+| `licenses/` | LyraCore, SpacetimeDB (Business Source License 1.1) and Bun |
+
+`release.json` records `version`, `core_commit`, `os`, `arch`, `glibc` (the build machine's, which
+is the oldest the Release runs on; `null` on macOS), `module_features` and `packages`, the Packages
+whose Rust the Module carries. `bin/lyracore` compares `os`, `arch` and `glibc` with the machine and
+prints a sentence instead of a loader error when they do not match. It does not check `libstdc++`,
+which the Native Host also links; every glibc distribution from the same era ships one.
+
+### Project folders
+
+`lyracore init FOLDER` makes a project folder: `packages/` and `.lyracore/`, plus `.import/` once
+`import` runs. That is exactly what a Source Checkout git-ignores, so a project folder can later be
+copied into a checkout. Keys, the publisher identity and the Realm's data live in `.lyracore/`;
+`.lyracore/project.json` names the Release that made the folder. A project folder runs only with
+that Release. The alpha has no update command: a new Release means a new project folder and a new
+import.
+
+The CLI finds a project folder by walking up from the current directory, as it finds a checkout.
+A checkout's own CLI refuses a project folder, and a Release's CLI refuses a checkout.
+
+| In a project folder | In a Source Checkout |
+| --- | --- |
+| `start [--lan IP]` | `dev up [--lan IP]` |
+| `stop [--forget]` | `dev down [--forget]` |
+| `status` | `dev status` |
+| `logs [--all]` | `dev logs` |
+
+`start` runs the Release's Native Host and publishes `share/module.wasm` with the Release's
+`spacetime`; it builds and preflights nothing. Then it claims the operator, runs
+`debug_repair_after_publish`, provisions the Realm and checks that the world listener answers
+with an authentication challenge, as `dev up` does. It mints the publisher identity from the
+local node and never reads your own `spacetime login`. It prints one line saying the Module runs
+with `debug_reducers`. Like `dev up`, it needs `openssl` to make the Native Host's signing keys.
+
+`account create`, `character gm`, `sql`, `config` and the `import` and `packages` commands work in a
+project folder too. Every other command needs a Source Checkout, and `dev …` names its
+project-folder equivalent.
+
 ## Commands
 
 <!-- command-reference:start -->
 ```text
 lyracore help [--all | COMMAND ...]
 lyracore doctor
+lyracore build [--version VERSION] [--out DIR]
+lyracore init FOLDER
+lyracore start [--lan IP]
+lyracore stop [--forget]
+lyracore status
+lyracore logs [--all]
 lyracore bindings [--check]
 lyracore preflight
 lyracore publish [DATABASE ...] [--skip-preflight] [--server URL]

@@ -124,6 +124,30 @@ fn persist_native_key(directory: &Path, path: &Path, bytes: &[u8]) -> Result<()>
     }
 }
 
+/// `prepare-host.py`: patch the pinned SpacetimeDB checkout and, with `build`, build the Host.
+pub(crate) fn prepare_host_command(
+    project: &ProjectLayout,
+    checkout: &Path,
+    build: bool,
+) -> CommandSpec {
+    let command = CommandSpec::new("python3")
+        .arg(
+            project
+                .root
+                .join("native-host/prepare-host.py")
+                .to_string_lossy(),
+        )
+        .arg("--checkout")
+        .arg(checkout.to_string_lossy())
+        .cwd(&project.root);
+    if build {
+        // The callers read the Host from the checkout's own target folder.
+        command.arg("--build").env_remove("CARGO_TARGET_DIR")
+    } else {
+        command
+    }
+}
+
 impl DevManager {
     /// Returns a credential when watch must initialize the Realm after its first publish.
     pub(super) fn up_native(
@@ -149,13 +173,16 @@ impl DevManager {
             }
         }
         let current = self.status_for(Component::Spacetime, inspector);
-        if matches!(
-            current,
-            ComponentStatus::External | ComponentStatus::Unhealthy(_)
-        ) {
-            return Err(Error::Process(
-                "the Native Host needs its own local process; inspect `lyracore dev status` and stop the conflicting process before retrying".into(),
-            ));
+        if let ComponentStatus::Unhealthy(why) = &current {
+            return Err(Error::Process(format!(
+                "the Native Host needs its own local process: {why}"
+            )));
+        }
+        if current == ComponentStatus::External {
+            return Err(Error::Process(format!(
+                "the Native Host needs its own local process; inspect `{}` and stop the conflicting process before retrying",
+                self.project.status_command()
+            )));
         }
         if matches!(
             current,
@@ -172,9 +199,10 @@ impl DevManager {
             ComponentStatus::Healthy | ComponentStatus::Starting
         ) && self.bind != bind
         {
-            return Err(Error::Process(
-                "the running Native Host cannot change its listener addresses; run `lyracore dev down` first".into(),
-            ));
+            return Err(Error::Process(format!(
+                "the running Native Host cannot change its listener addresses; run `{}` first",
+                self.project.stop_command()
+            )));
         }
         if current == ComponentStatus::Healthy
             && inspector.world_ready(&self.bind.host(), ProjectLayout::WORLD_PORT)
@@ -210,48 +238,41 @@ impl DevManager {
                     )));
                 }
             }
-            crate::cmd::doctor::require_python(runner)?;
-            crate::cmd::doctor::ensure_host_toolchain(&self.project, runner)?;
-            let jwt_keys = native_jwt_keys(&self.project, runner)?;
-            let checkout = self.project.state_dir.join("native-host/SpacetimeDB");
-            println!("Building the Native Host...");
-            runner.run_streaming(
-                &CommandSpec::new("python3")
-                    .arg(
-                        self.project
-                            .root
-                            .join("native-host/prepare-host.py")
-                            .to_string_lossy(),
+            let (host_bin, jwt_keys) = match self.project.release() {
+                Some(release) => (release.host_bin(), native_jwt_keys(&self.project, runner)?),
+                None => {
+                    crate::cmd::doctor::require_python(runner)?;
+                    crate::cmd::doctor::ensure_host_toolchain(&self.project, runner)?;
+                    let jwt_keys = native_jwt_keys(&self.project, runner)?;
+                    let checkout = self.project.host_checkout();
+                    println!("Building the Native Host...");
+                    runner.run_streaming(&prepare_host_command(&self.project, &checkout, true))?;
+                    (
+                        checkout.join("target/release/spacetimedb-standalone"),
+                        jwt_keys,
                     )
-                    .arg("--checkout")
-                    .arg(checkout.to_string_lossy())
-                    .arg("--build")
-                    .cwd(&self.project.root),
-            )?;
-            let mut command = CommandSpec::new(
-                checkout
-                    .join("target/release/spacetimedb-standalone")
-                    .to_string_lossy(),
-            )
-            .own_process_group()
-            .arg("start")
-            .arg("--listen-addr")
-            .arg(ProjectLayout::stdb_listen())
-            .arg("--data-dir")
-            .arg(self.project.state_dir.join("native-data").to_string_lossy())
-            .arg("--jwt-key-dir")
-            .arg(jwt_keys.to_string_lossy())
-            .arg("--non-interactive")
-            .env("LYRACORE_NATIVE_DATABASE", ProjectLayout::DATABASE)
-            .env(
-                "LYRACORE_NATIVE_WORLD_ADDR",
-                ProjectLayout::world_bind(&self.bind),
-            )
-            .env(
-                "LYRACORE_NATIVE_LOGON_ADDR",
-                ProjectLayout::logon_bind(&self.bind),
-            )
-            .cwd(&self.project.root);
+                }
+            };
+            let mut command = CommandSpec::new(host_bin.to_string_lossy())
+                .own_process_group()
+                .arg("start")
+                .arg("--listen-addr")
+                .arg(ProjectLayout::stdb_listen())
+                .arg("--data-dir")
+                .arg(self.project.state_dir.join("native-data").to_string_lossy())
+                .arg("--jwt-key-dir")
+                .arg(jwt_keys.to_string_lossy())
+                .arg("--non-interactive")
+                .env("LYRACORE_NATIVE_DATABASE", ProjectLayout::DATABASE)
+                .env(
+                    "LYRACORE_NATIVE_WORLD_ADDR",
+                    ProjectLayout::world_bind(&self.bind),
+                )
+                .env(
+                    "LYRACORE_NATIVE_LOGON_ADDR",
+                    ProjectLayout::logon_bind(&self.bind),
+                )
+                .cwd(&self.project.root);
             if mode == NativeMode::HotReload {
                 command = command.env("LYRACORE_NATIVE_DEV", "1");
             } else {
@@ -263,12 +284,19 @@ impl DevManager {
         }
         self.wait_for_port(Component::Spacetime, inspector)?;
         self.state.save(&self.project.state_file())?;
-        let credential = crate::token::resolve_or_mint(
-            runner,
-            http,
-            &self.project.token_file(),
-            &ProjectLayout::stdb_uri(),
-        )?;
+        let credential = match self.project.release() {
+            Some(_) => crate::token::retained_or_mint(
+                http,
+                &self.project.token_file(),
+                &ProjectLayout::stdb_uri(),
+            )?,
+            None => crate::token::resolve_or_mint(
+                runner,
+                http,
+                &self.project.token_file(),
+                &ProjectLayout::stdb_uri(),
+            )?,
+        };
         // Native Core connections and operator calls must use the Module publisher's identity.
         let credential = crate::token::retain_native_owner(&self.project, credential)?;
         if mode == NativeMode::HotReload {
@@ -313,7 +341,16 @@ impl DevManager {
             self.bind.host(),
             self.project.state_dir.join("native-data").display()
         );
-        println!("Before play, run `lyracore import`, then `lyracore dev check`.");
+        match self.project.release() {
+            Some(release) => {
+                println!(
+                    "The Module runs with debug reducers on ({}), as in every alpha Release.",
+                    release.manifest.module_features.join(", ")
+                );
+                println!("Before play, run `lyracore import`.");
+            }
+            None => println!("Before play, run `lyracore import`, then `lyracore dev check`."),
+        }
         Ok(())
     }
 
@@ -792,6 +829,66 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_release_starts_its_prebuilt_host_and_module_without_building_and_stops_it() {
+        let tmp = TempDir::new().unwrap();
+        let release = crate::release::tests::release(
+            &tmp.path().join("release"),
+            &crate::release::tests::manifest(),
+        );
+        let folder = crate::cmd::init::run(&tmp.path().join("realm"), Some(&release)).unwrap();
+        let project = ProjectLayout::from_project_folder(&folder, release.clone()).unwrap();
+        let mut dev = DevManager::new(project).unwrap();
+        let stack = FakeStack::new();
+        let http = FakeHttp::new();
+
+        dev.up(
+            &stack.runner(),
+            &stack.inspector(),
+            &http,
+            ClientBind::Loopback,
+            Topology::Single,
+        )
+        .unwrap();
+
+        let calls = stack.calls();
+        let spawned = calls
+            .iter()
+            .find_map(|call| match call {
+                Call::Spawn { spec, .. } => Some(spec),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(spawned.program(), release.host_bin().to_string_lossy());
+        let rendered = stack.rendered();
+        for absent in ["python3", "cargo", "prepare-host", "generate", "login show"] {
+            assert!(
+                rendered.iter().all(|call| !call.contains(absent)),
+                "a Release ran `{absent}`: {rendered:?}"
+            );
+        }
+        let publish = rendered
+            .iter()
+            .find(|call| call.contains(" publish "))
+            .unwrap();
+        assert!(
+            publish.contains(&format!(
+                "--bin-path {} --yes lyracore",
+                release.module_wasm().display()
+            )),
+            "{publish}"
+        );
+        assert_eq!(http.mints().len(), 1);
+        assert!(http
+            .requests()
+            .iter()
+            .any(|request| request.url.ends_with("/call/debug_repair_after_publish")));
+
+        dev.down(&stack.runner(), &stack.inspector(), false)
+            .unwrap();
+        assert_eq!(stack.terminated().len(), 1);
     }
 
     #[test]

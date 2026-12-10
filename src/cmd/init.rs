@@ -1,0 +1,178 @@
+//! `lyracore init <folder>`: make a project folder that the running Release runs a Realm from.
+use crate::project::ProjectLayout;
+use crate::release::Release;
+use crate::{Error, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// `.lyracore/project.json`: the Release that made the folder.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectRecord {
+    pub release: String,
+    pub core_commit: String,
+}
+
+impl ProjectRecord {
+    fn of(release: &Release) -> Self {
+        Self {
+            release: release.manifest.version.clone(),
+            core_commit: release.manifest.core_commit.clone(),
+        }
+    }
+}
+
+pub fn run(folder: &Path, release: Option<&Release>) -> Result<PathBuf> {
+    let release = release.ok_or_else(|| {
+        Error::Usage(
+            "`lyracore init` makes a project folder for a LyraCore Release. A Source Checkout \
+             runs its Realm with `./lyracore dev up` instead."
+                .into(),
+        )
+    })?;
+    if folder.join(ProjectLayout::PROJECT_FILE).exists() {
+        return Err(Error::Usage(format!(
+            "{} is already a project folder",
+            folder.display()
+        )));
+    }
+    if folder.join("Cargo.toml").exists() {
+        return Err(Error::Usage(format!(
+            "{} holds a Cargo.toml; make the project folder somewhere else",
+            folder.display()
+        )));
+    }
+    std::fs::create_dir_all(folder.join(ProjectLayout::PACKAGES_DIR))?;
+    std::fs::create_dir_all(folder.join(".lyracore"))?;
+    std::fs::write(
+        folder.join(ProjectLayout::PROJECT_FILE),
+        serde_json::to_string_pretty(&ProjectRecord::of(release))? + "\n",
+    )?;
+    let folder = folder.canonicalize()?;
+    println!(
+        "Made a project folder for LyraCore {}: {}",
+        release.manifest.version,
+        folder.display()
+    );
+    println!("Next:");
+    println!("  cd {}", folder.display());
+    println!("  lyracore start");
+    println!("  lyracore account create NAME");
+    println!("  lyracore import");
+    Ok(folder)
+}
+
+/// Refuse a project folder another Release made. The alpha has no update command: a new Release
+/// starts a new project folder and imports again.
+pub fn require_made_by(project: &ProjectLayout, release: &Release) -> Result<()> {
+    let path = project.root.join(ProjectLayout::PROJECT_FILE);
+    let record: ProjectRecord =
+        serde_json::from_slice(&std::fs::read(&path)?).map_err(|error| {
+            Error::ProjectLayout(format!("{} is unreadable: {error}", path.display()))
+        })?;
+    if record == ProjectRecord::of(release) {
+        return Ok(());
+    }
+    Err(Error::ProjectLayout(format!(
+        "this project folder was made by LyraCore {}, and this is LyraCore {}. A project folder \
+         runs only with the Release that made it, and the alpha cannot move one to another \
+         Release: stop it with the old Release's `lyracore stop`, make a new folder with \
+         `lyracore init`, and import again.",
+        record.release, release.manifest.version
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::release::tests::{manifest, release};
+    use crate::release::Manifest;
+    use tempfile::TempDir;
+
+    #[test]
+    fn init_makes_a_folder_that_holds_only_what_a_checkout_ignores() {
+        let tmp = TempDir::new().unwrap();
+        let release = release(&tmp.path().join("release"), &manifest());
+        let folder = tmp.path().join("realm");
+
+        let made = run(&folder, Some(&release)).unwrap();
+
+        let mut entries: Vec<_> = std::fs::read_dir(&made)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, [".lyracore", "packages"]);
+        let project =
+            ProjectLayout::discover_from(&made.join("packages"), Some(release.clone())).unwrap();
+        assert_eq!(project.root, made);
+        assert_eq!(project.release(), Some(&release));
+        require_made_by(&project, &release).unwrap();
+    }
+
+    #[test]
+    fn init_refuses_an_existing_project_folder_and_a_checkout() {
+        let tmp = TempDir::new().unwrap();
+        let release = release(&tmp.path().join("release"), &manifest());
+        let folder = tmp.path().join("realm");
+        run(&folder, Some(&release)).unwrap();
+        let again = run(&folder, Some(&release)).unwrap_err();
+        assert!(again.to_string().contains("already a project folder"));
+
+        let checkout = tmp.path().join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::write(checkout.join("Cargo.toml"), "[workspace]\n").unwrap();
+        assert!(run(&checkout, Some(&release)).is_err());
+        assert!(!checkout.join(".lyracore").exists());
+    }
+
+    #[test]
+    fn init_from_a_source_checkout_cli_names_dev_up() {
+        let tmp = TempDir::new().unwrap();
+        let error = run(&tmp.path().join("realm"), None).unwrap_err();
+        assert!(error.to_string().contains("dev up"), "{error}");
+        assert!(!tmp.path().join("realm").exists());
+    }
+
+    #[test]
+    fn another_release_is_refused_with_the_alpha_rule() {
+        let tmp = TempDir::new().unwrap();
+        let old = release(&tmp.path().join("old"), &manifest());
+        let folder = run(&tmp.path().join("realm"), Some(&old)).unwrap();
+        let new = release(
+            &tmp.path().join("new"),
+            &Manifest {
+                version: "0.1.0-alpha.2".into(),
+                core_commit: "f".repeat(40),
+                ..manifest()
+            },
+        );
+        let project = ProjectLayout::discover_from(&folder, Some(new.clone())).unwrap();
+        let error = require_made_by(&project, &new).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("made by LyraCore 0.1.0-alpha.1"),
+            "{message}"
+        );
+        assert!(
+            message.contains("this is LyraCore 0.1.0-alpha.2"),
+            "{message}"
+        );
+        assert!(message.contains("lyracore init"), "{message}");
+    }
+
+    #[test]
+    fn a_checkout_cli_refuses_a_project_folder_and_a_release_cli_refuses_a_checkout() {
+        let tmp = TempDir::new().unwrap();
+        let release = release(&tmp.path().join("release"), &manifest());
+        let folder = run(&tmp.path().join("realm"), Some(&release)).unwrap();
+        let error = ProjectLayout::discover_from(&folder, None).unwrap_err();
+        assert!(error.to_string().contains("LyraCore Release"), "{error}");
+
+        let checkout = tmp.path().join("checkout");
+        std::fs::create_dir_all(checkout.join("module")).unwrap();
+        std::fs::write(checkout.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let error =
+            ProjectLayout::discover_from(&checkout.join("module"), Some(release)).unwrap_err();
+        assert!(error.to_string().contains("./lyracore"), "{error}");
+    }
+}

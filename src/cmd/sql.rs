@@ -7,15 +7,17 @@ use crate::{Error, Result};
 pub fn run(project: &ProjectLayout, runner: &dyn ProcessRunner, query: &str) -> Result<()> {
     if project.has_native_host() && !project.native_cli_config().is_file() {
         return Err(Error::Usage(format!(
-            "no publisher configuration at {} — run `lyracore dev up` first",
-            project.native_cli_config().display()
+            "no publisher configuration at {} — run `{}` first",
+            project.native_cli_config().display(),
+            project.start_command()
         )));
     }
     let output = runner
         .run_and_wait(&sql_command(project, ProjectLayout::DATABASE, query))
         .map_err(|error| {
             Error::Process(format!(
-                "{error}\n  — is the Realm up? check `lyracore dev status`"
+                "{error}\n  — is the Realm up? check `{}`",
+                project.status_command()
             ))
         })?;
     print!("{output}");
