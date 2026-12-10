@@ -3,6 +3,7 @@ use lyracore_cli::error::{EXIT_FAILURE, EXIT_OK};
 use lyracore_cli::http::LoopbackHttpClient;
 use lyracore_cli::proc::{RealProcessInspector, RealProcessRunner};
 use lyracore_cli::project::ProjectLayout;
+use lyracore_cli::release::Release;
 use lyracore_cli::Result;
 
 fn main() {
@@ -22,11 +23,11 @@ fn main() {
     // (which never reaches `dev up`'s own logic) doesn't earn the hint.
     let command = Command::parse(&args);
     let is_dev_up = matches!(&command, Ok(Command::DevUp { .. }));
-    std::process::exit(match command.and_then(run) {
+    std::process::exit(match command.and_then(|command| run(command, &args)) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("lyracore: {e}");
-            if is_dev_up {
+            if is_dev_up && e.exit_code() != lyracore_cli::error::EXIT_USAGE {
                 eprintln!(
                     "lyracore: if this looks like a missing prerequisite, run `lyracore doctor`"
                 );
@@ -36,15 +37,98 @@ fn main() {
     });
 }
 
-fn run(command: Command) -> Result<i32> {
+/// The command as typed, without its operands, for refusals.
+fn command_name(args: &[String]) -> String {
+    let groups = [
+        "dev",
+        "packages",
+        "client",
+        "import",
+        "account",
+        "character",
+        "config",
+        "production",
+    ];
+    let words = match args.first() {
+        Some(first) if groups.contains(&first.as_str()) => 2,
+        _ => 1,
+    };
+    args.iter()
+        .take(words)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Refuse a command in the wrong kind of folder, and a project folder another Release made.
+fn check_place(command: &Command, args: &[String], release: Option<&Release>) -> Result<()> {
+    if command.place() == cmd::Place::Anywhere {
+        return Ok(());
+    }
+    let project = match ProjectLayout::discover() {
+        Ok(project) => project,
+        // `doctor` reports a missing layout as one of its checks.
+        Err(_) if matches!(command, Command::Doctor) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    command.check_place(&project, &command_name(args))?;
+    if let Some(release) = release {
+        if !matches!(
+            command,
+            Command::Stop | Command::Status | Command::Logs { .. }
+        ) {
+            cmd::init::require_made_by(&project, release)?;
+        }
+    }
+    Ok(())
+}
+
+fn run(command: Command, args: &[String]) -> Result<i32> {
     let runner = RealProcessRunner;
     let inspector = RealProcessInspector;
     // Only ever pointed at the loopback node: minting an identity and claiming the operator as it.
     let http = LoopbackHttpClient;
+    let release = Release::current()?;
+    if let Some(release) = &release {
+        release.put_tools_first_on_path();
+    }
+    check_place(&command, args, release.as_ref())?;
 
     match command {
+        Command::Init { folder } => {
+            cmd::init::run(std::path::Path::new(&folder), release.as_ref()).map(|_| EXIT_OK)
+        }
+        Command::Build(options) => {
+            cmd::build::run(&ProjectLayout::discover()?, &runner, &options).map(|_| EXIT_OK)
+        }
+        Command::Start { bind } => {
+            let mut dev = cmd::dev::DevManager::new(ProjectLayout::discover()?)?;
+            dev.up(
+                &runner,
+                &inspector,
+                &http,
+                bind,
+                lyracore_cli::project::Topology::Single,
+            )
+            .map(|_| EXIT_OK)
+        }
+        Command::Stop => {
+            let mut dev = cmd::dev::DevManager::new(ProjectLayout::discover()?)?;
+            dev.down(&runner, &inspector, false).map(|_| EXIT_OK)
+        }
+        Command::Status => {
+            let dev = cmd::dev::DevManager::new(ProjectLayout::discover()?)?;
+            dev.status(&runner, &inspector).map(|_| EXIT_OK)
+        }
+        Command::Logs { all } => {
+            let dev = cmd::dev::DevManager::new(ProjectLayout::discover()?)?;
+            dev.logs(None, all).map(|_| EXIT_OK)
+        }
         Command::Help => {
-            println!("{}", cmd::USAGE);
+            match release {
+                Some(_) => println!("{}", cmd::RELEASE_USAGE),
+                None => println!("{}", cmd::USAGE),
+            }
             Ok(EXIT_OK)
         }
         Command::HelpTopic(topic) => {

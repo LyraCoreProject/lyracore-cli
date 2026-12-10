@@ -84,6 +84,23 @@ pub fn resolve_or_mint(
     })
 }
 
+/// A Release's ladder: the retained credential, else a minted one. It never adopts the user's own
+/// `spacetime login`, which belongs to another server.
+pub fn retained_or_mint(http: &dyn HttpClient, store: &Path, node_uri: &str) -> Result<Credential> {
+    if let Some(token) = read_store(store) {
+        return Ok(Credential {
+            token,
+            source: Source::Persisted,
+        });
+    }
+    let token = mint(http, node_uri)?;
+    persist(store, &token)?;
+    Ok(Credential {
+        token,
+        source: Source::ServerIssued,
+    })
+}
+
 /// `account create`: the same ladder WITHOUT the mint.
 ///
 /// Minting here would be actively wrong: a fresh identity has not claimed the operator, so
@@ -93,7 +110,7 @@ pub fn resolve_existing(runner: &dyn ProcessRunner, store: &Path) -> Result<Cred
     existing(runner, store).ok_or_else(|| {
         Error::PrerequisiteMissing(format!(
             "no coordinator credential — {} does not exist and `spacetime login show --token` \
-             printed no token. Run `lyracore dev up` first: it mints a server-issued identity from \
+             printed no token. Run `lyracore dev up` first (`lyracore start` in a project folder): it mints a server-issued identity from \
              the local node and claims it as the operator (no spacetimedb.com account needed).",
             store.display()
         ))

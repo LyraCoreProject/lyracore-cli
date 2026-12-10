@@ -1,6 +1,6 @@
 //! See docs/commands.md for local Realm startup and process ownership.
 
-mod native;
+pub(crate) mod native;
 pub mod patch;
 mod watch;
 
@@ -351,8 +351,10 @@ impl DevManager {
     /// table", so "which ones are current?" is the question the operator is about to ask, and the
     /// run that knows the answer is this one.
     fn publish(&self, runner: &dyn ProcessRunner) -> Result<()> {
-        println!("· preflight (offline: build, schema, visibility filters)...");
-        preflight::run(&self.project, runner)?;
+        if self.project.release().is_none() {
+            println!("· preflight (offline: build, schema, visibility filters)...");
+            preflight::run(&self.project, runner)?;
+        }
 
         let databases = self.topology.databases();
         let mut published: Vec<&str> = Vec::new();
@@ -767,8 +769,9 @@ impl DevManager {
         }
         let Ok(_) = runner.run_and_wait(&describe_command(database)) else {
             return format!(
-                "UNREACHABLE on {} — run `lyracore dev up` to publish it",
-                ProjectLayout::stdb_uri()
+                "UNREACHABLE on {} — run `{}` to publish it",
+                ProjectLayout::stdb_uri(),
+                self.project.start_command()
             );
         };
         match connected {
@@ -868,7 +871,10 @@ impl DevManager {
             match super::logs::show(&path, all, &mut std::io::stdout().lock()) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    println!("(no log yet — `lyracore dev up` has not started this component)");
+                    println!(
+                        "(no log yet — `{}` has not started this component)",
+                        self.project.start_command()
+                    );
                 }
                 Err(e) => return Err(e.into()),
             }

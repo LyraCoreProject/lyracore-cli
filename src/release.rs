@@ -1,0 +1,293 @@
+//! A Release: the prebuilt LyraCore that a project folder runs. Layout and manifest:
+//! docs/commands.md#releases.
+use crate::{Error, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// The one Module feature set CI tests, so the only one a Release carries.
+pub const MODULE_FEATURES: [&str; 1] = ["debug_reducers"];
+
+/// What `release.json` records about a Release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub version: String,
+    pub core_commit: String,
+    pub os: String,
+    pub arch: String,
+    /// The glibc of the machine that built it, which is the oldest glibc it runs on. `None` on
+    /// macOS.
+    pub glibc: Option<String>,
+    pub module_features: Vec<String>,
+    /// The Packages whose Rust is compiled into the Module. Empty for an Official Release.
+    pub packages: Vec<String>,
+}
+
+impl Manifest {
+    pub fn platform(&self) -> String {
+        format!("{}-{}", self.os, self.arch)
+    }
+
+    pub fn archive_name(&self) -> String {
+        format!("lyracore-{}-{}", self.version, self.platform())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    pub dir: PathBuf,
+    pub manifest: Manifest,
+}
+
+impl Release {
+    pub const MANIFEST: &'static str = "release.json";
+    pub const TOOLS_DIR: &'static str = "libexec";
+    pub const LAUNCHER: &'static str = "bin/lyracore";
+
+    pub fn load(dir: &Path) -> Result<Self> {
+        let path = dir.join(Self::MANIFEST);
+        let text = std::fs::read_to_string(&path).map_err(|error| {
+            Error::ProjectLayout(format!("cannot read {}: {error}", path.display()))
+        })?;
+        let manifest = serde_json::from_str(&text).map_err(|error| {
+            Error::ProjectLayout(format!(
+                "{} is not a LyraCore Release manifest: {error}",
+                path.display()
+            ))
+        })?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            manifest,
+        })
+    }
+
+    /// The Release whose `libexec/lyracore` is running, or `None` for a CLI a Source Checkout
+    /// installed from its pin.
+    pub fn current() -> Result<Option<Self>> {
+        let exe = std::env::current_exe()?.canonicalize()?;
+        let Some(dir) = exe
+            .parent()
+            .filter(|tools| tools.ends_with(Self::TOOLS_DIR))
+            .and_then(Path::parent)
+        else {
+            return Ok(None);
+        };
+        if !dir.join(Self::MANIFEST).is_file() {
+            return Ok(None);
+        }
+        Self::load(dir).map(Some)
+    }
+
+    pub fn tools_dir(&self) -> PathBuf {
+        self.dir.join(Self::TOOLS_DIR)
+    }
+
+    pub fn host_bin(&self) -> PathBuf {
+        self.tools_dir().join("spacetimedb-standalone")
+    }
+
+    pub fn importer_bin(&self) -> PathBuf {
+        self.tools_dir().join("lyracore-importer")
+    }
+
+    pub fn delta_check_bin(&self) -> PathBuf {
+        self.tools_dir().join("lyracore-delta-check")
+    }
+
+    pub fn module_wasm(&self) -> PathBuf {
+        self.dir.join("share/module.wasm")
+    }
+
+    pub fn importer_scripts_dir(&self) -> PathBuf {
+        self.dir.join("share/importer")
+    }
+
+    pub fn datascripts_dir(&self) -> PathBuf {
+        self.dir.join("share/datascripts")
+    }
+
+    /// Prepend the private tools to `PATH`, so `spacetime` and `bun` are the Release's own.
+    pub fn put_tools_first_on_path(&self) {
+        let mut paths = vec![self.tools_dir()];
+        if let Some(path) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&path));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            std::env::set_var("PATH", joined);
+        }
+    }
+
+    /// Whether this Release's Module carries the Rust of the Package `name`.
+    pub fn compiles_in(&self, name: &str) -> bool {
+        self.manifest.packages.iter().any(|package| package == name)
+    }
+}
+
+/// `bin/lyracore`: refuses a machine the Release was not built for before any binary loads, so the
+/// user reads a sentence instead of a loader error.
+pub const LAUNCHER_SCRIPT: &str = r#"#!/bin/sh
+set -eu
+self=$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")
+release=$(CDPATH= cd -- "$(dirname -- "$self")/.." && pwd -P)
+manifest=$release/release.json
+field() {
+    sed -n "s/^  \"$1\": \"\(.*\)\",\{0,1\}$/\1/p" "$manifest"
+}
+version=$(field version)
+os=$(field os)
+arch=$(field arch)
+glibc=$(field glibc)
+case $(uname -s) in
+    Linux) host_os=linux ;;
+    Darwin) host_os=macos ;;
+    *) host_os=$(uname -s) ;;
+esac
+case $(uname -m) in
+    x86_64 | amd64) host_arch=x86_64 ;;
+    arm64 | aarch64) host_arch=aarch64 ;;
+    *) host_arch=$(uname -m) ;;
+esac
+refuse() {
+    printf 'lyracore: LyraCore %s is built for %s %s%s, but %s.\n' \
+        "$version" "$os" "$arch" "${glibc:+ with glibc $glibc or newer}" "$1" >&2
+    printf 'lyracore: download the Release for this machine, or build one with `lyracore build` in a Source Checkout.\n' >&2
+    exit 1
+}
+if [ "$os" != "$host_os" ] || [ "$arch" != "$host_arch" ]; then
+    refuse "this machine is $host_os $host_arch"
+fi
+if [ -n "$glibc" ]; then
+    have=$(getconf GNU_LIBC_VERSION 2>/dev/null | sed -n 's/^glibc //p')
+    [ -n "$have" ] || refuse "this machine has no glibc"
+    have_major=${have%%.*}
+    have_minor=${have#*.}
+    have_minor=${have_minor%%.*}
+    need_major=${glibc%%.*}
+    need_minor=${glibc#*.}
+    need_minor=${need_minor%%.*}
+    if [ "$have_major" -lt "$need_major" ] ||
+        { [ "$have_major" -eq "$need_major" ] && [ "$have_minor" -lt "$need_minor" ]; }; then
+        refuse "this machine has glibc $have"
+    fi
+fi
+exec "$release/libexec/lyracore" "$@"
+"#;
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    pub(crate) fn manifest() -> Manifest {
+        Manifest {
+            version: "0.1.0-alpha.1".into(),
+            core_commit: "0123456789abcdef0123456789abcdef01234567".into(),
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            glibc: None,
+            module_features: vec!["debug_reducers".into()],
+            packages: vec![],
+        }
+    }
+
+    pub(crate) fn release(dir: &Path, manifest: &Manifest) -> Release {
+        std::fs::create_dir_all(dir.join(Release::TOOLS_DIR)).unwrap();
+        std::fs::write(
+            dir.join(Release::MANIFEST),
+            serde_json::to_string_pretty(manifest).unwrap(),
+        )
+        .unwrap();
+        Release::load(dir).unwrap()
+    }
+
+    #[test]
+    fn a_manifest_round_trips_through_release_json() {
+        let tmp = TempDir::new().unwrap();
+        let loaded = release(tmp.path(), &manifest());
+        assert_eq!(loaded.manifest, manifest());
+        assert_eq!(
+            loaded.manifest.archive_name(),
+            format!(
+                "lyracore-0.1.0-alpha.1-{}-{}",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            )
+        );
+    }
+
+    #[test]
+    fn a_folder_without_a_manifest_is_not_a_release() {
+        let tmp = TempDir::new().unwrap();
+        let error = Release::load(tmp.path()).unwrap_err();
+        assert!(error.to_string().contains("release.json"), "{error}");
+    }
+
+    fn launch(manifest: &Manifest) -> std::process::Output {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("lyracore");
+        release(&dir, manifest);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join(Release::LAUNCHER), LAUNCHER_SCRIPT).unwrap();
+        std::fs::write(
+            dir.join("libexec/lyracore"),
+            "#!/bin/sh\nprintf 'ran %s\\n' \"$*\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                dir.join("libexec/lyracore"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        std::process::Command::new("sh")
+            .arg(dir.join(Release::LAUNCHER))
+            .arg("start")
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_launcher_runs_the_cli_on_the_machine_the_release_was_built_for() {
+        let output = launch(&manifest());
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "ran start\n");
+    }
+
+    #[test]
+    fn the_launcher_refuses_another_platform_in_a_sentence() {
+        let output = launch(&Manifest {
+            os: "plan9".into(),
+            ..manifest()
+        });
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("LyraCore 0.1.0-alpha.1 is built for plan9"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("download the Release for this machine"));
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn the_launcher_refuses_an_older_glibc_and_accepts_a_newer_one() {
+        let newer = launch(&Manifest {
+            glibc: Some("2.17".into()),
+            ..manifest()
+        });
+        assert!(newer.status.success(), "{newer:?}");
+        let older = launch(&Manifest {
+            glibc: Some("2.999".into()),
+            ..manifest()
+        });
+        assert!(!older.status.success());
+        let stderr = String::from_utf8_lossy(&older.stderr);
+        assert!(
+            stderr.contains("with glibc 2.999 or newer, but this machine has glibc 2."),
+            "{stderr}"
+        );
+    }
+}
