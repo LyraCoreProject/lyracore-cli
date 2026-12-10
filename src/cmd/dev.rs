@@ -186,7 +186,7 @@ impl DevManager {
             ComponentStatus::Healthy | ComponentStatus::External
         ) && gateway == ComponentStatus::Healthy
         {
-            println!("dev stack already up — nothing to do.");
+            println!("the Realm is already up — nothing to do.");
             self.print_status(runner, inspector);
             return Ok(());
         }
@@ -227,7 +227,7 @@ impl DevManager {
         // Before the verification, so a realm that came up wrong is still one `dev down` can stop.
         self.state.save(&self.project.state_file())?;
         self.verify_topology()?;
-        println!("✓ dev stack is up for Account provisioning and world import.");
+        println!("✓ the Realm is up for Account provisioning and world import.");
         println!("  Before play, run `lyracore import`, then `lyracore dev check`.");
         if let ClientBind::Lan(ip) = &self.bind {
             println!(
@@ -964,7 +964,7 @@ impl DevManager {
         match refusal {
             Some(error) => Err(error),
             None => {
-                println!("✓ dev stack stopped.");
+                println!("✓ the Realm stopped.");
                 Ok(())
             }
         }
