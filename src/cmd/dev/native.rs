@@ -241,7 +241,10 @@ impl DevManager {
             let (host_bin, jwt_keys) = match self.project.release() {
                 Some(release) => (release.host_bin(), native_jwt_keys(&self.project, runner)?),
                 None => {
-                    crate::cmd::doctor::require_python(runner)?;
+                    crate::cmd::doctor::require_python(
+                        runner,
+                        crate::cmd::doctor::HOST_BUILD_NEEDS_PYTHON,
+                    )?;
                     crate::cmd::doctor::ensure_host_toolchain(&self.project, runner)?;
                     let jwt_keys = native_jwt_keys(&self.project, runner)?;
                     let checkout = self.project.host_checkout();

@@ -27,7 +27,7 @@ pub fn gm(
     enabled: bool,
 ) -> Result<()> {
     let level = if enabled { 3 } else { 0 };
-    let credential = crate::token::resolve_existing(runner, &project.token_file())?;
+    let credential = crate::token::operator(project, runner)?;
     let shards = project.local_topology()?.world_shards();
     // Serialized rather than concatenated: hand-escaping a character name would be one more place
     // to forget an edge case.

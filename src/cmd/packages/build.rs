@@ -199,7 +199,8 @@ fn typecheck_config(
         files.extend(
             datascripts_of(project, package)?
                 .into_iter()
-                .filter(|path| path.starts_with(project.packages_dir())),
+                .filter(|path| path.starts_with(project.packages_dir()))
+                .map(|path| staged(project, &path)),
         );
     }
     if files.is_empty() {
@@ -241,10 +242,45 @@ fn verify_base_snapshot(project: &ProjectLayout, packages: &[String]) -> Result<
 /// `LYRACORE_PACKAGES_ROOT` are the two overrides `datascripts/lib/index.ts` reads; this checkout's
 /// own layout is not their default by accident — `lyracore` may run from a checkout whose
 /// `datascripts/` a Datascript's own path math would not otherwise find.
+/// A Package Datascript imports `../../../datascripts/lib/`, which only a Source Checkout has
+/// beside `packages/`. In a project folder the CLI runs a copy of each Package's `datascripts/`
+/// next to a link to the Release's toolchain, under `.lyracore/datascript-stage/`.
+fn stage_datascripts(project: &ProjectLayout, packages: &[String]) -> Result<()> {
+    let Some(release) = project.release() else {
+        return Ok(());
+    };
+    let stage = project.state_dir.join(DATASCRIPT_STAGE);
+    if stage.exists() {
+        std::fs::remove_dir_all(&stage)?;
+    }
+    std::fs::create_dir_all(&stage)?;
+    std::os::unix::fs::symlink(
+        release.datascripts_dir(),
+        stage.join(ProjectLayout::DATASCRIPTS_DIR),
+    )?;
+    for package in packages {
+        let source = project.packages_dir().join(package).join("datascripts");
+        if source.is_dir() {
+            crate::cmd::build::copy_tree(&source, &staged(project, &source))?;
+        }
+    }
+    Ok(())
+}
+
+const DATASCRIPT_STAGE: &str = "datascript-stage";
+
+/// Where `stage_datascripts` put a Package source file; the file itself in a Source Checkout.
+fn staged(project: &ProjectLayout, path: &Path) -> PathBuf {
+    match (project.release(), path.strip_prefix(&project.root)) {
+        (Some(_), Ok(relative)) => project.state_dir.join(DATASCRIPT_STAGE).join(relative),
+        _ => path.to_path_buf(),
+    }
+}
+
 fn datascript_command(project: &ProjectLayout, script: &Path) -> CommandSpec {
     CommandSpec::new("bun")
         .arg("run")
-        .arg(script.to_string_lossy().to_string())
+        .arg(staged(project, script).to_string_lossy().to_string())
         .env(
             "LYRACORE_BASE_SNAPSHOT",
             project.base_snapshot_file().to_string_lossy().to_string(),
@@ -306,14 +342,7 @@ pub(crate) fn validate_generated_artifacts(
         enabled.deltas.len(),
         enabled.scripts.len()
     );
-    let mut command = CommandSpec::new("cargo")
-        .arg("run")
-        .arg("-p")
-        .arg("lyracore-package-delta")
-        .arg("--bin")
-        .arg("lyracore-delta-check")
-        .cwd(project.root.clone())
-        .arg("--");
+    let mut command = project.delta_check();
     for artifact in &enabled.deltas {
         command = command.arg(artifact.path.to_string_lossy().to_string());
     }
@@ -342,14 +371,7 @@ pub(crate) fn validate_script_artifacts(
     if paths.is_empty() {
         return Ok(());
     }
-    let mut command = CommandSpec::new("cargo")
-        .arg("run")
-        .arg("-p")
-        .arg("lyracore-package-delta")
-        .arg("--bin")
-        .arg("lyracore-delta-check")
-        .cwd(project.root.clone())
-        .arg("--");
+    let mut command = project.delta_check();
     for path in paths {
         command = command.arg(path.to_string_lossy().to_string());
     }
@@ -389,32 +411,37 @@ fn prepare_toolchain(
 
     verify_bun(project, runner)?;
 
-    if !datascript_packages.is_empty() {
-        println!(
-            "regenerating Module schema typings -> {}",
-            project.datascript_types_dir().display()
-        );
+    // A Release carries its toolchain installed, with the typings of its own Module.
+    if project.release().is_none() {
+        if !datascript_packages.is_empty() {
+            println!(
+                "regenerating Module schema typings -> {}",
+                project.datascript_types_dir().display()
+            );
+            runner
+                .run_streaming(&typegen_command(project))
+                .map_err(|e| {
+                    Error::Process(format!(
+                        "could not extract the Module schema as TypeScript. This builds the \
+                         module wasm and reads it — the same step `lyracore preflight` runs — so \
+                         a module that does not compile fails here first. Nothing was \
+                         typechecked.\n  ({e})"
+                    ))
+                })?;
+        }
+        println!("installing the pinned Datascript dependencies (bun.lock)");
         runner
-        .run_streaming(&typegen_command(project))
-        .map_err(|e| {
-            Error::Process(format!(
-                "could not extract the Module schema as TypeScript. This builds the module wasm and \
-                reads it — the same step `lyracore preflight` runs — so a module that does not \
-                 compile fails here first. Nothing was typechecked.\n  ({e})"
-            ))
-        })?;
+            .run_streaming(&install_command(project))
+            .map_err(|e| {
+                Error::Process(format!(
+                    "`bun install --frozen-lockfile` failed in {}. The lockfile is the pin: if a \
+                     dependency in package.json changed, run `bun install` there yourself and \
+                     commit the updated bun.lock. Nothing was typechecked.\n  ({e})",
+                    datascripts.display()
+                ))
+            })?;
     }
-    println!("installing the pinned Datascript dependencies (bun.lock)");
-    runner
-        .run_streaming(&install_command(project))
-        .map_err(|e| {
-            Error::Process(format!(
-                "`bun install --frozen-lockfile` failed in {}. The lockfile is the pin: if a \
-             dependency in package.json changed, run `bun install` there yourself and commit the \
-             updated bun.lock. Nothing was typechecked.\n  ({e})",
-                datascripts.display()
-            ))
-        })?;
+    stage_datascripts(project, datascript_packages)?;
 
     if !datascript_packages.is_empty() {
         let config = typecheck_config(project, datascript_packages)?;
@@ -440,6 +467,7 @@ fn prepare_toolchain(
 }
 
 pub fn run(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<()> {
+    super::refuse_enabled_rust_in_release(project)?;
     script::refuse_stale_transition(project)?;
     let datascript_packages = packages_with_datascripts(project)?;
     let script_packages = script::packages_with_scripts(project)?;
@@ -528,6 +556,68 @@ mod tests {
         std::fs::write(root.join("datascripts/bun.lock"), "{}\n").unwrap();
         std::fs::write(root.join("datascripts/tsconfig.json"), "{}\n").unwrap();
         ProjectLayout::from_root(&root).unwrap()
+    }
+
+    #[test]
+    fn a_project_folder_runs_package_datascripts_against_the_releases_toolchain() {
+        let tmp = TempDir::new().unwrap();
+        let release = crate::release::tests::release(
+            &tmp.path().join("release"),
+            &crate::release::tests::manifest(),
+        );
+        let toolchain = release.datascripts_dir();
+        std::fs::create_dir_all(toolchain.join("lib")).unwrap();
+        std::fs::write(
+            toolchain.join("package.json"),
+            r#"{"engines":{"bun":"1.3.7"}}"#,
+        )
+        .unwrap();
+        for file in ["bun.lock", "tsconfig.json", "lib/index.ts"] {
+            std::fs::write(toolchain.join(file), "{}\n").unwrap();
+        }
+        let folder = crate::cmd::init::run(&tmp.path().join("realm"), Some(&release)).unwrap();
+        let project = ProjectLayout::from_project_folder(&folder, release.clone()).unwrap();
+        let source = project.packages_dir().join("welcome/datascripts");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(
+            source.join("welcome.ts"),
+            "import { run } from \"../../../datascripts/lib/index.ts\";\n",
+        )
+        .unwrap();
+        let stack = FakeStack::new();
+
+        prepare_toolchain(&project, &stack.runner(), &["welcome".to_string()]).unwrap();
+
+        let rendered = stack.rendered();
+        assert!(
+            rendered
+                .iter()
+                .all(|call| !call.contains("generate") && !call.contains("bun install")),
+            "{rendered:?}"
+        );
+        let stage = project.state_dir.join(DATASCRIPT_STAGE);
+        let staged_script = stage.join("packages/welcome/datascripts/welcome.ts");
+        assert_eq!(
+            std::fs::read_to_string(&staged_script).unwrap(),
+            std::fs::read_to_string(source.join("welcome.ts")).unwrap()
+        );
+        assert_eq!(
+            stage
+                .join("packages/welcome/datascripts/../../../datascripts/lib/index.ts")
+                .canonicalize()
+                .unwrap(),
+            toolchain.join("lib/index.ts").canonicalize().unwrap()
+        );
+        let typecheck = rendered.iter().find(|call| call.contains("tsc")).unwrap();
+        assert!(typecheck.contains("--project"), "{typecheck}");
+        assert_eq!(
+            datascript_command(&project, &source.join("welcome.ts")).args()[1],
+            staged_script.to_string_lossy()
+        );
+        assert_eq!(
+            project.delta_check().program(),
+            release.delta_check_bin().to_string_lossy()
+        );
     }
 
     /// Any enabled Package that carries no Datascript — the ordinary shape most Packages have.

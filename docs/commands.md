@@ -106,6 +106,16 @@ with `debug_reducers`. Like `dev up`, it needs `openssl` to make the Native Host
 project folder too. Every other command needs a Source Checkout, and `dev …` names its
 project-folder equivalent.
 
+`import` in a project folder runs the Release's importer and `share/importer/` scripts and writes
+the World Source to `.import/vmangos`. It needs `python3` to fetch that source and says so before
+it fetches anything.
+
+Script and data Packages work in a project folder. Their Datascripts are copied to
+`.lyracore/datascript-stage/` next to a link to the Release's `share/datascripts`, so the same
+relative imports resolve as in a checkout, and the Release's Bun runs them. A Package with Rust
+(`src/mod.rs`) is refused unless the Release's manifest lists it in `packages`; to change Rust,
+work in a Source Checkout and `lyracore build` a Custom Release.
+
 ## Commands
 
 <!-- command-reference:start -->

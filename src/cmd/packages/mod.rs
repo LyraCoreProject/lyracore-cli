@@ -460,6 +460,38 @@ impl Origin<'_> {
     }
 }
 
+/// A Release cannot compile Rust, so it refuses a Package whose Rust its Module does not carry.
+pub(crate) fn refuse_rust_in_release(
+    project: &ProjectLayout,
+    name: &str,
+    dir: &Path,
+) -> Result<()> {
+    let Some(release) = project.release() else {
+        return Ok(());
+    };
+    if !dir.join("src/mod.rs").is_file() || release.compiles_in(name) {
+        return Ok(());
+    }
+    Err(Error::Usage(format!(
+        "Package '{name}' contains Rust (src/mod.rs), which a Release cannot compile. Use it from \
+         a Source Checkout: clone LyraCore, add the Package there, and run `lyracore build` to \
+         make a Custom Release that carries it. Nothing was changed."
+    )))
+}
+
+/// Refuse every enabled Package a Release cannot run.
+pub(crate) fn refuse_enabled_rust_in_release(project: &ProjectLayout) -> Result<()> {
+    if project.release().is_none() {
+        return Ok(());
+    }
+    for package in inventory(project)? {
+        if package.state == PackageState::Enabled {
+            refuse_rust_in_release(project, package.name.as_str(), &package.dir)?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether this tree contributes server content or enables a legacy Datascript.
 pub(crate) fn affects_server(project: &ProjectLayout, dir: &Path) -> bool {
     ["src", "data", "scripts", "datascripts"]
@@ -500,6 +532,7 @@ pub(crate) fn install(
     origin: &Origin,
     yes: bool,
 ) -> Result<()> {
+    refuse_rust_in_release(project, name.as_str(), source)?;
     let destination = project.packages_dir().join(name.as_str());
     check_not_tracked(project, runner, name, &origin.named())?;
     check_collision(project, name)?;
@@ -1237,6 +1270,34 @@ pub(super) mod tests {
     }
 
     // ---- the name contract, mirrored from module/build.rs ----
+
+    #[test]
+    fn a_release_refuses_rust_its_module_does_not_carry() {
+        let tmp = TempDir::new().unwrap();
+        let release = crate::release::tests::release(
+            &tmp.path().join("release"),
+            &crate::release::Manifest {
+                packages: vec!["bots".into()],
+                ..crate::release::tests::manifest()
+            },
+        );
+        let folder = crate::cmd::init::run(&tmp.path().join("realm"), Some(&release)).unwrap();
+        let project = ProjectLayout::from_project_folder(&folder, release).unwrap();
+        let source = tmp.path().join("source");
+        std::fs::create_dir_all(source.join("src")).unwrap();
+        std::fs::write(source.join("src/mod.rs"), "pub fn register() {}\n").unwrap();
+
+        let error = refuse_rust_in_release(&project, "quests", &source).unwrap_err();
+        assert!(error.to_string().contains("Source Checkout"), "{error}");
+        assert!(error.to_string().contains("lyracore build"), "{error}");
+        refuse_rust_in_release(&project, "bots", &source).unwrap();
+        std::fs::remove_file(source.join("src/mod.rs")).unwrap();
+        refuse_rust_in_release(&project, "quests", &source).unwrap();
+
+        std::fs::create_dir_all(project.packages_dir().join("quests/src")).unwrap();
+        std::fs::write(project.packages_dir().join("quests/src/mod.rs"), "").unwrap();
+        assert!(refuse_enabled_rust_in_release(&project).is_err());
+    }
 
     #[test]
     fn a_name_is_usable_exactly_when_the_server_build_would_accept_it() {

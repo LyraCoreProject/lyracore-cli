@@ -139,7 +139,7 @@ pub fn run(layout: &Result<ProjectLayout>) -> Vec<Check> {
 
 fn check_native_tools(project: &ProjectLayout, runner: &dyn ProcessRunner) -> [Check; 2] {
     [
-        match require_python(runner) {
+        match require_python(runner, HOST_BUILD_NEEDS_PYTHON) {
             Ok(banner) => Check::pass("Python", banner),
             Err(error) => Check::fail("Python", error.to_string()),
         },
@@ -160,18 +160,21 @@ fn check_native_tools(project: &ProjectLayout, runner: &dyn ProcessRunner) -> [C
     ]
 }
 
-pub(crate) fn require_python(runner: &dyn ProcessRunner) -> Result<String> {
+/// `purpose` names what needs python3, as the start of a sentence.
+pub(crate) fn require_python(runner: &dyn ProcessRunner, purpose: &str) -> Result<String> {
     runner
         .run_and_wait(&CommandSpec::new("python3").arg("--version"))
         .map(|banner| banner.trim().to_owned())
         .map_err(|error| {
             crate::Error::PrerequisiteMissing(format!(
-                "the Native Host build runs native-host/prepare-host.py with python3, which \
-                 failed: {error}. Install Python 3; see docs/quickstart.md#1-prerequisites in \
-                 this Core checkout"
+                "{purpose} with python3, which failed: {error}. Install Python 3 so that \
+                 `python3` is on PATH"
             ))
         })
 }
+
+pub(crate) const HOST_BUILD_NEEDS_PYTHON: &str =
+    "the Native Host build runs native-host/prepare-host.py";
 
 pub(crate) enum HostToolchain {
     Installed(String),

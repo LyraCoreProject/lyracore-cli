@@ -140,7 +140,7 @@ fn teardown(
     name: &PackageName,
     shards: &[String],
 ) -> Result<()> {
-    let credential = crate::token::resolve_existing(realm.runner, &project.token_file())?;
+    let credential = crate::token::operator(project, realm.runner)?;
     let arguments = serde_json::to_string(&(name.as_str(),))?;
     for _pass in 0..2 {
         for shard in shards {

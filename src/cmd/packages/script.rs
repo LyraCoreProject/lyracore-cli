@@ -465,15 +465,7 @@ fn script_artifact_files(generated: &Path) -> Result<Vec<PathBuf>> {
 
 /// Print the Module's Event Binding catalogue. Captured, not streamed: the answer is the output.
 pub fn hook_events_command(project: &ProjectLayout) -> CommandSpec {
-    CommandSpec::new("cargo")
-        .arg("run")
-        .arg("-p")
-        .arg("lyracore-package-delta")
-        .arg("--bin")
-        .arg("lyracore-delta-check")
-        .arg("--")
-        .arg("--print-events")
-        .cwd(project.root.clone())
+    project.delta_check().arg("--print-events")
 }
 
 /// One Package's Runtime Script build, as a subprocess.
