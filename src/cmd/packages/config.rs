@@ -345,7 +345,7 @@ fn set(
     );
     for (index, shard) in shards.iter().enumerate() {
         match http.post_json(
-            &reducer_url(shard, "set_package_config"),
+            &reducer_url(project, shard, "set_package_config"),
             Some(credential.token()),
             &arguments,
         ) {
@@ -907,7 +907,7 @@ mod tests {
         let expected: Vec<String> = Topology::Sharded
             .databases()
             .into_iter()
-            .map(|database| reducer_url(database, "set_package_config"))
+            .map(|database| reducer_url(&checkout.project, database, "set_package_config"))
             .collect();
         assert_eq!(urls, expected);
     }

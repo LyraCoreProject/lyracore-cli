@@ -156,10 +156,14 @@ fn build_command(project: &ProjectLayout) -> CommandSpec {
 }
 
 /// A digest of every column of every table the installed Module defines.
-fn tables(http: &dyn HttpClient, credential: &Credential) -> Result<blake3::Hash> {
+fn tables(
+    project: &ProjectLayout,
+    http: &dyn HttpClient,
+    credential: &Credential,
+) -> Result<blake3::Hash> {
     let url = format!(
         "{}/v1/database/{}/sql",
-        ProjectLayout::stdb_uri(),
+        project.stdb_uri(),
         ProjectLayout::DATABASE
     );
     let reply = http.post_json(&url, Some(credential.token()), "SELECT * FROM st_column")?;
@@ -183,7 +187,7 @@ fn publish_module(
     http: &dyn HttpClient,
     patch: Option<&[u8]>,
 ) -> Result<bool> {
-    publish::require_native_host(project, inspector, &ProjectLayout::stdb_uri())?;
+    publish::require_native_host(project, inspector, &project.stdb_uri())?;
     let state = RuntimeState::load(&project.state_file())?;
     if !state.native_hot_reload {
         return Err(Error::Usage(
@@ -193,7 +197,7 @@ fn publish_module(
     let credential = crate::token::native_owner(project)?;
     let url = format!(
         "{}/v1/database/{}?host_type=Wasm&clear=false&policy=Compatible",
-        ProjectLayout::stdb_uri(),
+        project.stdb_uri(),
         ProjectLayout::DATABASE
     );
     if let Some(patch) = patch {
@@ -202,9 +206,9 @@ fn publish_module(
     }
     let wasm = fs::read(wasm_path(project))?;
     // A new Realm has no Module before this publish, and `watch` initializes it afterwards.
-    let before = tables(http, &credential).ok();
+    let before = tables(project, http, &credential).ok();
     http.publish_module(&url, credential.token(), &wasm)?;
-    Ok(before.is_some() && tables(http, &credential).ok() != before)
+    Ok(before.is_some() && tables(project, http, &credential).ok() != before)
 }
 
 /// Runs the repairs `dev up` runs, which seed a new table and arm its schedule.

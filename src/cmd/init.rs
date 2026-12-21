@@ -10,18 +10,46 @@ use std::path::{Path, PathBuf};
 pub struct ProjectRecord {
     pub release: String,
     pub core_commit: String,
+    #[serde(default = "default_port")]
+    pub http_port: u16,
+}
+
+fn default_port() -> u16 {
+    ProjectLayout::STDB_PORT
+}
+
+pub fn validate_port(port: u16) -> Result<u16> {
+    match port {
+        0 | ProjectLayout::LOGON_PORT | ProjectLayout::WORLD_PORT => Err(Error::Usage(
+            "choose a nonzero HTTP port other than 3724 or 8085".into(),
+        )),
+        _ => Ok(port),
+    }
 }
 
 impl ProjectRecord {
-    fn of(release: &Release) -> Self {
+    pub(crate) fn read(root: &Path) -> Result<Self> {
+        let path = root.join(ProjectLayout::PROJECT_FILE);
+        serde_json::from_slice(&std::fs::read(&path)?).map_err(|error| {
+            Error::ProjectLayout(format!("{} is unreadable: {error}", path.display()))
+        })
+    }
+
+    fn of(release: &Release, http_port: u16) -> Self {
         Self {
             release: release.manifest.version.clone(),
+            http_port,
             core_commit: release.manifest.core_commit.clone(),
         }
     }
 }
 
 pub fn run(folder: &Path, release: Option<&Release>) -> Result<PathBuf> {
+    run_with_port(folder, release, default_port())
+}
+
+pub fn run_with_port(folder: &Path, release: Option<&Release>, http_port: u16) -> Result<PathBuf> {
+    validate_port(http_port)?;
     let release = release.ok_or_else(|| {
         Error::Usage(
             "`lyracore init` makes a project folder for a LyraCore Release. A Source Checkout \
@@ -45,7 +73,7 @@ pub fn run(folder: &Path, release: Option<&Release>) -> Result<PathBuf> {
     std::fs::create_dir_all(folder.join(".lyracore"))?;
     std::fs::write(
         folder.join(ProjectLayout::PROJECT_FILE),
-        serde_json::to_string_pretty(&ProjectRecord::of(release))? + "\n",
+        serde_json::to_string_pretty(&ProjectRecord::of(release, http_port))? + "\n",
     )?;
     let folder = folder.canonicalize()?;
     println!(
@@ -64,12 +92,8 @@ pub fn run(folder: &Path, release: Option<&Release>) -> Result<PathBuf> {
 /// Refuse a project folder another Release made. The alpha has no update command: a new Release
 /// starts a new project folder and imports again.
 pub fn require_made_by(project: &ProjectLayout, release: &Release) -> Result<()> {
-    let path = project.root.join(ProjectLayout::PROJECT_FILE);
-    let record: ProjectRecord =
-        serde_json::from_slice(&std::fs::read(&path)?).map_err(|error| {
-            Error::ProjectLayout(format!("{} is unreadable: {error}", path.display()))
-        })?;
-    if record == ProjectRecord::of(release) {
+    let record = ProjectRecord::read(&project.root)?;
+    if record == ProjectRecord::of(release, project.http_port) {
         return Ok(());
     }
     Err(Error::ProjectLayout(format!(

@@ -35,7 +35,7 @@ pub fn gm(
 
     for shard in &shards {
         match http.post_json(
-            &reducer_url(shard, "set_gm_level"),
+            &reducer_url(project, shard, "set_gm_level"),
             Some(credential.token()),
             &arguments,
         ) {
@@ -143,7 +143,7 @@ mod tests {
             let expected: Vec<String> = topology
                 .world_shards()
                 .iter()
-                .map(|s| reducer_url(s, "set_gm_level"))
+                .map(|s| reducer_url(&project, s, "set_gm_level"))
                 .collect();
             assert_eq!(urls, expected, "{topology:?}");
             assert!(
@@ -171,8 +171,8 @@ mod tests {
         assert_eq!(
             urls,
             vec![
-                reducer_url(ProjectLayout::DATABASE, "set_gm_level"),
-                reducer_url(ProjectLayout::KALIMDOR_SHARD, "set_gm_level"),
+                reducer_url(&project, ProjectLayout::DATABASE, "set_gm_level"),
+                reducer_url(&project, ProjectLayout::KALIMDOR_SHARD, "set_gm_level"),
             ]
         );
     }

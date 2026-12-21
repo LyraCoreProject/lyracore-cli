@@ -28,13 +28,14 @@ pub fn run(
             "lyracore editor needs a Native Host checkout (native-host/prepare-host.py)".into(),
         ));
     }
-    crate::cmd::publish::require_native_host(project, inspector, &ProjectLayout::stdb_uri())
-        .map_err(|error| {
+    crate::cmd::publish::require_native_host(project, inspector, &project.stdb_uri()).map_err(
+        |error| {
             Error::Usage(format!(
                 "lyracore editor needs the local Native Host running; run `lyracore dev up` \
                  first ({error})"
             ))
-        })?;
+        },
+    )?;
     crate::token::native_owner(project)?;
     let wow_path = wow_client_folder(project)?;
 
@@ -47,7 +48,7 @@ pub fn run(
     let token_file = std::fs::canonicalize(&token_file).unwrap_or(token_file);
     let mut launch = CommandSpec::new(install.join(MELD_BINARY).to_string_lossy())
         .cwd(install.clone())
-        .env("MELD_LYRACORE_URL", ProjectLayout::stdb_uri())
+        .env("MELD_LYRACORE_URL", project.stdb_uri())
         .env("MELD_LYRACORE_DATABASE", ProjectLayout::DATABASE)
         .env("MELD_LYRACORE_TOKEN_FILE", token_file.to_string_lossy());
     if let Some(wow_path) = wow_path {
@@ -55,7 +56,7 @@ pub fn run(
     }
     println!(
         "starting Meld on {} (close it or press Ctrl+C to stop)",
-        ProjectLayout::stdb_uri()
+        project.stdb_uri()
     );
     runner.run_streaming(&launch)
 }
