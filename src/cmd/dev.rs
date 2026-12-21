@@ -19,6 +19,7 @@ use crate::{Error, Result};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+const NATIVE_STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long `dev down` waits for a signalled process to exit and release its port. SpacetimeDB
@@ -93,6 +94,7 @@ pub struct DevManager {
     /// rather than the constant itself so a test of the COLLAPSED case — the one that can only
     /// ever end at the deadline — does not spend ten real seconds proving it.
     verify_timeout: Duration,
+    native_timeout: Duration,
     /// Byte length of the gateway log at the moment THIS run spawned the gateway. The log is
     /// opened append (`spawn_logged`), so it accumulates runs; verifying against the whole file
     /// let a PREVIOUS run's connect lines pass a collapsed gateway, and a previous run's
@@ -129,6 +131,7 @@ impl DevManager {
             bind,
             topology,
             verify_timeout: TOPOLOGY_VERIFY_TIMEOUT,
+            native_timeout: NATIVE_STARTUP_TIMEOUT,
             gateway_log_start: 0,
         }
     }
@@ -144,8 +147,10 @@ impl DevManager {
             component
         });
         let live = record.and_then(|r| inspector.identity(r.pid));
-        let serving =
-            inspector.serving(&component.health_host(&self.bind), component.health_port());
+        let serving = inspector.serving(
+            &component.health_host(&self.bind),
+            component.health_port(&self.project),
+        );
         classify(&self.project, record, live.as_deref(), serving)
     }
 
@@ -206,7 +211,7 @@ impl DevManager {
             runner,
             http,
             &self.project.token_file(),
-            &ProjectLayout::stdb_uri(),
+            &self.project.stdb_uri(),
         )?;
         self.claim_operator(runner, http, &credential)?;
         for shard in self.topology.databases() {
@@ -305,7 +310,7 @@ impl DevManager {
                 println!(
                     "· SpacetimeDB already listening on {} (not started by this CLI) — reusing, \
                      and it will be left running on `dev down`.",
-                    ProjectLayout::stdb_listen()
+                    self.project.stdb_listen()
                 );
                 return Ok(());
             }
@@ -314,12 +319,12 @@ impl DevManager {
 
         println!(
             "· starting SpacetimeDB on {}...",
-            ProjectLayout::stdb_listen()
+            self.project.stdb_listen()
         );
         let cmd = CommandSpec::new("spacetime")
             .arg("start")
             .arg("--listen-addr")
-            .arg(ProjectLayout::stdb_listen());
+            .arg(self.project.stdb_listen());
         let record = self.spawn_recorded(Component::Spacetime, &cmd, runner, inspector)?;
         self.state.set(Component::Spacetime, Some(record));
         self.wait_for_port(Component::Spacetime, inspector)?;
@@ -408,7 +413,7 @@ impl DevManager {
                 continue;
             }
             http.post_json(
-                &reducer_url(database, "claim_operator"),
+                &reducer_url(&self.project, database, "claim_operator"),
                 Some(credential.token()),
                 "[]",
             )
@@ -607,13 +612,29 @@ impl DevManager {
         let log = self.project.log_file(component);
         let pid = runner.spawn_logged(cmd, &log)?;
         let identity = inspector.identity(pid).ok_or_else(|| {
-            Error::Process(format!(
-                "{} exited immediately (PID {pid}); see {}",
-                component.as_str(),
-                log.display()
-            ))
+            inspector.reap_exited(pid);
+            self.startup_exit(component, pid)
         })?;
         Ok(ProcessRecord { pid, identity })
+    }
+
+    fn startup_exit(&self, component: Component, pid: u32) -> Error {
+        let path = self.project.log_file(component);
+        let mut message = format!(
+            "{} exited during startup (PID {pid}). See {}",
+            component.as_str(),
+            path.display()
+        );
+        let mut log = Vec::new();
+        if crate::cmd::logs::show(&path, false, &mut log).is_ok() {
+            let text = String::from_utf8_lossy(&log);
+            let lines = text.lines().rev().take(10).collect::<Vec<_>>();
+            for line in lines.into_iter().rev() {
+                message.push('\n');
+                message.push_str(line);
+            }
+        }
+        Error::Process(message)
     }
 
     fn wait_for_port(
@@ -621,10 +642,21 @@ impl DevManager {
         component: Component,
         inspector: &dyn ProcessInspector,
     ) -> Result<()> {
-        let deadline = Instant::now() + STARTUP_TIMEOUT;
+        let timeout = if self.state.native_runtime {
+            self.native_timeout
+        } else {
+            STARTUP_TIMEOUT
+        };
+        let deadline = Instant::now() + timeout;
         let host = component.health_host(&self.bind);
         while Instant::now() < deadline {
-            if inspector.serving(&host, component.health_port()) {
+            // ps still returns the original identity for an unreaped zombie.
+            if let Some(record) = self.state.record(component) {
+                if inspector.reap_exited(record.pid) {
+                    return Err(self.startup_exit(component, record.pid));
+                }
+            }
+            if inspector.serving(&host, component.health_port(&self.project)) {
                 // The process may have `exec`'d since we captured its identity right after
                 // spawning it (see the died-during-startup check below) — SpacetimeDB's
                 // version-manager shim keeps the PID and start time but replaces `comm`. Refresh
@@ -658,11 +690,7 @@ impl DevManager {
                     start_signature(&live) == start_signature(&record.identity)
                 });
                 if !alive {
-                    return Err(Error::Process(format!(
-                        "{} exited during startup; see {}",
-                        component.as_str(),
-                        self.project.log_file(component).display()
-                    )));
+                    return Err(self.startup_exit(component, record.pid));
                 }
             }
             sleep(Duration::from_millis(200));
@@ -671,8 +699,8 @@ impl DevManager {
             "{} did not answer on {}:{} within {}s; see {}",
             component.as_str(),
             host,
-            component.health_port(),
-            STARTUP_TIMEOUT.as_secs(),
+            component.health_port(&self.project),
+            timeout.as_secs(),
             self.project.log_file(component).display()
         )))
     }
@@ -704,7 +732,7 @@ impl DevManager {
             let endpoint = format!(
                 "{}:{}",
                 component.health_host(&self.bind),
-                component.health_port()
+                component.health_port(&self.project)
             );
             let line = match self.status_for(component, inspector) {
                 ComponentStatus::Stopped => "stopped".to_string(),
@@ -771,7 +799,7 @@ impl DevManager {
         let Ok(_) = runner.run_and_wait(&describe_in(&self.project, database)) else {
             return format!(
                 "UNREACHABLE on {} — run `{}` to publish it",
-                ProjectLayout::stdb_uri(),
+                self.project.stdb_uri(),
                 self.project.start_command()
             );
         };
@@ -916,7 +944,7 @@ impl DevManager {
                     let host = component.health_host(&self.bind);
                     let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
                     while (inspector.identity(pid).is_some()
-                        || inspector.serving(&host, component.health_port()))
+                        || inspector.serving(&host, component.health_port(&self.project)))
                         && Instant::now() < deadline
                     {
                         sleep(Duration::from_millis(100));
@@ -991,7 +1019,7 @@ fn gateway_command(
         // renders program + args only, so it cannot reach a log line or an error message.
         .env(crate::token::TOKEN_VAR, token)
         .env("LYRACORE_DATABASE", ProjectLayout::DATABASE)
-        .env("LYRACORE_SPACETIMEDB_URL", ProjectLayout::stdb_uri())
+        .env("LYRACORE_SPACETIMEDB_URL", project.stdb_uri())
         .env("LYRACORE_LOGON_BIND", ProjectLayout::logon_bind(bind))
         .env("LYRACORE_WORLD_BIND", ProjectLayout::world_bind(bind))
         // The advertised address follows the client listener in loopback and LAN modes.
@@ -1016,10 +1044,10 @@ fn claim_command(database: &str) -> CommandSpec {
 /// identity the `spacetime` CLI does not hold — and the way `dev up` calls `claim_operator`,
 /// because a claim made by one identity and a write made by another is the lock-out this path
 /// exists to avoid. `lyracore character gm` reaches `set_gm_level` the same way.
-pub(crate) fn reducer_url(database: &str, reducer: &str) -> String {
+pub(crate) fn reducer_url(project: &ProjectLayout, database: &str, reducer: &str) -> String {
     format!(
         "{}/v1/database/{database}/call/{reducer}",
-        ProjectLayout::stdb_uri()
+        project.stdb_uri()
     )
 }
 
@@ -1036,7 +1064,7 @@ pub(crate) fn call_as_operator(
         let body =
             serde_json::to_string(args).map_err(|error| Error::Process(error.to_string()))?;
         return http.post_json(
-            &reducer_url(shard, reducer),
+            &reducer_url(project, shard, reducer),
             Some(credential.token()),
             &body,
         );
@@ -1107,7 +1135,7 @@ fn describe_in(project: &ProjectLayout, database: &str) -> CommandSpec {
         .arg("describe")
         .arg("--json")
         .arg("-s")
-        .arg(ProjectLayout::stdb_uri())
+        .arg(project.stdb_uri())
         .arg(database)
 }
 
@@ -1315,6 +1343,33 @@ mod tests {
             RuntimeState::default()
         );
         DevManager::new(project(&tmp)).unwrap();
+    }
+
+    #[test]
+    fn native_start_reaps_a_child_that_exits_before_http_and_shows_its_log() {
+        use crate::proc::{RealProcessInspector, RealProcessRunner};
+        let tmp = TempDir::new().unwrap();
+        let mut dev = DevManager::new(project(&tmp)).unwrap();
+        dev.state.native_runtime = true;
+        dev.native_timeout = Duration::from_secs(3);
+        dev.project.http_port = 0;
+        let component = Component::Spacetime;
+        let command = CommandSpec::new("sh")
+            .arg("-c")
+            .arg("echo 'failed to bind HTTP' >&2; exit 1");
+        let pid = RealProcessRunner
+            .spawn_logged(&command, &dev.project.log_file(component))
+            .unwrap();
+        // Keep the child unreaped until wait_for_port sees it, even if it already exited.
+        let identity = RealProcessInspector.identity(pid).unwrap();
+        dev.state.spacetime = Some(ProcessRecord { pid, identity });
+        let error = dev
+            .wait_for_port(component, &RealProcessInspector)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exited during startup"), "{error}");
+        assert!(error.contains("failed to bind HTTP"), "{error}");
+        assert!(RealProcessInspector.identity(pid).is_none());
     }
 
     #[test]
@@ -1936,7 +1991,7 @@ mod tests {
             format!(
                 "spacetime --config-path {} describe --json -s {} lyracore",
                 project.native_cli_config().display(),
-                ProjectLayout::stdb_uri()
+                project.stdb_uri()
             )
         );
     }

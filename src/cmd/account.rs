@@ -59,7 +59,7 @@ fn create_with_password(
     destinations.extend(topology.realm_core());
     for database in destinations {
         http.post_json(
-            &super::dev::reducer_url(database, "provision_account"),
+            &super::dev::reducer_url(project, database, "provision_account"),
             Some(credential.token()),
             &body,
         )
@@ -220,6 +220,29 @@ mod tests {
             .rendered()
             .iter()
             .all(|cmd| !cmd.contains("gateway") && !cmd.contains("hunter2")));
+    }
+
+    #[test]
+    fn release_account_uses_the_port_saved_at_init() {
+        let tmp = TempDir::new().unwrap();
+        let release = crate::release::tests::release(
+            &tmp.path().join("release"),
+            &crate::release::tests::manifest(),
+        );
+        let root =
+            crate::cmd::init::run_with_port(&tmp.path().join("realm"), Some(&release), 13001)
+                .unwrap();
+        let project = ProjectLayout::discover_from(&root, Some(release)).unwrap();
+        std::fs::write(project.token_file(), FAKE_TOKEN).unwrap();
+        let http = FakeHttp::new();
+        create_with_password(&project, "TEST", &FakeStack::new().runner(), &http, || {
+            Ok(Zeroizing::new(b"fixture".to_vec()))
+        })
+        .unwrap();
+        assert_eq!(
+            http.requests()[0].url,
+            "http://127.0.0.1:13001/v1/database/lyracore/call/provision_account"
+        );
     }
 
     #[test]

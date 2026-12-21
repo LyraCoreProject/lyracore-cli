@@ -839,6 +839,7 @@ mod tests {
             root: root.into(),
             state_dir: Path::new(root).join(".lyracore"),
             logs_dir: Path::new(root).join(".lyracore/logs"),
+            http_port: ProjectLayout::STDB_PORT,
             release: None,
         };
         for root in ["/mnt/c/Users/me/LyraCore", "/mnt/D/LyraCore"] {

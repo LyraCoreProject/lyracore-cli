@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 pub struct ImportOptions {
     /// `--accept`: the consent above was given non-interactively.
     pub accept: bool,
+    pub world_profile: Option<String>,
+    pub pinned: bool,
     /// `--client-data PATH`: where the 1.12.1 client's `Data/` directory is.
     pub client_data: Option<String>,
     /// Explicit World Import Profile destinations. Supplying one requires the full production
@@ -116,7 +118,7 @@ impl Prompt for TtyPrompt {
 pub const CONSENT: &str = "\
  lyracore import — build world data on this machine
 
- This command downloads the current SQLite snapshot from vmangos/core.
+ This command obtains a verified SQLite snapshot from vmangos/core.
  Its GPL-2.0 migrations are applied on top of base data from
  brotalnia/database, which has no license file. The data describes Blizzard
  Entertainment's copyrighted game world. LyraCore does not host this data:
@@ -158,27 +160,31 @@ pub(crate) const SOURCE_REPORT: &str = ".import/vmangos/current.json";
 pub(crate) struct WorldSnapshot {
     pub(crate) sqlite_path: String,
     pub(crate) commit: String,
+    warning: Option<String>,
 }
 
 pub(crate) fn world_snapshot(project: &ProjectLayout) -> Result<WorldSnapshot> {
     let path = project.root.join(SOURCE_REPORT);
-    let read = || -> std::result::Result<WorldSnapshot, Box<dyn std::error::Error>> {
-        Ok(serde_json::from_slice(&std::fs::read(&path)?)?)
-    };
-    let snapshot = read().map_err(|error| {
+    let bytes = std::fs::read(&path).map_err(|error| {
         Error::PrerequisiteMissing(format!(
             "cannot read {}: {error}. Run `lyracore import` to fetch the World Source.",
             path.display()
         ))
+    })?;
+    parse_snapshot(project, &bytes)
+}
+
+fn parse_snapshot(project: &ProjectLayout, report: &[u8]) -> Result<WorldSnapshot> {
+    let snapshot: WorldSnapshot = serde_json::from_slice(report).map_err(|error| {
+        Error::PrerequisiteMissing(format!("invalid vmangos fetch report: {error}"))
     })?;
     if snapshot.commit.len() != 40
         || !snapshot.commit.bytes().all(|b| b.is_ascii_hexdigit())
         || !project.root.join(&snapshot.sqlite_path).is_file()
     {
         return Err(Error::PrerequisiteMissing(format!(
-            "invalid snapshot path {} or commit in {}. Run `lyracore import` to fetch it again.",
-            snapshot.sqlite_path,
-            path.display()
+            "invalid snapshot path {} or commit in the fetch report. Run `lyracore import` to fetch it again.",
+            snapshot.sqlite_path
         )));
     }
     Ok(snapshot)
@@ -205,6 +211,7 @@ pub(crate) fn stage_test_snapshot(project: &ProjectLayout) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum WorldProfile {
+    FullWorld,
     AllianceEastern,
     AllianceKalimdor,
     AllianceSingle,
@@ -225,6 +232,7 @@ impl WorldProfile {
             Self::AllianceEastern => "alliance-eastern",
             Self::AllianceKalimdor => "alliance-kalimdor",
             Self::AllianceSingle => "alliance-single",
+            Self::FullWorld => "full-world",
             Self::StartingEastern => "starting-eastern",
             Self::StartingKalimdor => "starting-kalimdor",
             Self::Instances => "instances",
@@ -257,35 +265,76 @@ impl WorldProfile {
     fn includes_eastern_corridors(self) -> bool {
         matches!(
             self,
-            Self::AllianceEastern | Self::StartingEastern | Self::AllianceSingle
+            Self::AllianceEastern | Self::StartingEastern | Self::AllianceSingle | Self::FullWorld
         )
     }
 
     fn includes_kalimdor_corridors(self) -> bool {
         matches!(
             self,
-            Self::AllianceKalimdor | Self::StartingKalimdor | Self::AllianceSingle
+            Self::AllianceKalimdor
+                | Self::StartingKalimdor
+                | Self::AllianceSingle
+                | Self::FullWorld
         )
     }
 
     fn includes_instances(self) -> bool {
-        matches!(self, Self::AllianceSingle | Self::Instances)
+        matches!(
+            self,
+            Self::AllianceSingle | Self::FullWorld | Self::Instances
+        )
     }
 
-    fn map_ids(self) -> &'static [u32] {
+    fn fixed_maps(self) -> Result<Vec<u32>> {
         match self {
-            Self::AllianceEastern | Self::StartingEastern => &[0, 369],
-            Self::AllianceKalimdor | Self::StartingKalimdor => &[1],
-            Self::AllianceSingle => &[0, 1, 36, 369],
-            Self::Instances => &[36],
+            Self::AllianceEastern | Self::StartingEastern => Ok(vec![0, 369]),
+            Self::AllianceKalimdor | Self::StartingKalimdor => Ok(vec![1]),
+            Self::AllianceSingle => Ok(vec![0, 1, 36, 369]),
+            Self::Instances => Ok(vec![36]),
+            Self::FullWorld => Err(Error::Process(
+                "missing recorded full-world map list".into(),
+            )),
         }
     }
 
-    fn open_world_maps(self) -> &'static [i64] {
+    fn import_maps(
+        self,
+        project: &ProjectLayout,
+        runner: &dyn ProcessRunner,
+        snapshot: &WorldSnapshot,
+    ) -> Result<Vec<u32>> {
+        if self != Self::FullWorld {
+            return self.fixed_maps();
+        }
+        let output = runner.run_and_wait(
+            &importer_command(project, ProjectLayout::DATABASE)
+                .arg("--dump")
+                .arg(&snapshot.sqlite_path)
+                .arg("--world-profile")
+                .arg(self.name())
+                .arg("--print-scope-maps"),
+        )?;
+        let maps = output
+            .split_whitespace()
+            .map(|id| {
+                id.parse::<u32>()
+                    .map_err(|_| Error::Process(format!("invalid map id from importer: {id}")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if ![0, 1, 36].iter().all(|id| maps.contains(id)) {
+            return Err(Error::Process(
+                "full-world scope is missing a continent or the Deadmines".into(),
+            ));
+        }
+        Ok(maps)
+    }
+
+    fn spawn_floor_maps(self) -> &'static [i64] {
         match self {
             Self::AllianceEastern | Self::StartingEastern => &[0],
             Self::AllianceKalimdor | Self::StartingKalimdor => &[1],
-            Self::AllianceSingle => &[0, 1],
+            Self::AllianceSingle | Self::FullWorld => &[0, 1],
             Self::Instances => &[],
         }
     }
@@ -312,7 +361,16 @@ pub fn run_world(
     if let Some(raw) = &options.client_data {
         validate_client_data(Path::new(raw))?;
     }
-    let destinations = import_destinations(project.local_topology()?, &options.profile_shards)?;
+    let topology = project.local_topology()?;
+    let mut destinations = import_destinations(topology, &options.profile_shards)?;
+    if let Some(name) = options.world_profile.as_deref() {
+        if topology != Topology::Single || !options.profile_shards.is_empty() {
+            return Err(Error::Usage(
+                "--world-profile requires a single Shard without --profile-shard".into(),
+            ));
+        }
+        destinations[0].profile = single_profile(name)?;
+    }
 
     // ---- consent, first and always ------------------------------------------------------------
     consent(prompt, options.accept)?;
@@ -345,16 +403,32 @@ pub fn run_world(
     let total = 3 + 3 * destinations.len() as u8;
 
     crate::cmd::doctor::require_python(runner, "`lyracore import` fetches the World Source")?;
-    stage(1, total, "fetching the current vmangos SQLite snapshot");
-    runner.run_streaming(&pull_command(project)).map_err(|e| {
-        stage_failure(
-            "fetching vmangos",
-            "Check GitHub access and the fetch report. A digest mismatch refuses extraction; \
+    stage(
+        1,
+        total,
+        if options.pinned {
+            "verifying the pinned vmangos SQLite snapshot"
+        } else {
+            "fetching the latest vmangos SQLite snapshot"
+        },
+    );
+    // Another fetch can replace current.json, even before this process gets to read it.
+    // Use this fetch's own report for all destinations and modes.
+    let report = runner
+        .run_and_wait(&pull_command(project, options.pinned))
+        .map_err(|e| {
+            stage_failure(
+                "fetching vmangos",
+                "Check GitHub access and the fetch report. A digest mismatch refuses extraction; \
              do not bypass it. The importer checks the Source Profile before applying data.",
-            e,
-        )
-    })?;
-    world_snapshot(project)?;
+                e,
+            )
+        })?;
+    let snapshot = parse_snapshot(project, report.as_bytes())?;
+    println!("   vmangos/core commit {}", snapshot.commit);
+    if let Some(warning) = &snapshot.warning {
+        eprintln!("   {warning}");
+    }
 
     // ---- stage 2: the client ------------------------------------------------------------------
     stage(2, total, "locating your 1.12.1 client data");
@@ -376,10 +450,14 @@ pub fn run_world(
     // Interleaved rather than all-modes-then-all-floors so a failure part way leaves one COMPLETE
     // database rather than two half ones — and because modes-then-floors is the order the bash
     // flow was run in, per database, against real dumps.
+    let mut findings = BTreeSet::new();
     for (i, destination) in destinations.iter().enumerate() {
         let n = 4 + 3 * i as u8;
         let database = destination.shard.as_str();
         let profile = destination.profile.name();
+        let maps = destination
+            .profile
+            .import_maps(project, runner, &snapshot)?;
         let contents = if destination.profile.has_bounded_slices() {
             "creatures, quests, loot, vendors, terrain, navigation, spells"
         } else {
@@ -405,16 +483,18 @@ pub fn run_world(
         );
         if i == 0 {
             println!(
-                "   this is the long one — tens of minutes; each mode prints its own progress."
+                "   World and geometry imports can take a long time. Each mode prints its progress."
             );
         } else if destination.profile == WorldProfile::Instances {
             println!("   instance-only profile: open-world terrain and navigation are skipped.");
         }
-        for (what, advice, command) in world_etl_commands(project, &client_data, destination)? {
+        for (what, advice, command) in
+            world_etl_commands(project, &client_data, destination, &snapshot)
+        {
             println!();
             println!("   -> {what}");
             let command = with_owner_config(command, owner_config.as_ref());
-            runner.run_streaming(&command).map_err(|e| {
+            run_import_stage(runner, &command, database, &mut findings).map_err(|e| {
                 stage_failure(&format!("{what} for {database} ({profile})"), advice, e)
             })?;
         }
@@ -429,13 +509,19 @@ pub fn run_world(
             total,
             &format!("re-arming {database} (runtime schedules and gather pools)"),
         );
-        for reducer in ["debug_repair_after_publish", "arm_all_pools"] {
+        let mut reducers = vec!["debug_repair_after_publish", "arm_all_pools"];
+        if destination.profile.includes_eastern_corridors() {
+            reducers.push("restore_taxi_fixture");
+        }
+        for reducer in reducers {
             call_as_operator(project, runner, http, &credential, database, reducer, &[]).map_err(
                 |e| {
                     stage_failure(
                         &format!("{reducer} for {database} ({profile})"),
-                        "Both reducers are operator-gated — `lyracore dev up` publishes the \
-                         module and claims the operator; is the stack up (`lyracore dev status`)?",
+                        &format!(
+                            "Check the Realm with `{}` and use the Operator that started it.",
+                            project.status_command()
+                        ),
                         e,
                     )
                 },
@@ -461,7 +547,26 @@ pub fn run_world(
                 "asserting import floors for {database} ({profile}) failed: {error}"
             ))
         })?;
-        let args = [serde_json::json!(destination.profile.map_ids())];
+        if destination.profile == WorldProfile::FullWorld {
+            verify_spatial_maps(
+                project,
+                runner,
+                database,
+                &maps,
+                owner_config.as_ref().map(|file| file.path()),
+            )?;
+        }
+        if matches!(
+            destination.profile,
+            WorldProfile::FullWorld | WorldProfile::AllianceSingle
+        ) {
+            std::fs::create_dir_all(&project.state_dir)?;
+            std::fs::write(
+                project.state_dir.join(WORLD_RECORD),
+                serde_json::to_vec(&(profile, &maps))?,
+            )?;
+        }
+        let args = [serde_json::json!(maps)];
         call_as_operator(
             project,
             runner,
@@ -488,8 +593,25 @@ pub fn run_world(
     println!(
         "import complete. Every selected World Shard and Instance Pool passed the content checks."
     );
+    // Geometry and verification can bury the importer's per-Shard summary in hours of output.
+    for summary in findings {
+        println!("{summary}");
+    }
     println!("LyraCore does not distribute the imported data. See the consent notice for its source status.");
     Ok(())
+}
+
+fn run_import_stage(
+    runner: &dyn ProcessRunner,
+    command: &CommandSpec,
+    database: &str,
+    findings: &mut BTreeSet<String>,
+) -> Result<()> {
+    runner.run_streaming_observing_stderr(command, &mut |line| {
+        if line.starts_with("World Source findings") {
+            findings.insert(format!("{database}: {line}"));
+        }
+    })
 }
 
 const SPACETIME_CONFIG_VAR: &str = "LYRACORE_SPACETIME_CONFIG_PATH";
@@ -530,7 +652,12 @@ pub fn run_check(
     let destinations = import_destinations(project.local_topology()?, profile_shards)?;
     let credential = crate::token::operator(project, runner)?;
     let mut failures = Vec::new();
-    for destination in destinations {
+    for mut destination in destinations {
+        let maps = if let Some(maps) = destination.recorded_maps(project)? {
+            maps
+        } else {
+            destination.profile.fixed_maps()?
+        };
         match call_as_operator(
             project,
             runner,
@@ -538,7 +665,7 @@ pub fn run_check(
             &credential,
             &destination.shard,
             "check_world_content",
-            &[serde_json::json!(destination.profile.map_ids())],
+            &[serde_json::json!(maps)],
         ) {
             Ok(_) => println!(
                 "  {} ({}) content ready",
@@ -552,6 +679,36 @@ pub fn run_check(
         return Err(Error::Process(failures.join("\n")));
     }
     Ok(())
+}
+
+fn single_profile(name: &str) -> Result<WorldProfile> {
+    match name {
+        "full-world" => Ok(WorldProfile::FullWorld),
+        "alliance-single" => Ok(WorldProfile::AllianceSingle),
+        _ => Err(Error::Usage(
+            "--world-profile needs full-world or alliance-single".into(),
+        )),
+    }
+}
+
+// A later check must use the maps we completed, even after the source cache changes.
+const WORLD_RECORD: &str = "world-import.json";
+
+impl ImportDestination {
+    fn recorded_maps(&mut self, project: &ProjectLayout) -> Result<Option<Vec<u32>>> {
+        if self.profile != WorldProfile::FullWorld {
+            return Ok(None);
+        }
+        let record = project.state_dir.join(WORLD_RECORD);
+        if !record.try_exists()? {
+            // Single-Shard imports before the profile option always used alliance-single.
+            self.profile = WorldProfile::AllianceSingle;
+            return Ok(None);
+        }
+        let (name, maps): (String, Vec<u32>) = serde_json::from_slice(&std::fs::read(record)?)?;
+        self.profile = single_profile(&name)?;
+        Ok(Some(maps))
+    }
 }
 
 fn content_failure(destination: &ImportDestination, error: Error) -> Error {
@@ -574,7 +731,7 @@ fn import_destinations(
         return Ok(match topology {
             Topology::Single => vec![ImportDestination {
                 shard: ProjectLayout::DATABASE.to_string(),
-                profile: WorldProfile::AllianceSingle,
+                profile: WorldProfile::FullWorld,
             }],
             Topology::Sharded => vec![
                 ImportDestination {
@@ -719,7 +876,7 @@ pub fn run_vmaps(
 
     prepare_importer(project, runner)?;
 
-    let destinations = import_destinations(project.local_topology()?, &options.profile_shards)?;
+    let mut destinations = import_destinations(project.local_topology()?, &options.profile_shards)?;
     let owner_config = if project.token_file().is_file() {
         temporary_owner_config(&crate::token::resolve_existing(
             runner,
@@ -728,6 +885,9 @@ pub fn run_vmaps(
     } else {
         None
     };
+    for destination in &mut destinations {
+        destination.recorded_maps(project)?;
+    }
     let world_shards: Vec<ImportDestination> = destinations
         .into_iter()
         .filter(|destination| destination.profile.has_bounded_slices())
@@ -745,10 +905,13 @@ pub fn run_vmaps(
             .map_err(|e| {
                 stage_failure(
                     &format!("importing vmaps for {shard} ({profile})"),
-                    "The extract reads model.MPQ/wmo.MPQ out of the client archives; \
+                    &format!(
+                        "The extract reads model.MPQ/wmo.MPQ out of the client archives; \
                      `no MCNK cells intersected the profile` means its bounded slices matched no \
                      tiles. The --apply half needs the node up and the World Shard published \
-                     (`lyracore dev up`).",
+                     (`{}`).",
+                        project.start_command()
+                    ),
                     e,
                 )
             })?;
@@ -759,7 +922,7 @@ pub fn run_vmaps(
     for destination in world_shards {
         println!(
             "  spacetime call --server {} {} debug_set_vmap_enabled true",
-            ProjectLayout::stdb_uri(),
+            project.stdb_uri(),
             destination.shard
         );
     }
@@ -951,12 +1114,17 @@ pub fn inspect_client_data(path: &Path) -> Result<Vec<String>> {
     Ok(notes)
 }
 
-fn pull_command(project: &ProjectLayout) -> CommandSpec {
-    CommandSpec::new("python3")
+fn pull_command(project: &ProjectLayout, pinned: bool) -> CommandSpec {
+    let command = CommandSpec::new("python3")
         .arg(project.pull_vmangos_script().display().to_string())
         .arg("--output")
         .arg(project.world_source_dir().display().to_string())
-        .cwd(project.root.clone())
+        .cwd(project.root.clone());
+    if pinned {
+        command.arg("--locked")
+    } else {
+        command
+    }
 }
 
 /// Builds the importer in a Source Checkout; a Release ships it built. Shared with
@@ -991,7 +1159,7 @@ pub(crate) fn importer_command(project: &ProjectLayout, database: &str) -> Comma
         .arg("--db")
         .arg(database)
         .arg("--server")
-        .arg(ProjectLayout::stdb_uri())
+        .arg(project.stdb_uri())
         .env("LYRACORE_DEFER_CONTENT_READY", "1")
         .cwd(project.root.clone())
 }
@@ -1000,8 +1168,8 @@ fn world_etl_commands(
     project: &ProjectLayout,
     client_data: &Path,
     destination: &ImportDestination,
-) -> Result<Vec<(&'static str, &'static str, CommandSpec)>> {
-    let snapshot = world_snapshot(project)?;
+    snapshot: &WorldSnapshot,
+) -> Vec<(&'static str, &'static str, CommandSpec)> {
     let data = client_data.to_string_lossy().to_string();
     let database = destination.shard.as_str();
     let profile = destination.profile;
@@ -1020,7 +1188,7 @@ fn world_etl_commands(
         "world content (spells, creatures, quests, loot, vendors, gameobjects)",
         "The dump families are clear+reload — a failed run leaves the target partially loaded; \
          re-run after fixing the cause. `no spawns matched the profile` means the canonical \
-         profile does not fit the pinned dump; verify its dump-derived scope in the importer.",
+         profile does not fit the selected dump; verify its dump-derived scope in the importer.",
         dump,
     )];
 
@@ -1060,8 +1228,18 @@ fn world_etl_commands(
         ));
     }
 
-    commands.extend([
-        (
+    commands.push((
+        "door and button collision models",
+        "Check the client geometry archives and imported GameObjects.",
+        importer_command(project, database)
+            .arg("--go-models")
+            .arg(&data)
+            .arg("--dump")
+            .arg(&snapshot.sqlite_path)
+            .arg("--apply"),
+    ));
+    if profile != WorldProfile::FullWorld {
+        commands.push((
             "character-creation + faction DBC tables",
             "Reads dbc.MPQ. Missing starting outfits block Character creation.",
             importer_command(project, database)
@@ -1072,23 +1250,23 @@ fn world_etl_commands(
                 .arg("--source-sha")
                 .arg(&snapshot.commit)
                 .arg("--apply"),
-        ),
-        (
-            "real talent trees (TalentTab.dbc + Talent.dbc)",
-            "Reads dbc.MPQ. Referenced talent spells must exist in the imported catalogue.",
-            importer_command(project, database)
-                .arg("--dbc")
-                .arg(&data)
-                .arg("--talents")
-                .arg("--apply"),
-        ),
-    ]);
-    Ok(commands)
+        ));
+    }
+    commands.push((
+        "real talent trees (TalentTab.dbc + Talent.dbc)",
+        "Reads dbc.MPQ. Referenced talent spells must exist in the imported catalogue.",
+        importer_command(project, database)
+            .arg("--dbc")
+            .arg(&data)
+            .arg("--talents")
+            .arg("--apply"),
+    ));
+    commands
 }
 
 /// Native calls use the private publisher; every call names the local HTTP node.
 pub(crate) fn call_command(project: &ProjectLayout, database: &str, reducer: &str) -> CommandSpec {
-    call_command_to(project, &ProjectLayout::stdb_uri(), database, reducer)
+    call_command_to(project, &project.stdb_uri(), database, reducer)
 }
 
 /// [`call_command`] against an explicit node, for `publish --server`.
@@ -1136,7 +1314,7 @@ fn sql_command_with_config(
     command
         .arg("sql")
         .arg("--server")
-        .arg(ProjectLayout::stdb_uri())
+        .arg(project.stdb_uri())
         .arg(database)
         .arg(query)
         .cwd(project.root.clone())
@@ -1174,7 +1352,21 @@ fn stage_failure(what: &str, advice: &str, cause: Error) -> Error {
 /// import-manifest-smoke.sh pins for the bash consumer): `run_world` demands every one of these
 /// from the sourced manifest BEFORE the first stage runs, so a floor that goes missing fails the
 /// import up front instead of downgrading its check to a silent pass.
-const CONSUMED_FLOORS: [&str; 63] = [
+const CONSUMED_FLOORS: [&str; 71] = [
+    "FLOOR_HUMAN_START_POSITIONS",
+    "FLOOR_DWARF_START_POSITIONS",
+    "FLOOR_GNOME_START_POSITIONS",
+    "FLOOR_NIGHT_ELF_START_POSITIONS",
+    "FLOOR_DWARF_START_ITEMS_CLASSES",
+    "FLOOR_GNOME_START_ITEMS_CLASSES",
+    "FLOOR_NIGHT_ELF_START_ITEMS_CLASSES",
+    "FLOOR_CORRIDOR_QUEST_LEVEL_BAND",
+    "FLOOR_GRAVEYARD_ZONE_RESOLVE",
+    "FLOOR_DUN_MOROGH_START",
+    "FLOOR_LOCH_MODAN_CONTENT",
+    "FLOOR_CORRIDOR_GAMEOBJECTS",
+    "FLOOR_TELDRASSIL_START",
+    "FLOOR_DARKSHORE_CONTENT",
     "FLOOR_CLASS_TRAINERS",
     "FLOOR_TRAINER_OFFERINGS_CLASS",
     "FLOOR_TRAINER_OFFERINGS_PROFESSION",
@@ -1194,38 +1386,32 @@ const CONSUMED_FLOORS: [&str; 63] = [
     "FLOOR_QUESTGIVER_COVERAGE",
     "FLOOR_SENTINEL_HILL_VENDOR",
     "FLOOR_START_ITEMS_CLASSES",
-    "FLOOR_HUMAN_START_POSITIONS",
-    "FLOOR_DWARF_START_POSITIONS",
-    "FLOOR_GNOME_START_POSITIONS",
-    "FLOOR_NIGHT_ELF_START_POSITIONS",
-    "FLOOR_DWARF_START_ITEMS_CLASSES",
-    "FLOOR_GNOME_START_ITEMS_CLASSES",
-    "FLOOR_NIGHT_ELF_START_ITEMS_CLASSES",
-    "FLOOR_DUN_MOROGH_START",
-    "FLOOR_LOCH_MODAN_CONTENT",
-    "FLOOR_TELDRASSIL_START",
-    "FLOOR_DARKSHORE_CONTENT",
-    "FLOOR_CORRIDOR_QUEST_LEVEL_BAND",
-    "FLOOR_CORRIDOR_GAMEOBJECTS",
-    "FLOOR_CASTER_CAST_ROWS",
+    "FLOOR_SPELL_LIST_TEMPLATES",
     "FLOOR_SPELL_TOTAL",
     "FLOOR_SPELL_CHAIN",
     "FLOOR_SPELL_LEARN",
+    "FLOOR_SPELL_PROC_EVENT",
+    "FLOOR_CREATURE_CHARM_SPELLS",
+    "FLOOR_ONKILL_REPUTATION",
+    "FLOOR_REPUTATION_SPILLOVER",
+    "FLOOR_PAGE_TEXTS",
+    "FLOOR_ITEM_WRAPPERS",
+    "FLOOR_PET_CREATE_SPELLS",
+    "FLOOR_PET_LEVEL_STATS",
     "FLOOR_GEOMANCER_CAST_SPELL",
     "FLOOR_ROGUE_WIZARD_CAST_SPELL",
-    "FLOOR_IMP_FIREBOLT_CAST_ROW",
+    "FLOOR_IMP_FIREBOLT_SLOT",
     "FLOOR_IMP_FIREBOLT_SPELL",
-    "FLOOR_DEFIAS_CASTER_CAST_ROW",
-    "FLOOR_ROTATION_ROWS",
-    "FLOOR_GEOMANCER_CAST_ROW",
-    "FLOOR_KNUCKLEDUSTER_ROTATION",
+    "FLOOR_DEFIAS_FIREBALL_SLOT",
+    "FLOOR_SPELL_LIST_SLOTS",
+    "FLOOR_GEOMANCER_FIREBALL_SLOT",
+    "FLOOR_KNUCKLEDUSTER_PUMMEL_SLOT",
     "FLOOR_AREAS",
     "FLOOR_AREA_TRIGGERS",
     "FLOOR_GRAVEYARDS",
     "FLOOR_TAXI_NODES",
     "FLOOR_TAXI_PATHS",
     "FLOOR_TAXI_PATH_NODES",
-    "FLOOR_GRAVEYARD_ZONE_RESOLVE",
     "FLOOR_AREATRIGGER_TELEPORTS",
     "FLOOR_DEADMINES_PORTAL_ROUNDTRIP",
     "FLOOR_DEADMINES_CREATURE_SPAWNS",
@@ -1432,8 +1618,9 @@ impl Assertions<'_> {
                 Error::Process(format!(
                     "a verification query against '{db}' failed — a failed query is NOT zero \
                      rows, so no further assertion is reported. Check the node is up and '{db}' \
-                     is published (`lyracore dev status`), then re-run `lyracore import world`.\n  \
+                     is published (`{}`), then re-run `lyracore import world`.\n  \
                      ({e})",
+                    self.project.status_command(),
                     db = self.database
                 ))
             })
@@ -1447,19 +1634,67 @@ impl Assertions<'_> {
             .count() as i64)
     }
 
+    fn ids(&self, query: &str) -> Result<BTreeSet<u64>> {
+        Ok(self
+            .sql(query)?
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect())
+    }
+
+    fn active_cells(&self, kind: u8, table: &str) -> Result<i64> {
+        let mut total = 0;
+        for generation in self.ids(&format!(
+            "SELECT id FROM game_geometry_generation WHERE kind = {kind} AND state = 1"
+        ))? {
+            total += self.count(
+                &format!("SELECT key FROM {table} WHERE generation_id = {generation}"),
+                RowMatch::Numeric,
+            )?;
+        }
+        Ok(total)
+    }
+
+    fn gameobjects(&self, map: Option<u32>) -> Result<i64> {
+        // Count each pool member once, independent of which members are currently live.
+        let filter = map.map(|id| format!("map_id = {id}"));
+        let static_rows = self.count(
+            &format!(
+                "SELECT guid FROM game_gameobject WHERE guid < 17370524500256358400{}",
+                filter
+                    .as_ref()
+                    .map(|f| format!(" AND {f}"))
+                    .unwrap_or_default()
+            ),
+            RowMatch::Numeric,
+        )?;
+        let members = self.count(
+            &format!(
+                "SELECT point_id FROM game_gameobject_pool_member{}",
+                filter.map(|f| format!(" WHERE {f}")).unwrap_or_default()
+            ),
+            RowMatch::Numeric,
+        )?;
+        Ok(static_rows + members)
+    }
+
     fn values(&self, query: &str) -> Result<Vec<i64>> {
         Ok(numeric_values(&self.sql(query)?))
     }
 
     fn chk(&mut self, key: &'static str, label: &str, actual: i64) -> Result<()> {
         let floor = self.floors.get(key)?;
+        self.minimum(label, actual, floor);
+        Ok(())
+    }
+
+    fn minimum(&mut self, label: &str, actual: i64, floor: i64) {
         if actual < floor {
             println!("  FAIL  {label}: got {actual}, want >= {floor}");
             self.failed += 1;
         } else {
             println!("  ok    {label}: {actual}");
         }
-        Ok(())
     }
 
     fn chk_count(
@@ -1541,6 +1776,21 @@ fn audit_service(
     }
     println!("{line}");
     providing.len() as i64
+}
+
+fn verify_taxi_fixture(a: &mut Assertions<'_>) -> Result<()> {
+    for (label, floor, query) in [
+        ("reserved taxi source storage/wire node", 1, "SELECT id FROM game_taxi_node WHERE id=5090100 AND client_node_id=255 AND map_id=0"),
+        ("reserved taxi destination storage/wire node", 1, "SELECT id FROM game_taxi_node WHERE id=5090101 AND client_node_id=256 AND map_id=0"),
+        ("reserved directed taxi route", 1, "SELECT id FROM game_taxi_path WHERE id=5090102 AND source_node_id=5090100 AND destination_node_id=5090101 AND fare=25"),
+        ("reserved ordered taxi geometry", 3, "SELECT id FROM game_taxi_path_node WHERE path_id=5090102 AND map_id=0"),
+        ("reserved flight-master template", 1, "SELECT entry FROM game_creature_template WHERE entry=51006 AND npc_flags=9"),
+        ("reserved flight-master spawn", 1, "SELECT guid FROM game_creature_spawn WHERE guid=17379391817761423361 AND entry=51006 AND map_id=0"),
+        ("reserved live flight-master entity", 1, "SELECT guid FROM game_world_entity WHERE guid=17379391817761423361 AND entry=51006 AND map_id=0"),
+    ] {
+        a.minimum(label, a.count(query, RowMatch::Numeric)?, floor);
+    }
+    Ok(())
 }
 
 fn verify_alliance_creation_data(a: &mut Assertions<'_>) -> Result<()> {
@@ -1678,11 +1928,10 @@ fn verify_profile_corridors(a: &mut Assertions<'_>, profile: WorldProfile) -> Re
             "SELECT spell_id FROM game_trainer_spell WHERE trainer_entry=1681",
             RowMatch::Numeric,
         )?;
-        a.chk_count(
+        a.chk(
             "FLOOR_CORRIDOR_GAMEOBJECTS",
             "Eastern profile GameObjects (map 0)",
-            "SELECT guid FROM game_gameobject WHERE map_id=0",
-            RowMatch::AnyDigit,
+            a.gameobjects(Some(0))?,
         )?;
         verify_graveyard_zone(a, "Dun Morogh", 1)?;
         verify_graveyard_zone(a, "Loch Modan", 38)?;
@@ -1708,11 +1957,10 @@ fn verify_profile_corridors(a: &mut Assertions<'_>, profile: WorldProfile) -> Re
             "SELECT item_entry FROM game_npc_vendor WHERE creature_entry=4200",
             RowMatch::Numeric,
         )?;
-        a.chk_count(
+        a.chk(
             "FLOOR_CORRIDOR_GAMEOBJECTS",
             "Kalimdor profile GameObjects (map 1)",
-            "SELECT guid FROM game_gameobject WHERE map_id=1",
-            RowMatch::AnyDigit,
+            a.gameobjects(Some(1))?,
         )?;
         verify_graveyard_zone(a, "Teldrassil", 141)?;
         verify_graveyard_zone(a, "Darkshore", 148)?;
@@ -1720,29 +1968,91 @@ fn verify_profile_corridors(a: &mut Assertions<'_>, profile: WorldProfile) -> Re
     Ok(())
 }
 
+fn verify_spatial_maps(
+    project: &ProjectLayout,
+    runner: &dyn ProcessRunner,
+    database: &str,
+    maps: &[u32],
+    config: Option<&Path>,
+) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for table in [
+        "game_creature_spawn",
+        "game_gameobject",
+        "game_terrain_chunk",
+        "game_geometry_generation WHERE state = 1",
+        "game_nav_chunk",
+    ] {
+        let output = runner.run_and_wait(&sql_command_with_config(
+            project,
+            database,
+            &format!("SELECT map_id FROM {table}"),
+            config,
+        ))?;
+        seen.extend(
+            output
+                .lines()
+                .filter_map(|line| line.trim().parse::<u32>().ok()),
+        );
+    }
+    if !seen.contains(&0) || seen.iter().any(|id| !maps.contains(id)) {
+        return Err(Error::Process(format!(
+            "spatial maps {seen:?} do not match full-world scope {maps:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_eventai(a: &mut Assertions<'_>) -> Result<()> {
+    let mut subjects = BTreeSet::new();
+    let output = a.sql(
+        "SELECT id, creature_entry, creature_guid, definition_revision FROM game_creature_ai_definition",
+    )?;
+    for row in table_cells(&output) {
+        let [id, entry, guid, _revision] = row.as_slice() else {
+            continue;
+        };
+        if id == "id" {
+            continue;
+        }
+        let (Ok(entry), Ok(guid)) = (entry.parse::<u32>(), guid.parse::<u64>()) else {
+            return Err(Error::Process(format!(
+                "invalid EventAI subject for definition {id}"
+            )));
+        };
+        if (entry == 0) == (guid == 0) || !subjects.insert((entry, guid)) {
+            return Err(Error::Process(format!(
+                "malformed or duplicate EventAI subject for definition {id}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn verify_caster_spell_catalogue(a: &mut Assertions<'_>) -> Result<()> {
     let mut missing = 0;
-    for table in ["game_creature_cast", "game_creature_spell"] {
+    let catalogue: BTreeSet<_> = a
+        .values("SELECT spell_id FROM game_spell")?
+        .into_iter()
+        .collect();
+    for (table, owner) in [
+        ("game_creature_cast", "creature_entry"),
+        ("game_creature_spell", "creature_entry"),
+        ("game_creature_spell_list_slot", "list_id"),
+    ] {
         let spells: BTreeSet<i64> = a
             .values(&format!("SELECT spell_id FROM {table}"))?
             .into_iter()
             .collect();
-        for spell in spells {
-            if a.count(
-                &format!("SELECT spell_id FROM game_spell WHERE spell_id = {spell}"),
-                RowMatch::Numeric,
-            )? > 0
-            {
-                continue;
-            }
+        for spell in spells.difference(&catalogue) {
             let entries: BTreeSet<i64> = a
                 .values(&format!(
-                    "SELECT creature_entry FROM {table} WHERE spell_id = {spell}"
+                    "SELECT {owner} FROM {table} WHERE spell_id = {spell}"
                 ))?
                 .into_iter()
                 .collect();
             println!(
-                "  FAIL  caster spell catalogue: {table} creature entry/entries {entries:?} reference missing spell {spell}"
+                "  FAIL  caster spell catalogue: {table} {owner} {entries:?} reference missing spell {spell}"
             );
             missing += 1;
         }
@@ -1818,6 +2128,9 @@ fn assert_floors(
     };
     println!("   assertions ({} → {database}):", profile.name());
 
+    if profile.includes_eastern_corridors() {
+        verify_taxi_fixture(&mut a)?;
+    }
     verify_alliance_creation_data(&mut a)?;
     verify_profile_corridors(&mut a, profile)?;
 
@@ -1843,23 +2156,20 @@ fn assert_floors(
             RowMatch::Numeric,
         )?;
 
-        a.chk_count(
+        a.chk(
             "FLOOR_GATHER_NODE_GO",
-            "gather-node GO spawns",
-            "SELECT guid FROM game_gameobject",
-            RowMatch::AnyDigit,
+            "static and pooled GameObjects",
+            a.gameobjects(None)?,
         )?;
-        a.chk_count(
+        a.chk(
             "FLOOR_TERRAIN_CHUNKS",
-            "terrain chunks (ground-z heightmap)",
-            "SELECT key FROM game_terrain_chunk",
-            RowMatch::AnyDigit,
+            "active terrain cells",
+            a.active_cells(0, "game_terrain_cell")?,
         )?;
-        a.chk_count(
+        a.chk(
             "FLOOR_NAV_CHUNKS",
-            "nav chunks (walkability/LoS grid)",
-            "SELECT key FROM game_nav_chunk",
-            RowMatch::AnyDigit,
+            "active navigation cells",
+            a.active_cells(1, "game_navigation_cell")?,
         )?;
         if profile.includes_eastern_corridors() {
             a.chk_count(
@@ -1869,7 +2179,7 @@ fn assert_floors(
                 RowMatch::Guid,
             )?;
         }
-        for map in profile.open_world_maps() {
+        for map in profile.spawn_floor_maps() {
             a.chk_count(
                 "FLOOR_CONTINENT_SPAWNS",
                 &format!("spawn rows on this profile's map ({map})"),
@@ -1924,11 +2234,12 @@ fn assert_floors(
             .count();
         println!("  ..    timed quests (limit_time>0) [V]: {timed}");
 
-        a.chk_count(
+        a.chk(
             "FLOOR_LIVE_CREATURES",
-            "live creature entities",
-            "SELECT guid FROM game_world_entity WHERE entry>0 AND owner_guid=0",
-            RowMatch::Guid,
+            "live creatures without Game Event links",
+            a.ids("SELECT guid FROM game_world_entity WHERE entry>0 AND owner_guid=0")?
+                .difference(&a.ids("SELECT spawn_guid FROM game_event_link")?)
+                .count() as i64,
         )?;
         a.chk_count(
             "FLOOR_VENDORS",
@@ -1987,12 +2298,12 @@ fn assert_floors(
             &sell,
         );
         let questgivers = audit_service(
-        "questgivers (npc_flags&0x2 vs game_creature_quest; quiet ones may be off-level content)",
-        0x2,
-        &spawned,
-        &templates,
-        &give,
-    );
+            "questgivers (npc_flags&0x2 vs game_creature_quest)",
+            0x2,
+            &spawned,
+            &templates,
+            &give,
+        );
         a.chk(
             "FLOOR_TRAINER_COVERAGE",
             "trainer coverage (spawned trainers that teach)",
@@ -2031,14 +2342,12 @@ fn assert_floors(
         "Human start-items (all 6 classes)",
         start_items.len() as i64,
     )?;
-    if profile.has_bounded_slices() {
-        a.chk_count(
-            "FLOOR_CASTER_CAST_ROWS",
-            "caster-mob cast rows",
-            "SELECT creature_entry FROM game_creature_cast",
-            RowMatch::Numeric,
-        )?;
-    }
+    a.chk_count(
+        "FLOOR_SPELL_LIST_TEMPLATES",
+        "creature templates with a spell list",
+        "SELECT creature_entry FROM game_creature_spell_list",
+        RowMatch::Numeric,
+    )?;
     a.chk_count(
         "FLOOR_SPELL_TOTAL",
         "total game_spell rows (vmangos spell catalogue)",
@@ -2058,6 +2367,54 @@ fn assert_floors(
         RowMatch::Numeric,
     )?;
     a.chk_count(
+        "FLOOR_SPELL_PROC_EVENT",
+        "proc overlay rows (game_spell_proc_event) [V]",
+        "SELECT spell_id FROM game_spell_proc_event",
+        RowMatch::Numeric,
+    )?;
+    a.chk_count(
+        "FLOOR_CREATURE_CHARM_SPELLS",
+        "creature charm spells (game_creature_charm_spell) [V]",
+        "SELECT id FROM game_creature_charm_spell",
+        RowMatch::Numeric,
+    )?;
+    a.chk_count(
+        "FLOOR_ONKILL_REPUTATION",
+        "creatures with on-kill reputation [V]",
+        "SELECT creature_entry FROM game_creature_onkill_reputation",
+        RowMatch::Numeric,
+    )?;
+    a.chk_count(
+        "FLOOR_REPUTATION_SPILLOVER",
+        "reputation spillover templates [V]",
+        "SELECT faction FROM game_reputation_spillover",
+        RowMatch::Numeric,
+    )?;
+    a.chk_count(
+        "FLOOR_PAGE_TEXTS",
+        "page texts (game_page_text) [V]",
+        "SELECT page_id FROM game_page_text",
+        RowMatch::Numeric,
+    )?;
+    a.chk_count(
+        "FLOOR_ITEM_WRAPPERS",
+        "wrapping papers (game_item_wrapper) [V]",
+        "SELECT entry FROM game_item_wrapper",
+        RowMatch::Numeric,
+    )?;
+    a.chk_count(
+        "FLOOR_PET_CREATE_SPELLS",
+        "pet create spells (game_pet_create_spell) [V]",
+        "SELECT creature_entry FROM game_pet_create_spell",
+        RowMatch::Numeric,
+    )?;
+    a.chk_count(
+        "FLOOR_PET_LEVEL_STATS",
+        "pet level stats (game_pet_level_stats) [V]",
+        "SELECT id FROM game_pet_level_stats",
+        RowMatch::Numeric,
+    )?;
+    a.chk_count(
         "FLOOR_GEOMANCER_CAST_SPELL",
         "476 Geomancer cast spell present",
         "SELECT spell_id FROM game_spell WHERE spell_id=20793",
@@ -2069,6 +2426,14 @@ fn assert_floors(
         "SELECT spell_id FROM game_spell WHERE spell_id=13322",
         RowMatch::Numeric,
     )?;
+    if profile.includes_eastern_corridors() {
+        a.chk_count(
+            "FLOOR_IMP_FIREBOLT_SLOT",
+            "416 Imp Firebolt list slot",
+            "SELECT id FROM game_creature_spell_list_slot WHERE list_id=4160 AND spell_id=3110",
+            RowMatch::Numeric,
+        )?;
+    }
     a.chk_count(
         "FLOOR_IMP_FIREBOLT_SPELL",
         "Imp Firebolt(3110) in game_spell",
@@ -2077,37 +2442,32 @@ fn assert_floors(
     )?;
     if profile.includes_eastern_corridors() {
         a.chk_count(
-            "FLOOR_IMP_FIREBOLT_CAST_ROW",
-            "Imp(416) Firebolt cast row",
-            "SELECT spell_id FROM game_creature_cast WHERE creature_entry=416",
+            "FLOOR_DEFIAS_FIREBALL_SLOT",
+            "589 Defias Pillager Fireball list slot",
+            "SELECT id FROM game_creature_spell_list_slot WHERE list_id=5890 AND spell_id=19816",
             RowMatch::Numeric,
         )?;
         a.chk_count(
-            "FLOOR_DEFIAS_CASTER_CAST_ROW",
-            "Defias Pillager Fireball cast row",
-            "SELECT creature_entry FROM game_creature_cast WHERE creature_entry=589 AND spell_id=19816",
+            "FLOOR_SPELL_LIST_SLOTS",
+            "spell list slots (game_creature_spell_list_slot)",
+            "SELECT id FROM game_creature_spell_list_slot",
             RowMatch::Numeric,
         )?;
         a.chk_count(
-            "FLOOR_ROTATION_ROWS",
-            "rotation rows (game_creature_spell)",
-            "SELECT id FROM game_creature_spell",
+            "FLOOR_GEOMANCER_FIREBALL_SLOT",
+            "476 Geomancer Fireball list slot",
+            "SELECT id FROM game_creature_spell_list_slot WHERE list_id=4760 AND spell_id=20793",
             RowMatch::Numeric,
         )?;
         a.chk_count(
-            "FLOOR_GEOMANCER_CAST_ROW",
-            "476 Geomancer Fireball cast row",
-            "SELECT spell_id FROM game_creature_cast WHERE creature_entry=476 AND spell_id=20793",
-            RowMatch::Numeric,
-        )?;
-        a.chk_count(
-            "FLOOR_KNUCKLEDUSTER_ROTATION",
-            "449 Knuckleduster Pummel rotation row",
-            "SELECT id FROM game_creature_spell WHERE creature_entry=449 AND spell_id=12555",
+            "FLOOR_KNUCKLEDUSTER_PUMMEL_SLOT",
+            "449 Knuckleduster Pummel list slot",
+            "SELECT id FROM game_creature_spell_list_slot WHERE list_id=4490 AND spell_id=12555",
             RowMatch::Numeric,
         )?;
     }
     verify_caster_spell_catalogue(&mut a)?;
+    verify_eventai(&mut a)?;
     a.chk_count(
         "FLOOR_AREAS",
         "areas imported (game_area) [V]",
@@ -2164,11 +2524,10 @@ fn assert_floors(
             "SELECT guid FROM game_creature_spawn WHERE map_id = 36",
             RowMatch::AnyDigit,
         )?;
-        a.chk_count(
+        a.chk(
             "FLOOR_DEADMINES_GAMEOBJECTS",
             "Deadmines gameobjects (doors/cannon/chests, map 36) [V]",
-            "SELECT guid FROM game_gameobject WHERE map_id = 36",
-            RowMatch::AnyDigit,
+            a.gameobjects(Some(36))?,
         )?;
         let bosses: BTreeSet<i64> = a
             .values(
@@ -2239,6 +2598,23 @@ pub(crate) mod tests {
     use std::cell::RefCell;
     use tempfile::TempDir;
 
+    #[test]
+    fn source_findings_are_reported_per_shard_and_only_a_failed_stage_stops_the_import() {
+        let runner = crate::proc::RealProcessRunner;
+        let mut findings = BTreeSet::new();
+        let command = CommandSpec::new("sh")
+            .arg("-c")
+            .arg("echo progress >&2; echo 'World Source findings: 3 in scripts' >&2");
+        run_import_stage(&runner, &command, "world", &mut findings).unwrap();
+        assert_eq!(
+            findings,
+            BTreeSet::from(["world: World Source findings: 3 in scripts".to_owned()])
+        );
+        let failed = CommandSpec::new("sh").arg("-c").arg("exit 7");
+        let error = run_import_stage(&runner, &failed, "world", &mut findings).unwrap_err();
+        assert!(matches!(error, Error::SubprocessFailed { code: 7, .. }));
+    }
+
     /// A prompt with pre-recorded answers, which also records what it was asked.
     pub(crate) struct ScriptedPrompt {
         answers: RefCell<Vec<String>>,
@@ -2295,6 +2671,8 @@ pub(crate) mod tests {
     fn accepted(path: &Path) -> ImportOptions {
         ImportOptions {
             accept: true,
+            world_profile: None,
+            pinned: false,
             client_data: Some(path.to_string_lossy().to_string()),
             profile_shards: vec![],
         }
@@ -2324,8 +2702,18 @@ pub(crate) mod tests {
     /// A machine on which the whole flow succeeds: the manifest sources, every query answers.
     fn healthy() -> FakeStack {
         FakeStack::new()
+            .with_stdout(
+                "pull-vmangos.py",
+                &serde_json::json!({
+                    "sqlite_path": DUMP_PATH, "commit": SOURCE_COMMIT,
+                })
+                .to_string(),
+            )
             .with_stdout("import-manifest.sh", &floors_of_one())
             .with_stdout("spacetime sql", SQL_ROWS)
+            .with_stdout("--print-scope-maps", "0\n1\n36\n249\n369\n")
+            .with_stdout("SELECT map_id FROM", " 0 \n 1 \n 36 \n 249 \n")
+            .with_stdout("SELECT spawn_guid FROM game_event_link", "")
     }
 
     fn rendered(stack: &FakeStack) -> Vec<String> {
@@ -2349,7 +2737,7 @@ pub(crate) mod tests {
             .into_iter()
             .filter(|command| command.contains("check_world_content"))
             .collect();
-        let prefix = format!("spacetime call --server {}", ProjectLayout::stdb_uri());
+        let prefix = format!("spacetime call --server {}", project.stdb_uri());
         assert_eq!(
             calls,
             vec![
@@ -2388,7 +2776,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn single_check_includes_continents_and_instances() {
+    fn legacy_single_check_includes_continents_and_instances() {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         set_topology(&project, Topology::Single);
@@ -2591,6 +2979,8 @@ pub(crate) mod tests {
             let prompt = ScriptedPrompt::new(&[answer]);
             let options = ImportOptions {
                 accept: false,
+                world_profile: None,
+                pinned: false,
                 client_data: Some(data.to_string_lossy().to_string()),
                 profile_shards: vec![],
             };
@@ -2621,6 +3011,8 @@ pub(crate) mod tests {
             let prompt = ScriptedPrompt::new(&[answer]);
             let options = ImportOptions {
                 accept: false,
+                world_profile: None,
+                pinned: false,
                 client_data: Some(data.to_string_lossy().to_string()),
                 profile_shards: vec![],
             };
@@ -2676,14 +3068,16 @@ pub(crate) mod tests {
             .filter_map(|call| match call {
                 Call::Stream(spec) | Call::Wait(spec) => {
                     let args = spec.args();
-                    args.iter().any(|a| a == "--dump").then(|| {
-                        let profile = args
-                            .windows(2)
-                            .find(|pair| pair[0] == "--world-profile")
-                            .map(|pair| pair[1].clone())
-                            .expect("dump command has no profile");
-                        (args[1].clone(), profile)
-                    })
+                    (args.iter().any(|a| a == "--dump") && args.iter().any(|a| a == "--dbc")).then(
+                        || {
+                            let profile = args
+                                .windows(2)
+                                .find(|pair| pair[0] == "--world-profile")
+                                .map(|pair| pair[1].clone())
+                                .expect("dump command has no profile");
+                            (args[1].clone(), profile)
+                        },
+                    )
                 }
                 _ => None,
             })
@@ -2695,7 +3089,7 @@ pub(crate) mod tests {
         for (topology, want) in [
             (
                 Topology::Single,
-                vec![(ProjectLayout::DATABASE, "alliance-single")],
+                vec![(ProjectLayout::DATABASE, "full-world")],
             ),
             (
                 Topology::Sharded,
@@ -2887,11 +3281,14 @@ pub(crate) mod tests {
         };
 
         assert!(queried(eastern, "creature_entry=658"));
+        assert!(queried(eastern, "path_id=5090102"));
+        assert!(!queried(kalimdor, "path_id=5090102"));
         assert!(!queried(eastern, "creature_entry=2079"));
         assert!(queried(kalimdor, "creature_entry=2079"));
         assert!(!queried(kalimdor, "entry=295"));
         assert!(queried(instances, "map_id = 36"));
-        assert!(!queried(instances, "game_terrain_chunk"));
+        assert!(!queried(instances, "game_terrain_cell"));
+        assert!(queried(eastern, "game_terrain_cell"));
         assert!(!queried(instances, "creature_entry=658"));
     }
 
@@ -2907,9 +3304,9 @@ pub(crate) mod tests {
                 shard: ProjectLayout::INSTANCE_POOL.to_string(),
                 profile: WorldProfile::Instances,
             },
+            &world_snapshot(&project).unwrap(),
         );
         let rendered: Vec<String> = pool
-            .unwrap()
             .iter()
             .map(|(_, _, command)| command.render())
             .collect();
@@ -2946,10 +3343,10 @@ pub(crate) mod tests {
                     shard: "world".into(),
                     profile,
                 },
+                &world_snapshot(&project).unwrap(),
             );
             assert_eq!(
                 commands
-                    .unwrap()
                     .iter()
                     .any(|(_, _, command)| command.args().iter().any(|arg| arg == "--vmap")),
                 expected,
@@ -3002,14 +3399,19 @@ pub(crate) mod tests {
             .to_string(),
         )
         .unwrap();
-        let commands = world_etl_commands(&project, &data, &destination).unwrap();
+        let commands = world_etl_commands(
+            &project,
+            &data,
+            &destination,
+            &world_snapshot(&project).unwrap(),
+        );
         let source_commands: Vec<_> = commands
             .iter()
             .filter(|(_, _, command)| {
                 command
                     .args()
                     .iter()
-                    .any(|arg| arg == "--dump" || arg == "--taxi-mounts")
+                    .any(|arg| arg == "--source-sha" || arg == "--taxi-mounts")
             })
             .collect();
         assert_eq!(source_commands.len(), 2);
@@ -3025,7 +3427,7 @@ pub(crate) mod tests {
             "{\"sqlite_path\":\"missing\",\"commit\":\"short\"}",
         ] {
             std::fs::write(project.root.join(SOURCE_REPORT), report).unwrap();
-            assert!(world_etl_commands(&project, &data, &destination).is_err());
+            assert!(world_snapshot(&project).is_err());
         }
     }
 
@@ -3054,6 +3456,8 @@ pub(crate) mod tests {
         let prompt = ScriptedPrompt::new(&["no"]);
         let options = ImportOptions {
             accept: false,
+            world_profile: None,
+            pinned: false,
             client_data: Some(data.to_string_lossy().to_string()),
             profile_shards: vec![],
         };
@@ -3078,6 +3482,8 @@ pub(crate) mod tests {
         let prompt = ScriptedPrompt::new(&[]); // asking errors, like a headless run
         let options = ImportOptions {
             accept: false,
+            world_profile: None,
+            pinned: false,
             client_data: Some(data.to_string_lossy().to_string()),
             profile_shards: vec![],
         };
@@ -3093,6 +3499,57 @@ pub(crate) mod tests {
     }
 
     // ---- stage order and argv shapes ----
+
+    #[test]
+    fn incomplete_full_world_scope_stops_before_changing_content() {
+        let tmp = TempDir::new().unwrap();
+        let project = checkout(&tmp);
+        set_topology(&project, Topology::Single);
+        let stack = healthy().with_stdout("--print-scope-maps", "0\n1\n");
+        let err = run_world(
+            &project,
+            &stack.runner(),
+            &FakeHttp::new(),
+            &ScriptedPrompt::new(&[]),
+            &accepted(&client_data(&tmp)),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("full-world scope"));
+        assert!(!rendered(&stack)
+            .iter()
+            .any(|c| c.contains("begin_world_import")));
+    }
+
+    #[test]
+    fn quick_import_keeps_the_alliance_scope_for_later_checks() {
+        let tmp = TempDir::new().unwrap();
+        let project = checkout(&tmp);
+        set_topology(&project, Topology::Single);
+        let stack = healthy();
+        let mut options = accepted(&client_data(&tmp));
+        options.world_profile = Some("alliance-single".into());
+        options.pinned = true;
+        run_world(
+            &project,
+            &stack.runner(),
+            &FakeHttp::new(),
+            &ScriptedPrompt::new(&[]),
+            &options,
+        )
+        .unwrap();
+        assert_eq!(
+            dump_destinations(&stack),
+            [("lyracore".into(), "alliance-single".into())]
+        );
+        assert!(rendered(&stack)
+            .iter()
+            .any(|c| c.contains("pull-vmangos.py") && c.ends_with(" --locked")));
+        let checks = healthy();
+        run_check(&project, &checks.runner(), &FakeHttp::new(), &[]).unwrap();
+        assert!(rendered(&checks)
+            .iter()
+            .any(|c| c.ends_with("check_world_content [0,1,36,369]")));
+    }
 
     #[test]
     fn the_importer_modes_run_in_the_bash_flows_order_with_its_exact_flags() {
@@ -3116,15 +3573,16 @@ pub(crate) mod tests {
         let data = std::fs::canonicalize(&data).unwrap();
         let data = data.to_string_lossy();
         let db = ProjectLayout::DATABASE;
-        let server = ProjectLayout::stdb_uri();
+        let server = project.stdb_uri();
         let expected = vec![
+            format!("{importer} --db {db} --server {server} --dump {DUMP_PATH} --world-profile full-world --print-scope-maps"),
             format!(
-                "{importer} --db {db} --server {server} --dump {DUMP_PATH} --source-sha {SOURCE_COMMIT} --dbc {data} --world-profile alliance-single --apply"
+                "{importer} --db {db} --server {server} --dump {DUMP_PATH} --source-sha {SOURCE_COMMIT} --dbc {data} --world-profile full-world --apply"
             ),
-            format!("{importer} --db {db} --server {server} --terrain {data} --world-profile alliance-single --apply"),
-            format!("{importer} --db {db} --server {server} --nav {data} --world-profile alliance-single --apply"),
-            format!("{importer} --db {db} --server {server} --vmap {data} --world-profile alliance-single --apply"),
-            format!("{importer} --db {db} --server {server} --dbc {data} --taxi-mounts {DUMP_PATH} --source-sha {SOURCE_COMMIT} --apply"),
+            format!("{importer} --db {db} --server {server} --terrain {data} --world-profile full-world --apply"),
+            format!("{importer} --db {db} --server {server} --nav {data} --world-profile full-world --apply"),
+            format!("{importer} --db {db} --server {server} --vmap {data} --world-profile full-world --apply"),
+            format!("{importer} --db {db} --server {server} --go-models {data} --dump {DUMP_PATH} --apply"),
             format!("{importer} --db {db} --server {server} --dbc {data} --talents --apply"),
         ];
         let got: Vec<String> = rendered(&stack)
@@ -3132,6 +3590,11 @@ pub(crate) mod tests {
             .filter(|c| c.starts_with(&importer))
             .collect();
         assert_eq!(got, expected);
+        let checks = healthy();
+        run_check(&project, &checks.runner(), &FakeHttp::new(), &[]).unwrap();
+        assert!(rendered(&checks)
+            .iter()
+            .any(|c| c.ends_with("check_world_content [0,1,36,249,369]")));
     }
 
     fn project_folder(tmp: &TempDir) -> (ProjectLayout, crate::release::Release) {
@@ -3143,7 +3606,9 @@ pub(crate) mod tests {
         for name in ["pull-vmangos.py", "import-manifest.sh"] {
             std::fs::write(release.importer_scripts_dir().join(name), "").unwrap();
         }
-        let folder = crate::cmd::init::run(&tmp.path().join("realm"), Some(&release)).unwrap();
+        let folder =
+            crate::cmd::init::run_with_port(&tmp.path().join("realm"), Some(&release), 13001)
+                .unwrap();
         let project = ProjectLayout::from_project_folder(&folder, release.clone()).unwrap();
         stage_test_snapshot(&project);
         std::fs::write(project.token_file(), "retained-operator-token").unwrap();
@@ -3185,9 +3650,9 @@ pub(crate) mod tests {
             "{calls:?}"
         );
         let importer = release.importer_bin().to_string_lossy().to_string();
-        assert!(calls
-            .iter()
-            .any(|call| call.starts_with(&format!("{importer} --db lyracore"))));
+        assert!(calls.iter().any(|call| call.starts_with(&format!(
+            "{importer} --db lyracore --server http://127.0.0.1:13001"
+        ))));
         assert!(calls.iter().any(|call| call.contains(
             &release
                 .importer_scripts_dir()
@@ -3301,7 +3766,7 @@ pub(crate) mod tests {
         // trailing space matters: "lyracore " must not match "lyracore-instances".
         let sql_prefix = format!(
             "spacetime sql --server {} {} ",
-            ProjectLayout::stdb_uri(),
+            project.stdb_uri(),
             ProjectLayout::DATABASE
         );
         let world_floors = calls
@@ -3429,13 +3894,16 @@ pub(crate) mod tests {
             // writes to the importer's own default.
             if render.starts_with(&importer) {
                 assert_eq!(&spec.args()[..2], &["--db", ProjectLayout::DATABASE]);
-                assert!(render.contains(&canonical), "{render}");
+                assert!(
+                    render.contains(&canonical) || render.contains("--print-scope-maps"),
+                    "{render}"
+                );
             }
             // Every spacetime query/call is pinned to the loopback node (#440) and the fixture
             // database.
             if render.starts_with("spacetime") && !render.contains("login show") {
                 assert!(
-                    render.contains(&format!("--server {}", ProjectLayout::stdb_uri())),
+                    render.contains(&format!("--server {}", project.stdb_uri())),
                     "{render}"
                 );
                 assert!(render.contains(ProjectLayout::DATABASE), "{render}");
@@ -3461,7 +3929,7 @@ pub(crate) mod tests {
         .unwrap();
 
         let importer = project.importer_bin().to_string_lossy().to_string();
-        let server = ProjectLayout::stdb_uri();
+        let server = project.stdb_uri();
         let shards = [
             ProjectLayout::DATABASE,
             ProjectLayout::KALIMDOR_SHARD,
@@ -3540,7 +4008,7 @@ pub(crate) mod tests {
         let calls = rendered(&stack);
         assert!(
             !calls[pos(&calls, "pull-vmangos.py")].contains("--skip-verify"),
-            "the pinned-commit checksum is the drift guard; the flow must not disable it"
+            "the fetch must verify the snapshot digest"
         );
     }
 
@@ -3572,6 +4040,70 @@ pub(crate) mod tests {
     // ---- the client path ----
 
     #[test]
+    fn pinned_import_keeps_its_fetch_report_across_the_client_prompt() {
+        struct ConcurrentFetch<'a>(&'a ProjectLayout, PathBuf);
+        impl Prompt for ConcurrentFetch<'_> {
+            fn ask(&self, _: &str) -> Result<String> {
+                stage_test_snapshot(self.0);
+                Ok(self.1.to_string_lossy().into_owned())
+            }
+        }
+        let tmp = TempDir::new().unwrap();
+        let project = checkout(&tmp);
+        set_topology(&project, Topology::Single);
+        let pinned = ".import/vmangos/pinned.sqlite";
+        let commit = "a".repeat(40);
+        std::fs::write(project.root.join(pinned), b"pinned").unwrap();
+        let stack = healthy().with_stdout(
+            "pull-vmangos.py",
+            &serde_json::json!({
+                "sqlite_path": pinned, "commit": commit,
+            })
+            .to_string(),
+        );
+        run_world(
+            &project,
+            &stack.runner(),
+            &FakeHttp::new(),
+            &ConcurrentFetch(&project, client_data(&tmp)),
+            &ImportOptions {
+                accept: true,
+                pinned: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let calls = rendered(&stack);
+        for mode in ["--print-scope-maps", "--source-sha", "--go-models"] {
+            assert!(calls[pos(&calls, mode)].contains(pinned), "{mode}");
+        }
+        assert!(calls[pos(&calls, "--source-sha")].contains(&commit));
+    }
+
+    #[test]
+    fn full_world_requires_the_spawn_floor_on_each_continent() {
+        for map in [0, 1] {
+            let tmp = TempDir::new().unwrap();
+            let project = checkout(&tmp);
+            set_topology(&project, Topology::Single);
+            let query = format!("SELECT guid FROM game_creature_spawn WHERE map_id = {map}");
+            let stack = healthy().with_stdout(&query, "");
+            let error = run_world(
+                &project,
+                &stack.runner(),
+                &FakeHttp::new(),
+                &ScriptedPrompt::new(&[]),
+                &accepted(&client_data(&tmp)),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("under their floor"), "{error}");
+            assert!(!rendered(&stack)
+                .iter()
+                .any(|call| call.contains("complete_world_import")));
+        }
+    }
+
+    #[test]
     fn without_the_flag_the_path_is_asked_for_after_consent_and_after_the_pull() {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
@@ -3601,6 +4133,8 @@ pub(crate) mod tests {
         let stack = healthy();
         let options = ImportOptions {
             accept: true,
+            world_profile: None,
+            pinned: false,
             client_data: Some(tmp.path().join("nope").to_string_lossy().to_string()),
             profile_shards: vec![],
         };
@@ -3969,7 +4503,7 @@ pub(crate) mod tests {
         for (topology, shard, profile) in [
             (Topology::Sharded, "lyracore", "alliance-eastern"),
             (Topology::Sharded, "lyracore-kalimdor", "alliance-kalimdor"),
-            (Topology::Single, "lyracore", "alliance-single"),
+            (Topology::Single, "lyracore", "full-world"),
         ] {
             for query in [
                 "SELECT id FROM game_skinning_loot",
@@ -4089,9 +4623,7 @@ pub(crate) mod tests {
             .filter(|l| !l.starts_with("FLOOR_NAV_CHUNKS"))
             .collect::<Vec<_>>()
             .join("\n");
-        let stack = FakeStack::new()
-            .with_stdout("import-manifest.sh", &partial)
-            .with_stdout("spacetime sql", SQL_ROWS);
+        let stack = healthy().with_stdout("import-manifest.sh", &partial);
 
         let error = run_world(
             &project,
@@ -4115,7 +4647,7 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         let data = client_data(&tmp);
-        let stack = FakeStack::new().with_stdout("import-manifest.sh", &floors_of_one());
+        let stack = healthy().with_stdout("spacetime sql", "");
 
         let error = run_world(
             &project,
@@ -4226,13 +4758,13 @@ pub(crate) mod tests {
                 format!(
                     "{importer} --db {} --server {} --vmap {} --world-profile alliance-eastern --apply",
                     ProjectLayout::DATABASE,
-                    ProjectLayout::stdb_uri(),
+                    project.stdb_uri(),
                     canonical.to_string_lossy()
                 ),
                 format!(
                     "{importer} --db {} --server {} --vmap {} --world-profile alliance-kalimdor --apply",
                     ProjectLayout::KALIMDOR_SHARD,
-                    ProjectLayout::stdb_uri(),
+                    project.stdb_uri(),
                     canonical.to_string_lossy()
                 ),
             ]

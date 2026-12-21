@@ -8,7 +8,7 @@
 //! a world where every port is magically already open.
 
 use super::{CommandSpec, ProcessInspector, ProcessRunner};
-use crate::project::ProjectLayout;
+
 use crate::{Error, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -243,7 +243,11 @@ impl FakeProcessRunner {
 fn endpoint_for(cmd: &CommandSpec) -> Option<String> {
     let render = cmd.render();
     if render.contains("spacetime start") || render.contains("spacetimedb-standalone start") {
-        return Some(format!("127.0.0.1:{}", ProjectLayout::STDB_PORT));
+        return cmd
+            .args()
+            .windows(2)
+            .find(|a| a[0] == "--listen-addr")
+            .map(|a| a[1].clone());
     }
     if render.contains("gateway") {
         return cmd.env_value("LYRACORE_WORLD_BIND").map(str::to_string);
@@ -569,6 +573,10 @@ fn specific_stdout_overrides_the_command_default() {
 }
 
 impl ProcessInspector for FakeProcessInspector {
+    fn reap_exited(&self, _pid: u32) -> bool {
+        false
+    }
+
     fn identity(&self, pid: u32) -> Option<String> {
         let mut inner = self.0.lock().unwrap();
         if let Some(reads) = inner.shim_reads.get_mut(&pid) {
