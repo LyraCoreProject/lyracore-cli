@@ -66,7 +66,7 @@ Downloads are cached under `.lyracore/downloads/`.
 | `libexec/lyracore-importer`, `libexec/lyracore-delta-check` | Core's importer and Package checker |
 | `libexec/bun` | Bun |
 | `share/module.wasm` | The Module |
-| `share/importer/` | `pull-vmangos.py`, its `vmangos.lock` and the import floors |
+| `share/importer/` | `pull-vmangos.py`, its `vmangos.lock`, the import floors, `import-class-spells.sh` and `vmangos-source.sh` |
 | `share/datascripts/` | The Datascript toolchain with its dependencies and Module typings |
 | `licenses/` | LyraCore, SpacetimeDB (Business Source License 1.1) and Bun |
 
@@ -205,10 +205,14 @@ copyrighted game world and that LyraCore never distributes it or databases built
 Operator supplies their own 1.12.1 client and is responsible for rights to those files. Only a typed `yes` or `--accept` proceeds; anything else exits 2 having run nothing.
 There is no terminal-less default: `import` with no TTY and no `--accept` refuses.
 
-The command has three setup stages: fetch and verify the current SQLite snapshot, resolve the client `Data/`
-directory, and build `lyracore-importer`. Each content destination then has three fail-fast stages:
-run its importer modes, re-arm its schedules and gather pools, and run profile-aware Verification.
-That is six displayed stages under `--single` and twelve on the sharded fixture.
+The CLI verifies the snapshot, finds the client’s `Data/` directory and prepares the importer.
+A Release uses its prebuilt importer. A Source Checkout builds it with Cargo. For each
+destination, the CLI runs the importer modes, re-arms runtime schedules and checks the content.
+This gives six stages for a single Shard and twelve for the sharded fixture.
+
+The importer arms gather pools in batches during world content loading. The full world also
+loads the curated class trainer offerings after talents. Long modes and Verification print
+their name and elapsed time every 30 seconds.
 
 The fetch runs `python3 importer/scripts/pull-vmangos.py` and verifies the SQLite archive
 from the current vmangos `db_latest` release against GitHub's SHA-256 digest. The CLI prints
