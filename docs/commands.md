@@ -149,8 +149,8 @@ lyracore account create USER [--password-stdin]
 lyracore character gm NAME true|false
 lyracore sql QUERY
 lyracore editor
-lyracore import [--accept] [--client-data PATH] [--world-profile NAME] [--latest] [--profile-shard PROFILE=SHARD ...]
-lyracore import world [--accept] [--client-data PATH] [--world-profile NAME] [--latest] [--profile-shard PROFILE=SHARD ...]
+lyracore import [--accept] [--client-data PATH] [--world-profile NAME] [--pinned] [--profile-shard PROFILE=SHARD ...]
+lyracore import world [--accept] [--client-data PATH] [--world-profile NAME] [--pinned] [--profile-shard PROFILE=SHARD ...]
 lyracore import check [--profile-shard PROFILE=SHARD ...]
 lyracore import vmaps [--client-data PATH] [--profile-shard PROFILE=SHARD ...]
 lyracore config
@@ -205,17 +205,23 @@ copyrighted game world and that LyraCore never distributes it or databases built
 Operator supplies their own 1.12.1 client and is responsible for rights to those files. Only a typed `yes` or `--accept` proceeds; anything else exits 2 having run nothing.
 There is no terminal-less default: `import` with no TTY and no `--accept` refuses.
 
-The command has three setup stages: verify the locked SQLite snapshot, resolve the client `Data/`
+The command has three setup stages: fetch and verify the current SQLite snapshot, resolve the client `Data/`
 directory, and build `lyracore-importer`. Each content destination then has three fail-fast stages:
 run its importer modes, re-arm its schedules and gather pools, and run profile-aware Verification.
 That is six displayed stages under `--single` and twelve on the sharded fixture.
 
-The fetch runs `python3 importer/scripts/pull-vmangos.py --locked`. Its
-`.import/vmangos/current.json` report supplies the SQLite path and actual commit to every
-source-backed import. `vmangos.lock` pins the commit, migration fingerprint and SHA-256 digests.
-Use `--latest` to try the upstream `db_latest` snapshot without changing the lock.
-A newer snapshot must pass the importer's column and approved-value Source Profile gate;
-counts are reported but do not gate it. The same SQLite snapshot supplies Package spell
+The fetch runs `python3 importer/scripts/pull-vmangos.py` and verifies the SQLite archive
+from the current vmangos `db_latest` release against GitHub's SHA-256 digest. The CLI prints
+the commit. Its `.import/vmangos/current.json` report supplies the SQLite path and actual
+commit to every source-backed import. If new values fall outside the Source Profile, the
+importer skips affected content. Read the `World Source findings` summary at the end for
+counts and affected tables. Missing tables or columns and incompatible types stop the import.
+
+Use `--pinned` to try the older snapshot in `vmangos.lock`. The GitHub Actions artifact
+can expire. If it is unavailable, omit the option or set `LYRACORE_VMANGOS_SQLITE` to
+a local copy and use `--pinned`. The copy must match the pinned SHA-256 digest.
+
+The same SQLite snapshot supplies Package spell
 reimports and the Datascript Base Snapshot. Run `import` before those commands if no
 fetch report exists. No source SQL is executed.
 
