@@ -1,5 +1,7 @@
 //! World-source fetch, consent, import modes and profile-specific content checks.
 
+mod collision;
+
 use crate::cmd::dev::call_as_operator;
 use crate::http::HttpClient;
 use crate::proc::{CommandSpec, ProcessRunner};
@@ -19,6 +21,7 @@ pub struct ImportOptions {
     pub accept: bool,
     pub world_profile: Option<String>,
     pub pinned: bool,
+    pub no_vmap_approval: bool,
     /// `--client-data PATH`: where the 1.12.1 client's `Data/` directory is.
     pub client_data: Option<String>,
     /// Explicit World Import Profile destinations. Supplying one requires the full production
@@ -480,6 +483,8 @@ pub fn run_world(
             "instance creatures, loot, gameobjects, spells"
         };
 
+        let mut rollout =
+            collision::Rollout::prepare(project, database, http, &credential, options)?;
         call_as_operator(
             project,
             runner,
@@ -512,6 +517,12 @@ pub fn run_world(
                 run_import_stage(runner, &command, database, &mut findings)
             })
             .map_err(|e| stage_failure(&format!("{what} for {database} ({profile})"), advice, e))?;
+            if let Some(rollout) = rollout
+                .as_mut()
+                .filter(|_| command.args().iter().any(|arg| arg == "--vmap"))
+            {
+                rollout.geometry_imported()?;
+            }
         }
 
         // ---- re-arm this database --------------------------------------------------------------
@@ -603,6 +614,9 @@ pub fn run_world(
             &args,
         )
         .map_err(|error| content_failure(destination, error))?;
+        if let Some(rollout) = rollout {
+            rollout.finish(runner)?;
+        }
     }
 
     println!();
@@ -937,15 +951,7 @@ pub fn run_vmaps(
     }
 
     println!();
-    println!("vmaps imported. The exact rays stay gated until you flip the module config:");
-    for destination in world_shards {
-        println!(
-            "  spacetime call --server {} {} debug_set_vmap_enabled true",
-            project.stdb_uri(),
-            destination.shard
-        );
-    }
-    println!("Enabling collision is an explicit runtime choice.");
+    println!("vmaps imported. After content verification and review, use approve_initial_vmap_import with the active generation IDs for first approval, or set_vmap_enabled true to restore collision.");
     println!("World entry remains closed until a full world import completes with the same profile assignments.");
     println!("Run `lyracore import world`, then `lyracore import check`.");
     Ok(())
@@ -2755,6 +2761,7 @@ pub(crate) mod tests {
             accept: true,
             world_profile: None,
             pinned: false,
+            no_vmap_approval: false,
             client_data: Some(path.to_string_lossy().to_string()),
             profile_shards: vec![],
         }
@@ -3063,6 +3070,7 @@ pub(crate) mod tests {
                 accept: false,
                 world_profile: None,
                 pinned: false,
+                no_vmap_approval: false,
                 client_data: Some(data.to_string_lossy().to_string()),
                 profile_shards: vec![],
             };
@@ -3095,6 +3103,7 @@ pub(crate) mod tests {
                 accept: false,
                 world_profile: None,
                 pinned: false,
+                no_vmap_approval: false,
                 client_data: Some(data.to_string_lossy().to_string()),
                 profile_shards: vec![],
             };
@@ -3543,6 +3552,7 @@ pub(crate) mod tests {
             accept: false,
             world_profile: None,
             pinned: false,
+            no_vmap_approval: false,
             client_data: Some(data.to_string_lossy().to_string()),
             profile_shards: vec![],
         };
@@ -3569,6 +3579,7 @@ pub(crate) mod tests {
             accept: false,
             world_profile: None,
             pinned: false,
+            no_vmap_approval: false,
             client_data: Some(data.to_string_lossy().to_string()),
             profile_shards: vec![],
         };
@@ -3708,6 +3719,103 @@ pub(crate) mod tests {
         (project, release)
     }
 
+    fn sql_replies(rows: &[&str]) -> Vec<String> {
+        rows.iter()
+            .map(|rows| format!(r#"[{{"rows":{rows}}}]"#))
+            .collect()
+    }
+
+    const PENDING: &str = "[[false,true]]";
+    const NO_PLAYERS: &str = "[[0]]";
+    const ACTIVE: &str = "[[47],[18446744073709551614],[23],[12]]";
+
+    #[test]
+    fn release_import_respects_opt_out_and_existing_realms() {
+        for (opt_out, rows) in [
+            (true, vec![PENDING, ACTIVE]),
+            (false, vec!["[[false,false]]"]), // Approved and later disabled.
+            (false, vec!["[]"]),              // No config row on a legacy Realm.
+            (false, vec![PENDING, "[[23]]", ACTIVE]), // Previous import left off.
+            (false, vec![PENDING, "[]", "[[1]]", ACTIVE]),
+            (false, vec![PENDING, "[]", NO_PLAYERS, ACTIVE, "[[1]]"]),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let (project, _) = project_folder(&tmp);
+            let http = FakeHttp::answering("/sql", &sql_replies(&rows));
+            let stack = healthy().with_stdout("sql --server", SQL_ROWS);
+            let mut options = accepted(&client_data(&tmp));
+            options.no_vmap_approval = opt_out;
+            run_world(
+                &project,
+                &stack.runner(),
+                &http,
+                &ScriptedPrompt::new(&[]),
+                &options,
+            )
+            .unwrap();
+            assert!(rendered(&stack).iter().any(|c| c.contains("--vmap ")));
+            let requests = http.requests();
+            assert!(requests
+                .iter()
+                .any(|r| r.url.ends_with("/check_world_content")));
+            assert!(!requests
+                .iter()
+                .any(|r| r.url.contains("/call/") && r.url.contains("vmap")));
+        }
+    }
+
+    #[test]
+    fn enabled_collision_stops_a_reimport_before_clearing_readiness() {
+        let tmp = TempDir::new().unwrap();
+        let (project, _) = project_folder(&tmp);
+        let http = FakeHttp::answering("/sql", &sql_replies(&["[[true,false]]"]));
+        let error = run_world(
+            &project,
+            &healthy().runner(),
+            &http,
+            &ScriptedPrompt::new(&[]),
+            &accepted(&client_data(&tmp)),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("set_vmap_enabled false"), "{error}");
+        assert!(error.contains("127.0.0.1:13001"));
+        assert!(!http.requests().iter().any(|r| r.url.contains("/call/")));
+    }
+
+    #[test]
+    fn collision_approval_requires_geometry_and_successful_verification() {
+        for failure in ["--vmap", "check_world_content", "no active generations"] {
+            let tmp = TempDir::new().unwrap();
+            let (project, _) = project_folder(&tmp);
+            let mut stack = healthy().with_stdout("sql --server", SQL_ROWS);
+            if failure == "--vmap" {
+                stack = stack.fail_on("--vmap", "bad geometry");
+            }
+            let active = if failure == "no active generations" {
+                "[]"
+            } else {
+                ACTIVE
+            };
+            let http = FakeHttp::refusing(failure, "content check failed").answer(
+                "/sql",
+                &sql_replies(&[PENDING, "[]", NO_PLAYERS, active, NO_PLAYERS]),
+            );
+            run_world(
+                &project,
+                &stack.runner(),
+                &http,
+                &ScriptedPrompt::new(&[]),
+                &accepted(&client_data(&tmp)),
+            )
+            .unwrap_err();
+            assert!(!http
+                .requests()
+                .iter()
+                .any(|r| r.url.ends_with("/approve_initial_vmap_import")));
+        }
+    }
+
     #[test]
     fn a_project_folder_imports_with_the_releases_prebuilt_tools() {
         let tmp = TempDir::new().unwrap();
@@ -3716,15 +3824,44 @@ pub(crate) mod tests {
         // The retained token goes in through `--config-path`, ahead of `sql`.
         let stack = healthy().with_stdout("sql --server", SQL_ROWS);
 
+        let http = FakeHttp::answering(
+            "/sql",
+            &sql_replies(&[PENDING, "[]", NO_PLAYERS, ACTIVE, NO_PLAYERS]),
+        );
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &http,
             &ScriptedPrompt::new(&[]),
             &accepted(&data),
         )
         .unwrap();
 
+        let requests = http.requests();
+        let approval = requests.last().unwrap();
+        assert_eq!(
+            approval.url,
+            "http://127.0.0.1:13001/v1/database/lyracore/call/approve_initial_vmap_import"
+        );
+        assert_eq!(approval.bearer.as_deref(), Some("retained-operator-token"));
+        assert_eq!(approval.body, "[[12,23,47,18446744073709551614]]");
+        assert!(requests
+            .iter()
+            .any(|r| r.body == "SELECT id FROM game_vmap_generation WHERE state = 2"));
+        let reducers: Vec<_> = requests
+            .iter()
+            .filter(|r| r.url.contains("/call/"))
+            .collect();
+        assert!(reducers[reducers.len() - 2]
+            .url
+            .ends_with("/check_world_content"));
+        assert_eq!(
+            reducers
+                .iter()
+                .filter(|r| r.url.ends_with("/approve_initial_vmap_import"))
+                .count(),
+            1
+        );
         let calls = rendered(&stack);
         assert!(calls.contains(&format!(
             "python3 {} --output {}",
@@ -4265,6 +4402,7 @@ pub(crate) mod tests {
             accept: true,
             world_profile: None,
             pinned: false,
+            no_vmap_approval: false,
             client_data: Some(tmp.path().join("nope").to_string_lossy().to_string()),
             profile_shards: vec![],
         };

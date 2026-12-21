@@ -149,8 +149,8 @@ lyracore account create USER [--password-stdin]
 lyracore character gm NAME true|false
 lyracore sql QUERY
 lyracore editor
-lyracore import [--accept] [--client-data PATH] [--world-profile NAME] [--pinned] [--profile-shard PROFILE=SHARD ...]
-lyracore import world [--accept] [--client-data PATH] [--world-profile NAME] [--pinned] [--profile-shard PROFILE=SHARD ...]
+lyracore import [--accept] [--client-data PATH] [--world-profile NAME] [--pinned] [--no-vmap-approval] [--profile-shard PROFILE=SHARD ...]
+lyracore import world [--accept] [--client-data PATH] [--world-profile NAME] [--pinned] [--no-vmap-approval] [--profile-shard PROFILE=SHARD ...]
 lyracore import check [--profile-shard PROFILE=SHARD ...]
 lyracore import vmaps [--client-data PATH] [--profile-shard PROFILE=SHARD ...]
 lyracore config
@@ -254,11 +254,12 @@ If a mode fails, later modes and later destinations do not start. The error name
 profile and mode. Fix the cause and rerun the full command. Import families use clear-and-reload, so
 the rerun repairs a partial family; the complete multi-destination operation is not atomic.
 
-`import world` automatically imports canonical Vmap geometry for profiles that own Deeprun Tram
-or Deadmines before recording content completion. Run `./lyracore import vmaps` to refresh
-World Shard collision data afterward.
-It follows the World Shard profiles and skips the Instance Pool. Importing vmaps does not enable
-exact rays. Enabling them is a separate Operator decision after `docs/verification/vmap-rollout.md` Verification.
+`lyracore import` enables collision after the first verified world import on a fresh Release
+Realm. Use `--no-vmap-approval` to leave it off, or run the printed `set_vmap_enabled false`
+command to turn it off later. Existing Characters, previous geometry imports and
+`import vmaps` refreshes require Operator review. Keep collision off during import, then
+use `approve_initial_vmap_import` with the reviewed active generation IDs for first approval
+or `set_vmap_enabled true` to restore it. A refresh skips the Instance Pool.
 
 The importer also has one Instance Vmap Slice named `deadmines-entry-exit`. A direct
 `lyracore-importer --vmap <client Data/ dir> --world-profile instances` dry run resolves Map 36

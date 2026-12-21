@@ -986,6 +986,10 @@ fn parse_import_world(args: &[&str]) -> Result<Command> {
     let mut rest = args;
     while let Some((head, tail)) = rest.split_first() {
         match *head {
+            "--no-vmap-approval" => {
+                options.no_vmap_approval = true;
+                rest = tail;
+            }
             "--pinned" => {
                 options.pinned = true;
                 rest = tail;
@@ -1037,7 +1041,7 @@ fn parse_import_world(args: &[&str]) -> Result<Command> {
             other if other.starts_with('-') => {
                 return Err(Error::Usage(format!(
                     "unknown `import` option '{other}' — the options are --accept, --client-data \
-                     PATH, --pinned, --world-profile NAME, and --profile-shard PROFILE=SHARD"
+                     PATH, --pinned, --no-vmap-approval, --world-profile NAME, and --profile-shard PROFILE=SHARD"
                 )))
             }
             other => {
@@ -1511,6 +1515,16 @@ mod tests {
         );
         assert!(parse("import --world-profile instances").is_err());
         assert!(parse("import --latest").is_err());
+        for command in ["import", "import world"] {
+            assert_eq!(
+                parse(&format!("{command} --no-vmap-approval")).unwrap(),
+                Command::ImportWorld(ImportOptions {
+                    no_vmap_approval: true,
+                    ..Default::default()
+                })
+            );
+        }
+        assert!(parse("import vmaps --no-vmap-approval").is_err());
     }
 
     #[test]
@@ -1525,6 +1539,7 @@ mod tests {
                 accept: true,
                 world_profile: None,
                 pinned: false,
+                no_vmap_approval: false,
                 client_data: None,
                 profile_shards: vec![],
             })
@@ -1535,6 +1550,7 @@ mod tests {
                 accept: true,
                 world_profile: None,
                 pinned: false,
+                no_vmap_approval: false,
                 client_data: Some("/games/wow/Data".to_string()),
                 profile_shards: vec![],
             })
@@ -1545,6 +1561,7 @@ mod tests {
                 accept: true,
                 world_profile: None,
                 pinned: false,
+                no_vmap_approval: false,
                 client_data: Some("/games/wow/Data".to_string()),
                 profile_shards: vec![],
             })
@@ -1564,6 +1581,7 @@ mod tests {
                 accept: false,
                 world_profile: None,
                 pinned: false,
+                no_vmap_approval: false,
                 client_data: None,
                 profile_shards: profile_shards.clone(),
             })
