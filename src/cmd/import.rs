@@ -373,31 +373,35 @@ pub fn run_world(
         destinations[0].profile = single_profile(name)?;
     }
 
-    // ---- consent, first and always ------------------------------------------------------------
-    consent(prompt, options.accept)?;
-
-    let started = Instant::now();
-    let mut scripts = vec![
+    // Check the selected profile's files before prompting. Running them requires consent.
+    let dir = project.importer_scripts_dir();
+    let mut required = vec![
         project.pull_vmangos_script(),
+        dir.join(ProjectLayout::VMANGOS_LOCK_FILE),
         project.import_manifest_script(),
     ];
     if destinations
         .iter()
         .any(|d| d.profile == WorldProfile::FullWorld)
     {
-        let dir = project.importer_scripts_dir();
-        scripts.push(dir.join(ProjectLayout::CLASS_SPELLS_FILE));
-        scripts.push(dir.join(ProjectLayout::VMANGOS_SOURCE_FILE));
+        required.push(dir.join(ProjectLayout::CLASS_SPELLS_FILE));
+        required.push(dir.join(ProjectLayout::VMANGOS_SOURCE_FILE));
     }
-    for script in scripts {
-        if !script.is_file() {
+    if let Some(release) = project.release() {
+        required.push(release.importer_bin());
+        required.push(release.tools_dir().join("spacetime"));
+    }
+    for path in required {
+        if !path.is_file() {
             return Err(Error::PrerequisiteMissing(format!(
-                "missing import script {}. Restore the importer tools before running `lyracore import`.",
-                script.display()
+                "missing import file {}. Restore the importer tools before running `lyracore import`.",
+                path.display()
             )));
         }
     }
 
+    consent(prompt, options.accept)?;
+    let started = Instant::now();
     let mut floors = BTreeMap::new();
     for destination in &destinations {
         let profile = destination.profile.name();
@@ -2724,6 +2728,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         for name in [
             "pull-vmangos.py",
+            "vmangos.lock",
             "import-manifest.sh",
             "import-class-spells.sh",
             "vmangos-source.sh",
@@ -3682,9 +3687,12 @@ pub(crate) mod tests {
             &tmp.path().join("release"),
             &crate::release::tests::manifest(),
         );
+        std::fs::write(release.importer_bin(), "").unwrap();
+        std::fs::write(release.tools_dir().join("spacetime"), "").unwrap();
         std::fs::create_dir_all(release.importer_scripts_dir()).unwrap();
         for name in [
             "pull-vmangos.py",
+            "vmangos.lock",
             "import-manifest.sh",
             "import-class-spells.sh",
             "vmangos-source.sh",
@@ -3809,6 +3817,7 @@ pub(crate) mod tests {
     fn the_flow_orders_floors_pull_build_etl_repair_assertions() {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
+        set_topology(&project, Topology::Single);
         let data = client_data(&tmp);
         let stack = healthy();
 
@@ -3826,7 +3835,8 @@ pub(crate) mod tests {
             "import-manifest.sh",
             "pull-vmangos.py",
             "cargo build",
-            "--dump",
+            "--print-scope-maps",
+            "--source-sha",
             "--terrain",
             "--nav",
             "--vmap",
@@ -4570,12 +4580,14 @@ pub(crate) mod tests {
     fn a_checkout_without_the_import_tooling_says_so_before_consent_is_spent() {
         for missing in [
             "pull-vmangos.py",
+            "vmangos.lock",
             "import-manifest.sh",
             "import-class-spells.sh",
             "vmangos-source.sh",
         ] {
             let tmp = TempDir::new().unwrap();
             let project = checkout(&tmp);
+            set_topology(&project, Topology::Single);
             std::fs::remove_file(
                 project
                     .root
@@ -4583,21 +4595,35 @@ pub(crate) mod tests {
                     .join(missing),
             )
             .unwrap();
-            let data = client_data(&tmp);
-            let stack = healthy();
-
-            let error = run_world(
-                &project,
-                &stack.runner(),
-                &FakeHttp::new(),
-                &ScriptedPrompt::new(&[]),
-                &accepted(&data),
-            )
-            .unwrap_err()
-            .to_string();
-            assert!(error.contains(missing), "{error}");
-            assert!(stack.calls().is_empty());
+            assert_missing_before_consent(&project, missing);
         }
+    }
+
+    #[test]
+    fn a_release_checks_its_prebuilt_tools_before_consent() {
+        for missing in ["lyracore-importer", "spacetime"] {
+            let tmp = TempDir::new().unwrap();
+            let (project, release) = project_folder(&tmp);
+            std::fs::remove_file(release.tools_dir().join(missing)).unwrap();
+            assert_missing_before_consent(&project, missing);
+        }
+    }
+
+    fn assert_missing_before_consent(project: &ProjectLayout, missing: &str) {
+        let prompt = ScriptedPrompt::new(&[]);
+        let stack = healthy();
+        let error = run_world(
+            project,
+            &stack.runner(),
+            &FakeHttp::new(),
+            &prompt,
+            &ImportOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(missing), "{error}");
+        assert!(prompt.asked().is_empty());
+        assert!(stack.calls().is_empty());
     }
 
     // ---- the floors ----
