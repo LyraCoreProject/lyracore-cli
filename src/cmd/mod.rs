@@ -986,8 +986,8 @@ fn parse_import_world(args: &[&str]) -> Result<Command> {
     let mut rest = args;
     while let Some((head, tail)) = rest.split_first() {
         match *head {
-            "--latest" => {
-                options.latest = true;
+            "--pinned" => {
+                options.pinned = true;
                 rest = tail;
             }
             "--world-profile" => match tail.split_first() {
@@ -1037,7 +1037,7 @@ fn parse_import_world(args: &[&str]) -> Result<Command> {
             other if other.starts_with('-') => {
                 return Err(Error::Usage(format!(
                     "unknown `import` option '{other}' — the options are --accept, --client-data \
-                     PATH, --latest, --world-profile NAME, and --profile-shard PROFILE=SHARD"
+                     PATH, --pinned, --world-profile NAME, and --profile-shard PROFILE=SHARD"
                 )))
             }
             other => {
@@ -1502,14 +1502,15 @@ mod tests {
             assert!(parse(&format!("init realm --http-port {port}")).is_err());
         }
         assert_eq!(
-            parse("import --latest --world-profile alliance-single").unwrap(),
+            parse("import --pinned --world-profile alliance-single").unwrap(),
             Command::ImportWorld(ImportOptions {
                 world_profile: Some("alliance-single".into()),
-                latest: true,
+                pinned: true,
                 ..Default::default()
             })
         );
         assert!(parse("import --world-profile instances").is_err());
+        assert!(parse("import --latest").is_err());
     }
 
     #[test]
@@ -1523,7 +1524,7 @@ mod tests {
             Command::ImportWorld(import::ImportOptions {
                 accept: true,
                 world_profile: None,
-                latest: false,
+                pinned: false,
                 client_data: None,
                 profile_shards: vec![],
             })
@@ -1533,7 +1534,7 @@ mod tests {
             Command::ImportWorld(import::ImportOptions {
                 accept: true,
                 world_profile: None,
-                latest: false,
+                pinned: false,
                 client_data: Some("/games/wow/Data".to_string()),
                 profile_shards: vec![],
             })
@@ -1543,7 +1544,7 @@ mod tests {
             Command::ImportWorld(import::ImportOptions {
                 accept: true,
                 world_profile: None,
-                latest: false,
+                pinned: false,
                 client_data: Some("/games/wow/Data".to_string()),
                 profile_shards: vec![],
             })
@@ -1560,7 +1561,9 @@ mod tests {
         assert_eq!(
             parse("import world --profile-shard alliance-eastern=lyracore --profile-shard alliance-kalimdor=lyracore-world-1 --profile-shard instances=lyracore-instances").unwrap(),
             Command::ImportWorld(import::ImportOptions {
-                accept: false, world_profile:None,latest:false,
+                accept: false,
+                world_profile: None,
+                pinned: false,
                 client_data: None,
                 profile_shards: profile_shards.clone(),
             })
@@ -1662,7 +1665,7 @@ mod tests {
             USAGE_ALL.contains("Eastern Kingdoms and Kalimdor"),
             "{USAGE_ALL}"
         );
-        for option in ["full-world", "--world-profile alliance-single", "--latest"] {
+        for option in ["full-world", "--world-profile alliance-single", "--pinned"] {
             assert!(USAGE_ALL.contains(option), "{USAGE_ALL}");
         }
         assert!(USAGE_ALL.contains("populated World Shard"), "{USAGE_ALL}");

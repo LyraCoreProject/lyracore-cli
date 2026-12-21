@@ -1,7 +1,7 @@
 use super::CommandSpec;
 use crate::{Error, Result};
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::Stdio;
 
@@ -26,6 +26,15 @@ pub trait ProcessRunner {
     /// capturing it would hold every line back until the run ended.
     fn run_streaming(&self, cmd: &CommandSpec) -> Result<()>;
 
+    /// Stream output as usual and let the caller retain selected stderr lines.
+    fn run_streaming_observing_stderr(
+        &self,
+        cmd: &CommandSpec,
+        _observe: &mut dyn FnMut(&str),
+    ) -> Result<()> {
+        self.run_streaming(cmd)
+    }
+
     /// Start a background process with stdout+stderr appended to `log`, returning its PID.
     fn spawn_logged(&self, cmd: &CommandSpec, log: &Path) -> Result<u32>;
 
@@ -35,7 +44,34 @@ pub trait ProcessRunner {
 
 pub struct RealProcessRunner;
 
+fn relay_stderr(
+    mut source: impl BufRead,
+    mut terminal: impl Write,
+    observe: &mut dyn FnMut(&str),
+) -> std::io::Result<()> {
+    let mut line = Vec::new();
+    while source.read_until(b'\n', &mut line)? != 0 {
+        terminal.write_all(&line)?;
+        if let Ok(text) = std::str::from_utf8(&line) {
+            observe(text.trim_end());
+        }
+        line.clear();
+    }
+    Ok(())
+}
+
 impl RealProcessRunner {
+    fn stream_status(cmd: &CommandSpec, status: std::process::ExitStatus) -> Result<()> {
+        if status.success() {
+            return Ok(());
+        }
+        Err(Error::SubprocessFailed {
+            command: cmd.render(),
+            code: status.code().unwrap_or(1),
+            message: "see the output above".to_string(),
+        })
+    }
+
     fn finish(cmd: &CommandSpec, output: std::process::Output) -> Result<String> {
         if output.status.success() {
             return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
@@ -91,16 +127,24 @@ impl ProcessRunner for RealProcessRunner {
         // stdin is /dev/null: the harness must never be able to sit waiting on a prompt inside
         // what a contributor started as a one-shot check.
         let status = cmd.build().stdin(Stdio::null()).status()?;
-        if status.success() {
-            return Ok(());
-        }
-        Err(Error::SubprocessFailed {
-            command: cmd.render(),
-            code: status.code().unwrap_or(1),
-            // The child already printed its own diagnosis to this terminal; repeating a captured
-            // copy here is not possible (nothing was captured) and would be noise if it were.
-            message: "see the output above".to_string(),
-        })
+        Self::stream_status(cmd, status)
+    }
+
+    fn run_streaming_observing_stderr(
+        &self,
+        cmd: &CommandSpec,
+        observe: &mut dyn FnMut(&str),
+    ) -> Result<()> {
+        let mut child = cmd
+            .build()
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stderr = child.stderr.take().expect("stderr was piped");
+        let streamed = relay_stderr(BufReader::new(stderr), std::io::stderr().lock(), observe);
+        let status = child.wait()?;
+        streamed?;
+        Self::stream_status(cmd, status)
     }
 
     fn spawn_logged(&self, cmd: &CommandSpec, log: &Path) -> Result<u32> {
@@ -131,5 +175,23 @@ impl ProcessRunner for RealProcessRunner {
         } else {
             Err(Error::Process(format!("could not signal PID {pid}")))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stderr_is_forwarded_byte_for_byte_even_for_non_utf8_diagnostics() {
+        let input = b"progress\r\nwarning: \xff";
+        let mut output = Vec::new();
+        let mut found = Vec::new();
+        relay_stderr(&input[..], &mut output, &mut |line| {
+            found.push(line.to_owned())
+        })
+        .unwrap();
+        assert_eq!(output.as_slice(), input);
+        assert_eq!(found, ["progress"]);
     }
 }

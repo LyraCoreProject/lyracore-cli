@@ -17,7 +17,7 @@ pub struct ImportOptions {
     /// `--accept`: the consent above was given non-interactively.
     pub accept: bool,
     pub world_profile: Option<String>,
-    pub latest: bool,
+    pub pinned: bool,
     /// `--client-data PATH`: where the 1.12.1 client's `Data/` directory is.
     pub client_data: Option<String>,
     /// Explicit World Import Profile destinations. Supplying one requires the full production
@@ -392,14 +392,14 @@ pub fn run_world(
     stage(
         1,
         total,
-        if options.latest {
-            "fetching the latest vmangos SQLite snapshot"
+        if options.pinned {
+            "verifying the pinned vmangos SQLite snapshot"
         } else {
-            "verifying the locked vmangos SQLite snapshot"
+            "fetching the latest vmangos SQLite snapshot"
         },
     );
     runner
-        .run_streaming(&pull_command(project, options.latest))
+        .run_streaming(&pull_command(project, options.pinned))
         .map_err(|e| {
             stage_failure(
                 "fetching vmangos",
@@ -430,6 +430,7 @@ pub fn run_world(
     // Interleaved rather than all-modes-then-all-floors so a failure part way leaves one COMPLETE
     // database rather than two half ones — and because modes-then-floors is the order the bash
     // flow was run in, per database, against real dumps.
+    let mut findings = BTreeSet::new();
     for (i, destination) in destinations.iter().enumerate() {
         let n = 4 + 3 * i as u8;
         let database = destination.shard.as_str();
@@ -469,7 +470,7 @@ pub fn run_world(
             println!();
             println!("   -> {what}");
             let command = with_owner_config(command, owner_config.as_ref());
-            runner.run_streaming(&command).map_err(|e| {
+            run_import_stage(runner, &command, database, &mut findings).map_err(|e| {
                 stage_failure(&format!("{what} for {database} ({profile})"), advice, e)
             })?;
         }
@@ -568,8 +569,25 @@ pub fn run_world(
     println!(
         "import complete. Every selected World Shard and Instance Pool passed the content checks."
     );
+    // Geometry and verification can bury the importer's per-Shard summary in hours of output.
+    for summary in findings {
+        println!("{summary}");
+    }
     println!("LyraCore does not distribute the imported data. See the consent notice for its source status.");
     Ok(())
+}
+
+fn run_import_stage(
+    runner: &dyn ProcessRunner,
+    command: &CommandSpec,
+    database: &str,
+    findings: &mut BTreeSet<String>,
+) -> Result<()> {
+    runner.run_streaming_observing_stderr(command, &mut |line| {
+        if line.starts_with("World Source findings") {
+            findings.insert(format!("{database}: {line}"));
+        }
+    })
 }
 
 const SPACETIME_CONFIG_VAR: &str = "LYRACORE_SPACETIME_CONFIG_PATH";
@@ -1072,16 +1090,16 @@ pub fn inspect_client_data(path: &Path) -> Result<Vec<String>> {
     Ok(notes)
 }
 
-fn pull_command(project: &ProjectLayout, latest: bool) -> CommandSpec {
+fn pull_command(project: &ProjectLayout, pinned: bool) -> CommandSpec {
     let command = CommandSpec::new("python3")
         .arg(project.pull_vmangos_script().display().to_string())
         .arg("--output")
         .arg(project.world_source_dir().display().to_string())
         .cwd(project.root.clone());
-    if latest {
-        command
-    } else {
+    if pinned {
         command.arg("--locked")
+    } else {
+        command
     }
 }
 
@@ -1146,7 +1164,7 @@ fn world_etl_commands(
         "world content (spells, creatures, quests, loot, vendors, gameobjects)",
         "The dump families are clear+reload — a failed run leaves the target partially loaded; \
          re-run after fixing the cause. `no spawns matched the profile` means the canonical \
-         profile does not fit the pinned dump; verify its dump-derived scope in the importer.",
+         profile does not fit the selected dump; verify its dump-derived scope in the importer.",
         dump,
     )];
 
@@ -2556,6 +2574,23 @@ pub(crate) mod tests {
     use std::cell::RefCell;
     use tempfile::TempDir;
 
+    #[test]
+    fn source_findings_are_reported_per_shard_and_only_a_failed_stage_stops_the_import() {
+        let runner = crate::proc::RealProcessRunner;
+        let mut findings = BTreeSet::new();
+        let command = CommandSpec::new("sh")
+            .arg("-c")
+            .arg("echo progress >&2; echo 'World Source findings: 3 in scripts' >&2");
+        run_import_stage(&runner, &command, "world", &mut findings).unwrap();
+        assert_eq!(
+            findings,
+            BTreeSet::from(["world: World Source findings: 3 in scripts".to_owned()])
+        );
+        let failed = CommandSpec::new("sh").arg("-c").arg("exit 7");
+        let error = run_import_stage(&runner, &failed, "world", &mut findings).unwrap_err();
+        assert!(matches!(error, Error::SubprocessFailed { code: 7, .. }));
+    }
+
     /// A prompt with pre-recorded answers, which also records what it was asked.
     pub(crate) struct ScriptedPrompt {
         answers: RefCell<Vec<String>>,
@@ -2613,7 +2648,7 @@ pub(crate) mod tests {
         ImportOptions {
             accept: true,
             world_profile: None,
-            latest: false,
+            pinned: false,
             client_data: Some(path.to_string_lossy().to_string()),
             profile_shards: vec![],
         }
@@ -2914,7 +2949,7 @@ pub(crate) mod tests {
             let options = ImportOptions {
                 accept: false,
                 world_profile: None,
-                latest: false,
+                pinned: false,
                 client_data: Some(data.to_string_lossy().to_string()),
                 profile_shards: vec![],
             };
@@ -2946,7 +2981,7 @@ pub(crate) mod tests {
             let options = ImportOptions {
                 accept: false,
                 world_profile: None,
-                latest: false,
+                pinned: false,
                 client_data: Some(data.to_string_lossy().to_string()),
                 profile_shards: vec![],
             };
@@ -3386,7 +3421,7 @@ pub(crate) mod tests {
         let options = ImportOptions {
             accept: false,
             world_profile: None,
-            latest: false,
+            pinned: false,
             client_data: Some(data.to_string_lossy().to_string()),
             profile_shards: vec![],
         };
@@ -3412,7 +3447,7 @@ pub(crate) mod tests {
         let options = ImportOptions {
             accept: false,
             world_profile: None,
-            latest: false,
+            pinned: false,
             client_data: Some(data.to_string_lossy().to_string()),
             profile_shards: vec![],
         };
@@ -3457,7 +3492,7 @@ pub(crate) mod tests {
         let stack = healthy();
         let mut options = accepted(&client_data(&tmp));
         options.world_profile = Some("alliance-single".into());
-        options.latest = true;
+        options.pinned = true;
         run_world(
             &project,
             &stack.runner(),
@@ -3470,7 +3505,9 @@ pub(crate) mod tests {
             dump_destinations(&stack),
             [("lyracore".into(), "alliance-single".into())]
         );
-        assert!(!rendered(&stack).iter().any(|c| c.contains("--locked")));
+        assert!(rendered(&stack)
+            .iter()
+            .any(|c| c.contains("pull-vmangos.py") && c.ends_with(" --locked")));
         let checks = healthy();
         run_check(&project, &checks.runner(), &FakeHttp::new(), &[]).unwrap();
         assert!(rendered(&checks)
@@ -3561,7 +3598,7 @@ pub(crate) mod tests {
 
         let calls = rendered(&stack);
         assert!(calls.contains(&format!(
-            "python3 {} --output {} --locked",
+            "python3 {} --output {}",
             release
                 .importer_scripts_dir()
                 .join("pull-vmangos.py")
@@ -3935,7 +3972,7 @@ pub(crate) mod tests {
         let calls = rendered(&stack);
         assert!(
             !calls[pos(&calls, "pull-vmangos.py")].contains("--skip-verify"),
-            "the pinned-commit checksum is the drift guard; the flow must not disable it"
+            "the fetch must verify the snapshot digest"
         );
     }
 
@@ -3997,7 +4034,7 @@ pub(crate) mod tests {
         let options = ImportOptions {
             accept: true,
             world_profile: None,
-            latest: false,
+            pinned: false,
             client_data: Some(tmp.path().join("nope").to_string_lossy().to_string()),
             profile_shards: vec![],
         };
