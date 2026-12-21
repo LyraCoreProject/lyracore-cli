@@ -991,10 +991,11 @@ fn parse_import_world(args: &[&str]) -> Result<Command> {
                 rest = tail;
             }
             "--world-profile" => match tail.split_first() {
-                Some((name @ ("alliance-single" | "full-world"), after))
-                    if options.world_profile.is_none() =>
+                Some((&name, after))
+                    if options.world_profile.is_none()
+                        && matches!(name, "alliance-single" | "full-world") =>
                 {
-                    options.world_profile = Some((*name).to_string());
+                    options.world_profile = Some(name.to_string());
                     rest = after;
                 }
                 _ => {

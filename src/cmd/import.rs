@@ -3400,6 +3400,26 @@ pub(crate) mod tests {
     // ---- stage order and argv shapes ----
 
     #[test]
+    fn incomplete_full_world_scope_stops_before_changing_content() {
+        let tmp = TempDir::new().unwrap();
+        let project = checkout(&tmp);
+        set_topology(&project, Topology::Single);
+        let stack = healthy().with_stdout("--print-scope-maps", "0\n1\n");
+        let err = run_world(
+            &project,
+            &stack.runner(),
+            &FakeHttp::new(),
+            &ScriptedPrompt::new(&[]),
+            &accepted(&client_data(&tmp)),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("full-world scope"));
+        assert!(!rendered(&stack)
+            .iter()
+            .any(|c| c.contains("begin_world_import")));
+    }
+
+    #[test]
     fn quick_import_keeps_the_alliance_scope_for_later_checks() {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);

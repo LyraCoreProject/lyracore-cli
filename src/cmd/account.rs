@@ -223,6 +223,29 @@ mod tests {
     }
 
     #[test]
+    fn release_account_uses_the_port_saved_at_init() {
+        let tmp = TempDir::new().unwrap();
+        let release = crate::release::tests::release(
+            &tmp.path().join("release"),
+            &crate::release::tests::manifest(),
+        );
+        let root =
+            crate::cmd::init::run_with_port(&tmp.path().join("realm"), Some(&release), 13001)
+                .unwrap();
+        let project = ProjectLayout::discover_from(&root, Some(release)).unwrap();
+        std::fs::write(project.token_file(), FAKE_TOKEN).unwrap();
+        let http = FakeHttp::new();
+        create_with_password(&project, "TEST", &FakeStack::new().runner(), &http, || {
+            Ok(Zeroizing::new(b"fixture".to_vec()))
+        })
+        .unwrap();
+        assert_eq!(
+            http.requests()[0].url,
+            "http://127.0.0.1:13001/v1/database/lyracore/call/provision_account"
+        );
+    }
+
+    #[test]
     fn missing_credentials_fail_before_reading_the_password() {
         let tmp = TempDir::new().unwrap();
         std::fs::write(tmp.path().join("Cargo.toml"), "[workspace]\n").unwrap();
