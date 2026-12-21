@@ -316,11 +316,11 @@ impl WorldProfile {
         }
     }
 
-    fn open_world_maps(self) -> &'static [i64] {
+    fn spawn_floor_maps(self) -> &'static [i64] {
         match self {
-            Self::AllianceEastern | Self::StartingEastern => &[0],
+            Self::AllianceEastern | Self::StartingEastern | Self::FullWorld => &[0],
             Self::AllianceKalimdor | Self::StartingKalimdor => &[1],
-            Self::AllianceSingle | Self::FullWorld => &[0, 1],
+            Self::AllianceSingle => &[0, 1],
             Self::Instances => &[],
         }
     }
@@ -863,10 +863,13 @@ pub fn run_vmaps(
             .map_err(|e| {
                 stage_failure(
                     &format!("importing vmaps for {shard} ({profile})"),
-                    "The extract reads model.MPQ/wmo.MPQ out of the client archives; \
+                    &format!(
+                        "The extract reads model.MPQ/wmo.MPQ out of the client archives; \
                      `no MCNK cells intersected the profile` means its bounded slices matched no \
                      tiles. The --apply half needs the node up and the World Shard published \
-                     (`lyracore dev up`).",
+                     (`{}`).",
+                        project.start_command()
+                    ),
                     e,
                 )
             })?;
@@ -1573,8 +1576,9 @@ impl Assertions<'_> {
                 Error::Process(format!(
                     "a verification query against '{db}' failed — a failed query is NOT zero \
                      rows, so no further assertion is reported. Check the node is up and '{db}' \
-                     is published (`lyracore dev status`), then re-run `lyracore import world`.\n  \
+                     is published (`{}`), then re-run `lyracore import world`.\n  \
                      ({e})",
+                    self.project.status_command(),
                     db = self.database
                 ))
             })
@@ -1638,13 +1642,17 @@ impl Assertions<'_> {
 
     fn chk(&mut self, key: &'static str, label: &str, actual: i64) -> Result<()> {
         let floor = self.floors.get(key)?;
+        self.minimum(label, actual, floor);
+        Ok(())
+    }
+
+    fn minimum(&mut self, label: &str, actual: i64, floor: i64) {
         if actual < floor {
             println!("  FAIL  {label}: got {actual}, want >= {floor}");
             self.failed += 1;
         } else {
             println!("  ok    {label}: {actual}");
         }
-        Ok(())
     }
 
     fn chk_count(
@@ -1726,6 +1734,21 @@ fn audit_service(
     }
     println!("{line}");
     providing.len() as i64
+}
+
+fn verify_taxi_fixture(a: &mut Assertions<'_>) -> Result<()> {
+    for (label, floor, query) in [
+        ("reserved taxi source storage/wire node", 1, "SELECT id FROM game_taxi_node WHERE id=5090100 AND client_node_id=255 AND map_id=0"),
+        ("reserved taxi destination storage/wire node", 1, "SELECT id FROM game_taxi_node WHERE id=5090101 AND client_node_id=256 AND map_id=0"),
+        ("reserved directed taxi route", 1, "SELECT id FROM game_taxi_path WHERE id=5090102 AND source_node_id=5090100 AND destination_node_id=5090101 AND fare=25"),
+        ("reserved ordered taxi geometry", 3, "SELECT id FROM game_taxi_path_node WHERE path_id=5090102 AND map_id=0"),
+        ("reserved flight-master template", 1, "SELECT entry FROM game_creature_template WHERE entry=51006 AND npc_flags=9"),
+        ("reserved flight-master spawn", 1, "SELECT guid FROM game_creature_spawn WHERE guid=17379391817761423361 AND entry=51006 AND map_id=0"),
+        ("reserved live flight-master entity", 1, "SELECT guid FROM game_world_entity WHERE guid=17379391817761423361 AND entry=51006 AND map_id=0"),
+    ] {
+        a.minimum(label, a.count(query, RowMatch::Numeric)?, floor);
+    }
+    Ok(())
 }
 
 fn verify_alliance_creation_data(a: &mut Assertions<'_>) -> Result<()> {
@@ -1940,7 +1963,9 @@ fn verify_spatial_maps(
 
 fn verify_eventai(a: &mut Assertions<'_>) -> Result<()> {
     let mut subjects = BTreeSet::new();
-    let output=a.sql("SELECT id, creature_entry, creature_guid, definition_revision FROM game_creature_ai_definition")?;
+    let output = a.sql(
+        "SELECT id, creature_entry, creature_guid, definition_revision FROM game_creature_ai_definition",
+    )?;
     for row in table_cells(&output) {
         let [id, entry, guid, _revision] = row.as_slice() else {
             continue;
@@ -2061,6 +2086,9 @@ fn assert_floors(
     };
     println!("   assertions ({} → {database}):", profile.name());
 
+    if profile.includes_eastern_corridors() {
+        verify_taxi_fixture(&mut a)?;
+    }
     verify_alliance_creation_data(&mut a)?;
     verify_profile_corridors(&mut a, profile)?;
 
@@ -2109,7 +2137,7 @@ fn assert_floors(
                 RowMatch::Guid,
             )?;
         }
-        for map in profile.open_world_maps() {
+        for map in profile.spawn_floor_maps() {
             a.chk_count(
                 "FLOOR_CONTINENT_SPAWNS",
                 &format!("spawn rows on this profile's map ({map})"),
@@ -3187,6 +3215,8 @@ pub(crate) mod tests {
         };
 
         assert!(queried(eastern, "creature_entry=658"));
+        assert!(queried(eastern, "path_id=5090102"));
+        assert!(!queried(kalimdor, "path_id=5090102"));
         assert!(!queried(eastern, "creature_entry=2079"));
         assert!(queried(kalimdor, "creature_entry=2079"));
         assert!(!queried(kalimdor, "entry=295"));
@@ -4456,12 +4486,7 @@ pub(crate) mod tests {
             .filter(|l| !l.starts_with("FLOOR_NAV_CHUNKS"))
             .collect::<Vec<_>>()
             .join("\n");
-        let stack = FakeStack::new()
-            .with_stdout("import-manifest.sh", &partial)
-            .with_stdout("spacetime sql", SQL_ROWS)
-            .with_stdout("--print-scope-maps", "0\n1\n36\n249\n369\n")
-            .with_stdout("SELECT map_id FROM", " 0 \n 1 \n 36 \n 249 \n")
-            .with_stdout("SELECT spawn_guid FROM game_event_link", "");
+        let stack = healthy().with_stdout("import-manifest.sh", &partial);
 
         let error = run_world(
             &project,

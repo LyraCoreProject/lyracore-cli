@@ -1662,6 +1662,9 @@ mod tests {
             USAGE_ALL.contains("Eastern Kingdoms and Kalimdor"),
             "{USAGE_ALL}"
         );
+        for option in ["full-world", "--world-profile alliance-single", "--latest"] {
+            assert!(USAGE_ALL.contains(option), "{USAGE_ALL}");
+        }
         assert!(USAGE_ALL.contains("populated World Shard"), "{USAGE_ALL}");
     }
 
