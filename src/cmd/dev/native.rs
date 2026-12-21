@@ -260,7 +260,7 @@ impl DevManager {
                 .own_process_group()
                 .arg("start")
                 .arg("--listen-addr")
-                .arg(ProjectLayout::stdb_listen())
+                .arg(self.project.stdb_listen())
                 .arg("--data-dir")
                 .arg(self.project.state_dir.join("native-data").to_string_lossy())
                 .arg("--jwt-key-dir")
@@ -291,13 +291,13 @@ impl DevManager {
             Some(_) => crate::token::retained_or_mint(
                 http,
                 &self.project.token_file(),
-                &ProjectLayout::stdb_uri(),
+                &self.project.stdb_uri(),
             )?,
             None => crate::token::resolve_or_mint(
                 runner,
                 http,
                 &self.project.token_file(),
-                &ProjectLayout::stdb_uri(),
+                &self.project.stdb_uri(),
             )?,
         };
         // Native Core connections and operator calls must use the Module publisher's identity.
@@ -333,7 +333,15 @@ impl DevManager {
             )?;
         }
         self.provision_realm(runner, http, credential)?;
-        if !inspector.world_ready(&self.bind.host(), ProjectLayout::WORLD_PORT) {
+        // The game listeners can come up after the HTTP listener and the publish.
+        let deadline = Instant::now() + self.native_timeout;
+        while !inspector.world_ready(&self.bind.host(), ProjectLayout::WORLD_PORT) {
+            if Instant::now() < deadline
+                && self.status_for(Component::Spacetime, inspector) == ComponentStatus::Healthy
+            {
+                sleep(Duration::from_millis(200));
+                continue;
+            }
             return Err(Error::Process(format!(
                 "the Native Host did not return a world authentication challenge; check the Module's Operator identity and {}",
                 self.project.log_file(Component::Spacetime).display()
@@ -363,7 +371,10 @@ impl DevManager {
         inspector: &dyn ProcessInspector,
     ) {
         let host = self.status_for(Component::Spacetime, inspector);
-        println!("Native Host: {host:?}");
+        println!(
+            "Native Host: {host:?} (HTTP {})",
+            self.project.stdb_listen()
+        );
         if self.state.native_hot_reload {
             println!("Development reload enabled.");
         }
@@ -841,7 +852,9 @@ mod tests {
             &tmp.path().join("release"),
             &crate::release::tests::manifest(),
         );
-        let folder = crate::cmd::init::run(&tmp.path().join("realm"), Some(&release)).unwrap();
+        let folder =
+            crate::cmd::init::run_with_port(&tmp.path().join("realm"), Some(&release), 13001)
+                .unwrap();
         let project = ProjectLayout::from_project_folder(&folder, release.clone()).unwrap();
         let mut dev = DevManager::new(project).unwrap();
         let stack = FakeStack::new();
@@ -865,6 +878,15 @@ mod tests {
             })
             .unwrap();
         assert_eq!(spawned.program(), release.host_bin().to_string_lossy());
+        assert!(spawned.render().contains("--listen-addr 127.0.0.1:13001"));
+        assert!(http
+            .requests()
+            .iter()
+            .all(|r| r.url.starts_with("http://127.0.0.1:13001/")));
+        assert!(stack
+            .rendered()
+            .iter()
+            .any(|c| c.contains("publish -s http://127.0.0.1:13001")));
         let rendered = stack.rendered();
         for absent in ["python3", "cargo", "prepare-host", "generate", "login show"] {
             assert!(
@@ -921,6 +943,7 @@ mod tests {
     fn an_open_world_port_without_a_challenge_does_not_pass_startup() {
         let tmp = TempDir::new().unwrap();
         let mut dev = DevManager::new(project(&tmp)).unwrap();
+        dev.native_timeout = Duration::from_millis(1);
         let stack = FakeStack::new().without_world_challenge();
         let error = dev
             .up(

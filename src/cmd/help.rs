@@ -54,7 +54,7 @@ macro_rules! commands {
 commands! {
     "doctor", "doctor", "Check prerequisites for dev up.";
     "build", "build [--version VERSION] [--out DIR]", "Make a Release for this machine from a Source Checkout: the Native Host, the Module with debug_reducers and the enabled Packages' Rust, the importer, Bun and a private SpacetimeDB CLI. Writes a .tar.gz under target/lyracore-release/ unless --out names another folder.";
-    "init", "init FOLDER", "Make a project folder for this Release. Run the Release commands inside it.";
+    "init", "init FOLDER [--http-port PORT]", "Make a project folder for this Release. HTTP listens on loopback only (default port 3000). Run the Release commands inside it.";
     "start", "start [--lan IP]", "Start a Release's Realm from its project folder, with the Release's prebuilt Native Host and Module. --lan serves game clients on a private address.";
     "stop", "stop [--forget]", "Stop the Realm that start started. --forget drops the process records without signalling them.";
     "status", "status", "Report the Realm's Native Host, listeners and Shard.";
@@ -73,8 +73,8 @@ commands! {
     "character gm", "character gm NAME true|false", "Grant or revoke GM commands on the world shard holding the Character.";
     "sql", "sql QUERY", "Run SQL on the local Realm's database as its publisher. Reads private tables and changes rows in the live database.";
     "editor", "editor", "Run the Meld world editor against the local Native Host. Builds the commit pinned in .lyracore-editor-rev on first use; needs git, make, Go and Bun.";
-    "import", "import [--accept] [--client-data PATH] [--profile-shard PROFILE=SHARD ...]", "Alias for import world. Import content before play from public game data and your own client archives.";
-    "import world", "import world [--accept] [--client-data PATH] [--profile-shard PROFILE=SHARD ...]", "Import Eastern Kingdoms and Kalimdor content plus instances. --accept answers consent. Explicit profiles require a complete assignment; otherwise use the development topology.";
+    "import", "import [--accept] [--client-data PATH] [--world-profile NAME] [--pinned] [--profile-shard PROFILE=SHARD ...]", "Import full-world on one Shard. Use --world-profile alliance-single for a quick look. Downloads db_latest by default. --pinned tries the older snapshot while available.";
+    "import world", "import world [--accept] [--client-data PATH] [--world-profile NAME] [--pinned] [--profile-shard PROFILE=SHARD ...]", "One Shard defaults to full-world, including Eastern Kingdoms and Kalimdor. --world-profile alliance-single selects the Alliance early game. Downloads db_latest by default. --pinned tries the older snapshot while available. --accept answers consent. Explicit profiles require a complete assignment; otherwise use the development topology.";
     "import check", "import check [--profile-shard PROFILE=SHARD ...]", "Check content readiness at the import destinations without changing their content.";
     "import vmaps", "import vmaps [--client-data PATH] [--profile-shard PROFILE=SHARD ...]", "Refresh collision geometry on each populated World Shard. Reads your client archives; clears content readiness until a full world import completes.";
     "config", "config", "Show the persisted client-data path.";

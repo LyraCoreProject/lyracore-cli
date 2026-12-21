@@ -78,12 +78,17 @@ which the Native Host also links; every glibc distribution from the same era shi
 
 ### Project folders
 
-`lyracore init FOLDER` makes a project folder: `packages/` and `.lyracore/`, plus `.import/` once
+`lyracore init FOLDER [--http-port PORT]` makes a project folder: `packages/` and `.lyracore/`, plus `.import/` once
 `import` runs. That is exactly what a Source Checkout git-ignores, so a project folder can later be
 copied into a checkout. Keys, the publisher identity and the Realm's data live in `.lyracore/`;
 `.lyracore/project.json` names the Release that made the folder. A project folder runs only with
 that Release. The alpha has no update command: a new Release means a new project folder and a new
 import.
+
+The project file also stores the HTTP port. It defaults to 3000. Use
+`lyracore init my-realm --http-port 13001` to choose another port. HTTP always listens on loopback.
+On startup, the CLI allows up to five minutes for HTTP before publish and another five minutes
+for the world authentication challenge after publish.
 
 The CLI finds a project folder by walking up from the current directory, as it finds a checkout.
 A checkout's own CLI refuses a project folder, and a Release's CLI refuses a checkout.
@@ -125,7 +130,7 @@ Package's client content: `client sync` needs a Source Checkout.
 lyracore help [--all | COMMAND ...]
 lyracore doctor
 lyracore build [--version VERSION] [--out DIR]
-lyracore init FOLDER
+lyracore init FOLDER [--http-port PORT]
 lyracore start [--lan IP]
 lyracore stop [--forget]
 lyracore status
@@ -144,8 +149,8 @@ lyracore account create USER [--password-stdin]
 lyracore character gm NAME true|false
 lyracore sql QUERY
 lyracore editor
-lyracore import [--accept] [--client-data PATH] [--profile-shard PROFILE=SHARD ...]
-lyracore import world [--accept] [--client-data PATH] [--profile-shard PROFILE=SHARD ...]
+lyracore import [--accept] [--client-data PATH] [--world-profile NAME] [--pinned] [--profile-shard PROFILE=SHARD ...]
+lyracore import world [--accept] [--client-data PATH] [--world-profile NAME] [--pinned] [--profile-shard PROFILE=SHARD ...]
 lyracore import check [--profile-shard PROFILE=SHARD ...]
 lyracore import vmaps [--client-data PATH] [--profile-shard PROFILE=SHARD ...]
 lyracore config
@@ -200,17 +205,24 @@ copyrighted game world and that LyraCore never distributes it or databases built
 Operator supplies their own 1.12.1 client and is responsible for rights to those files. Only a typed `yes` or `--accept` proceeds; anything else exits 2 having run nothing.
 There is no terminal-less default: `import` with no TTY and no `--accept` refuses.
 
-The command has three setup stages: fetch the current `db_latest` SQLite asset and verify its GitHub digest, resolve the client `Data/`
+The command has three setup stages: fetch and verify the current SQLite snapshot, resolve the client `Data/`
 directory, and build `lyracore-importer`. Each content destination then has three fail-fast stages:
 run its importer modes, re-arm its schedules and gather pools, and run profile-aware Verification.
 That is six displayed stages under `--single` and twelve on the sharded fixture.
 
-The fetch runs `python3 importer/scripts/pull-vmangos.py`. Its
-`.import/vmangos/current.json` report supplies the SQLite path and actual commit to every
-source-backed import. `vmangos.lock` records the accepted commit and migration fingerprint.
-A newer snapshot must pass the importer's column and approved-value Source Profile gate;
-counts are reported but do not gate it. The same SQLite snapshot supplies Package spell
-reimports and the Datascript Base Snapshot. Run `import` before those commands if no
+The fetch runs `python3 importer/scripts/pull-vmangos.py` and verifies the SQLite archive
+from the current vmangos `db_latest` release against GitHub's SHA-256 digest. The CLI prints
+the commit and keeps the SQLite path and commit from that fetch for every stage and Shard.
+A concurrent fetch cannot change this selection. If new values fall outside the Source Profile, the
+importer skips affected content. Read the `World Source findings` summary at the end for
+counts and affected tables. Missing tables or columns and incompatible types stop the import.
+
+Use `--pinned` to try the older snapshot in `vmangos.lock`. The GitHub Actions artifact
+can expire. If it is unavailable, omit the option or set `LYRACORE_VMANGOS_SQLITE` to
+a local copy and use `--pinned`. The copy must match the pinned SHA-256 digest.
+
+Package spell reimports and the Datascript Base Snapshot read the last successful fetch
+from `.import/vmangos/current.json`. Run `import` before those commands if no
 fetch report exists. No source SQL is executed.
 
 Server-issued Operator credentials reach importer subprocesses through a temporary SpacetimeDB
@@ -225,12 +237,14 @@ The sharded destination plan is fixed:
 | `lyracore-kalimdor` | `alliance-kalimdor` | Teldrassil and Darkshore on map 1 |
 | `lyracore-instances` | `instances` | whole map 36 with required WMO geometry, no open-world terrain or navigation pass |
 
-The single topology uses `alliance-single`, the union of those bounded continent slices and maps 36 and 369.
+A single Shard uses `full-world` by default. The importer reads the map list from the snapshot.
+`--world-profile alliance-single` selects the Alliance early game and maps 36 and 369.
+`import check` and `import vmaps` reuse the recorded selection.
 Every importer child names its destination and loopback SpacetimeDB endpoint. The world-content
 mode loads the vmangos spell catalogue before the world AI, because the Module refuses EventAI
 relay definitions that name a missing spell. That catalogue already supplies caster spells, so
-Verification derives every referenced caster spell from `game_creature_cast` and
-`game_creature_spell` instead of maintaining an independent allowlist.
+Verification derives every referenced caster spell from `game_creature_spell_list_slot`,
+`game_creature_cast` and `game_creature_spell` instead of maintaining an independent allowlist.
 
 If a mode fails, later modes and later destinations do not start. The error names the destination,
 profile and mode. Fix the cause and rerun the full command. Import families use clear-and-reload, so
