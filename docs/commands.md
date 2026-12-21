@@ -212,8 +212,8 @@ That is six displayed stages under `--single` and twelve on the sharded fixture.
 
 The fetch runs `python3 importer/scripts/pull-vmangos.py` and verifies the SQLite archive
 from the current vmangos `db_latest` release against GitHub's SHA-256 digest. The CLI prints
-the commit. Its `.import/vmangos/current.json` report supplies the SQLite path and actual
-commit to every source-backed import. If new values fall outside the Source Profile, the
+the commit and keeps the SQLite path and commit from that fetch for every stage and Shard.
+A concurrent fetch cannot change this selection. If new values fall outside the Source Profile, the
 importer skips affected content. Read the `World Source findings` summary at the end for
 counts and affected tables. Missing tables or columns and incompatible types stop the import.
 
@@ -221,8 +221,8 @@ Use `--pinned` to try the older snapshot in `vmangos.lock`. The GitHub Actions a
 can expire. If it is unavailable, omit the option or set `LYRACORE_VMANGOS_SQLITE` to
 a local copy and use `--pinned`. The copy must match the pinned SHA-256 digest.
 
-The same SQLite snapshot supplies Package spell
-reimports and the Datascript Base Snapshot. Run `import` before those commands if no
+Package spell reimports and the Datascript Base Snapshot read the last successful fetch
+from `.import/vmangos/current.json`. Run `import` before those commands if no
 fetch report exists. No source SQL is executed.
 
 Server-issued Operator credentials reach importer subprocesses through a temporary SpacetimeDB

@@ -160,27 +160,31 @@ pub(crate) const SOURCE_REPORT: &str = ".import/vmangos/current.json";
 pub(crate) struct WorldSnapshot {
     pub(crate) sqlite_path: String,
     pub(crate) commit: String,
+    warning: Option<String>,
 }
 
 pub(crate) fn world_snapshot(project: &ProjectLayout) -> Result<WorldSnapshot> {
     let path = project.root.join(SOURCE_REPORT);
-    let read = || -> std::result::Result<WorldSnapshot, Box<dyn std::error::Error>> {
-        Ok(serde_json::from_slice(&std::fs::read(&path)?)?)
-    };
-    let snapshot = read().map_err(|error| {
+    let bytes = std::fs::read(&path).map_err(|error| {
         Error::PrerequisiteMissing(format!(
             "cannot read {}: {error}. Run `lyracore import` to fetch the World Source.",
             path.display()
         ))
+    })?;
+    parse_snapshot(project, &bytes)
+}
+
+fn parse_snapshot(project: &ProjectLayout, report: &[u8]) -> Result<WorldSnapshot> {
+    let snapshot: WorldSnapshot = serde_json::from_slice(report).map_err(|error| {
+        Error::PrerequisiteMissing(format!("invalid vmangos fetch report: {error}"))
     })?;
     if snapshot.commit.len() != 40
         || !snapshot.commit.bytes().all(|b| b.is_ascii_hexdigit())
         || !project.root.join(&snapshot.sqlite_path).is_file()
     {
         return Err(Error::PrerequisiteMissing(format!(
-            "invalid snapshot path {} or commit in {}. Run `lyracore import` to fetch it again.",
-            snapshot.sqlite_path,
-            path.display()
+            "invalid snapshot path {} or commit in the fetch report. Run `lyracore import` to fetch it again.",
+            snapshot.sqlite_path
         )));
     }
     Ok(snapshot)
@@ -282,45 +286,55 @@ impl WorldProfile {
         )
     }
 
-    fn map_ids(self, project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<Vec<u32>> {
+    fn fixed_maps(self) -> Result<Vec<u32>> {
         match self {
             Self::AllianceEastern | Self::StartingEastern => Ok(vec![0, 369]),
             Self::AllianceKalimdor | Self::StartingKalimdor => Ok(vec![1]),
             Self::AllianceSingle => Ok(vec![0, 1, 36, 369]),
             Self::Instances => Ok(vec![36]),
-            Self::FullWorld => {
-                let snapshot = world_snapshot(project)?;
-                let output = runner.run_and_wait(
-                    &importer_command(project, ProjectLayout::DATABASE)
-                        .arg("--dump")
-                        .arg(snapshot.sqlite_path)
-                        .arg("--world-profile")
-                        .arg(self.name())
-                        .arg("--print-scope-maps"),
-                )?;
-                let maps = output
-                    .split_whitespace()
-                    .map(|id| {
-                        id.parse::<u32>().map_err(|_| {
-                            Error::Process(format!("invalid map id from importer: {id}"))
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                if ![0, 1, 36].iter().all(|id| maps.contains(id)) {
-                    return Err(Error::Process(
-                        "full-world scope is missing a continent or the Deadmines".into(),
-                    ));
-                }
-                Ok(maps)
-            }
+            Self::FullWorld => Err(Error::Process(
+                "missing recorded full-world map list".into(),
+            )),
         }
+    }
+
+    fn import_maps(
+        self,
+        project: &ProjectLayout,
+        runner: &dyn ProcessRunner,
+        snapshot: &WorldSnapshot,
+    ) -> Result<Vec<u32>> {
+        if self != Self::FullWorld {
+            return self.fixed_maps();
+        }
+        let output = runner.run_and_wait(
+            &importer_command(project, ProjectLayout::DATABASE)
+                .arg("--dump")
+                .arg(&snapshot.sqlite_path)
+                .arg("--world-profile")
+                .arg(self.name())
+                .arg("--print-scope-maps"),
+        )?;
+        let maps = output
+            .split_whitespace()
+            .map(|id| {
+                id.parse::<u32>()
+                    .map_err(|_| Error::Process(format!("invalid map id from importer: {id}")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if ![0, 1, 36].iter().all(|id| maps.contains(id)) {
+            return Err(Error::Process(
+                "full-world scope is missing a continent or the Deadmines".into(),
+            ));
+        }
+        Ok(maps)
     }
 
     fn spawn_floor_maps(self) -> &'static [i64] {
         match self {
-            Self::AllianceEastern | Self::StartingEastern | Self::FullWorld => &[0],
+            Self::AllianceEastern | Self::StartingEastern => &[0],
             Self::AllianceKalimdor | Self::StartingKalimdor => &[1],
-            Self::AllianceSingle => &[0, 1],
+            Self::AllianceSingle | Self::FullWorld => &[0, 1],
             Self::Instances => &[],
         }
     }
@@ -398,8 +412,10 @@ pub fn run_world(
             "fetching the latest vmangos SQLite snapshot"
         },
     );
-    runner
-        .run_streaming(&pull_command(project, options.pinned))
+    // Another fetch can replace current.json, even before this process gets to read it.
+    // Use this fetch's own report for all destinations and modes.
+    let report = runner
+        .run_and_wait(&pull_command(project, options.pinned))
         .map_err(|e| {
             stage_failure(
                 "fetching vmangos",
@@ -408,7 +424,11 @@ pub fn run_world(
                 e,
             )
         })?;
-    println!("   vmangos/core commit {}", world_snapshot(project)?.commit);
+    let snapshot = parse_snapshot(project, report.as_bytes())?;
+    println!("   vmangos/core commit {}", snapshot.commit);
+    if let Some(warning) = &snapshot.warning {
+        eprintln!("   {warning}");
+    }
 
     // ---- stage 2: the client ------------------------------------------------------------------
     stage(2, total, "locating your 1.12.1 client data");
@@ -435,7 +455,9 @@ pub fn run_world(
         let n = 4 + 3 * i as u8;
         let database = destination.shard.as_str();
         let profile = destination.profile.name();
-        let maps = destination.profile.map_ids(project, runner)?;
+        let maps = destination
+            .profile
+            .import_maps(project, runner, &snapshot)?;
         let contents = if destination.profile.has_bounded_slices() {
             "creatures, quests, loot, vendors, terrain, navigation, spells"
         } else {
@@ -466,7 +488,9 @@ pub fn run_world(
         } else if destination.profile == WorldProfile::Instances {
             println!("   instance-only profile: open-world terrain and navigation are skipped.");
         }
-        for (what, advice, command) in world_etl_commands(project, &client_data, destination)? {
+        for (what, advice, command) in
+            world_etl_commands(project, &client_data, destination, &snapshot)
+        {
             println!();
             println!("   -> {what}");
             let command = with_owner_config(command, owner_config.as_ref());
@@ -632,7 +656,7 @@ pub fn run_check(
         let maps = if let Some(maps) = destination.recorded_maps(project)? {
             maps
         } else {
-            destination.profile.map_ids(project, runner)?
+            destination.profile.fixed_maps()?
         };
         match call_as_operator(
             project,
@@ -1144,8 +1168,8 @@ fn world_etl_commands(
     project: &ProjectLayout,
     client_data: &Path,
     destination: &ImportDestination,
-) -> Result<Vec<(&'static str, &'static str, CommandSpec)>> {
-    let snapshot = world_snapshot(project)?;
+    snapshot: &WorldSnapshot,
+) -> Vec<(&'static str, &'static str, CommandSpec)> {
     let data = client_data.to_string_lossy().to_string();
     let database = destination.shard.as_str();
     let profile = destination.profile;
@@ -1237,7 +1261,7 @@ fn world_etl_commands(
             .arg("--talents")
             .arg("--apply"),
     ));
-    Ok(commands)
+    commands
 }
 
 /// Native calls use the private publisher; every call names the local HTTP node.
@@ -2678,6 +2702,13 @@ pub(crate) mod tests {
     /// A machine on which the whole flow succeeds: the manifest sources, every query answers.
     fn healthy() -> FakeStack {
         FakeStack::new()
+            .with_stdout(
+                "pull-vmangos.py",
+                &serde_json::json!({
+                    "sqlite_path": DUMP_PATH, "commit": SOURCE_COMMIT,
+                })
+                .to_string(),
+            )
             .with_stdout("import-manifest.sh", &floors_of_one())
             .with_stdout("spacetime sql", SQL_ROWS)
             .with_stdout("--print-scope-maps", "0\n1\n36\n249\n369\n")
@@ -3273,9 +3304,9 @@ pub(crate) mod tests {
                 shard: ProjectLayout::INSTANCE_POOL.to_string(),
                 profile: WorldProfile::Instances,
             },
+            &world_snapshot(&project).unwrap(),
         );
         let rendered: Vec<String> = pool
-            .unwrap()
             .iter()
             .map(|(_, _, command)| command.render())
             .collect();
@@ -3312,10 +3343,10 @@ pub(crate) mod tests {
                     shard: "world".into(),
                     profile,
                 },
+                &world_snapshot(&project).unwrap(),
             );
             assert_eq!(
                 commands
-                    .unwrap()
                     .iter()
                     .any(|(_, _, command)| command.args().iter().any(|arg| arg == "--vmap")),
                 expected,
@@ -3368,7 +3399,12 @@ pub(crate) mod tests {
             .to_string(),
         )
         .unwrap();
-        let commands = world_etl_commands(&project, &data, &destination).unwrap();
+        let commands = world_etl_commands(
+            &project,
+            &data,
+            &destination,
+            &world_snapshot(&project).unwrap(),
+        );
         let source_commands: Vec<_> = commands
             .iter()
             .filter(|(_, _, command)| {
@@ -3391,7 +3427,7 @@ pub(crate) mod tests {
             "{\"sqlite_path\":\"missing\",\"commit\":\"short\"}",
         ] {
             std::fs::write(project.root.join(SOURCE_REPORT), report).unwrap();
-            assert!(world_etl_commands(&project, &data, &destination).is_err());
+            assert!(world_snapshot(&project).is_err());
         }
     }
 
@@ -4004,6 +4040,70 @@ pub(crate) mod tests {
     // ---- the client path ----
 
     #[test]
+    fn pinned_import_keeps_its_fetch_report_across_the_client_prompt() {
+        struct ConcurrentFetch<'a>(&'a ProjectLayout, PathBuf);
+        impl Prompt for ConcurrentFetch<'_> {
+            fn ask(&self, _: &str) -> Result<String> {
+                stage_test_snapshot(self.0);
+                Ok(self.1.to_string_lossy().into_owned())
+            }
+        }
+        let tmp = TempDir::new().unwrap();
+        let project = checkout(&tmp);
+        set_topology(&project, Topology::Single);
+        let pinned = ".import/vmangos/pinned.sqlite";
+        let commit = "a".repeat(40);
+        std::fs::write(project.root.join(pinned), b"pinned").unwrap();
+        let stack = healthy().with_stdout(
+            "pull-vmangos.py",
+            &serde_json::json!({
+                "sqlite_path": pinned, "commit": commit,
+            })
+            .to_string(),
+        );
+        run_world(
+            &project,
+            &stack.runner(),
+            &FakeHttp::new(),
+            &ConcurrentFetch(&project, client_data(&tmp)),
+            &ImportOptions {
+                accept: true,
+                pinned: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let calls = rendered(&stack);
+        for mode in ["--print-scope-maps", "--source-sha", "--go-models"] {
+            assert!(calls[pos(&calls, mode)].contains(pinned), "{mode}");
+        }
+        assert!(calls[pos(&calls, "--source-sha")].contains(&commit));
+    }
+
+    #[test]
+    fn full_world_requires_the_spawn_floor_on_each_continent() {
+        for map in [0, 1] {
+            let tmp = TempDir::new().unwrap();
+            let project = checkout(&tmp);
+            set_topology(&project, Topology::Single);
+            let query = format!("SELECT guid FROM game_creature_spawn WHERE map_id = {map}");
+            let stack = healthy().with_stdout(&query, "");
+            let error = run_world(
+                &project,
+                &stack.runner(),
+                &FakeHttp::new(),
+                &ScriptedPrompt::new(&[]),
+                &accepted(&client_data(&tmp)),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("under their floor"), "{error}");
+            assert!(!rendered(&stack)
+                .iter()
+                .any(|call| call.contains("complete_world_import")));
+        }
+    }
+
+    #[test]
     fn without_the_flag_the_path_is_asked_for_after_consent_and_after_the_pull() {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
@@ -4547,7 +4647,7 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         let data = client_data(&tmp);
-        let stack = FakeStack::new().with_stdout("import-manifest.sh", &floors_of_one());
+        let stack = healthy().with_stdout("spacetime sql", "");
 
         let error = run_world(
             &project,
