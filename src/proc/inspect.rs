@@ -27,6 +27,9 @@ pub trait ProcessInspector {
     /// A stable identity for a live PID, or `None` if no such process exists.
     fn identity(&self, pid: u32) -> Option<String>;
 
+    /// Reap a child that exited while this CLI was waiting for it to start.
+    fn reap_exited(&self, pid: u32) -> bool;
+
     /// Is something accepting connections on `host:port`? The host matters since `--lan`: a
     /// gateway bound to a LAN address does not answer on loopback.
     fn serving(&self, host: &str, port: u16) -> bool;
@@ -52,6 +55,16 @@ impl ProcessInspector for RealProcessInspector {
             .collect::<Vec<_>>()
             .join(" ");
         (!identity.is_empty()).then_some(identity)
+    }
+
+    fn reap_exited(&self, pid: u32) -> bool {
+        use rustix::process::{waitpid, Pid, WaitOptions};
+        let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+            return false;
+        };
+        // A host inherited from an earlier CLI is not our child. Its identity
+        // and start time are still checked separately.
+        matches!(waitpid(Some(pid), WaitOptions::NOHANG), Ok(Some(_)))
     }
 
     fn world_ready(&self, host: &str, port: u16) -> bool {

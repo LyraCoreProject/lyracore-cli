@@ -612,13 +612,29 @@ impl DevManager {
         let log = self.project.log_file(component);
         let pid = runner.spawn_logged(cmd, &log)?;
         let identity = inspector.identity(pid).ok_or_else(|| {
-            Error::Process(format!(
-                "{} exited immediately (PID {pid}); see {}",
-                component.as_str(),
-                log.display()
-            ))
+            inspector.reap_exited(pid);
+            self.startup_exit(component, pid)
         })?;
         Ok(ProcessRecord { pid, identity })
+    }
+
+    fn startup_exit(&self, component: Component, pid: u32) -> Error {
+        let path = self.project.log_file(component);
+        let mut message = format!(
+            "{} exited during startup (PID {pid}). See {}",
+            component.as_str(),
+            path.display()
+        );
+        let mut log = Vec::new();
+        if crate::cmd::logs::show(&path, false, &mut log).is_ok() {
+            let text = String::from_utf8_lossy(&log);
+            let lines = text.lines().rev().take(10).collect::<Vec<_>>();
+            for line in lines.into_iter().rev() {
+                message.push('\n');
+                message.push_str(line);
+            }
+        }
+        Error::Process(message)
     }
 
     fn wait_for_port(
@@ -634,6 +650,12 @@ impl DevManager {
         let deadline = Instant::now() + timeout;
         let host = component.health_host(&self.bind);
         while Instant::now() < deadline {
+            // ps still returns the original identity for an unreaped zombie.
+            if let Some(record) = self.state.record(component) {
+                if inspector.reap_exited(record.pid) {
+                    return Err(self.startup_exit(component, record.pid));
+                }
+            }
             if inspector.serving(&host, component.health_port(&self.project)) {
                 // The process may have `exec`'d since we captured its identity right after
                 // spawning it (see the died-during-startup check below) — SpacetimeDB's
@@ -668,11 +690,7 @@ impl DevManager {
                     start_signature(&live) == start_signature(&record.identity)
                 });
                 if !alive {
-                    return Err(Error::Process(format!(
-                        "{} exited during startup; see {}",
-                        component.as_str(),
-                        self.project.log_file(component).display()
-                    )));
+                    return Err(self.startup_exit(component, record.pid));
                 }
             }
             sleep(Duration::from_millis(200));
@@ -1325,6 +1343,33 @@ mod tests {
             RuntimeState::default()
         );
         DevManager::new(project(&tmp)).unwrap();
+    }
+
+    #[test]
+    fn native_start_reaps_a_child_that_exits_before_http_and_shows_its_log() {
+        use crate::proc::{RealProcessInspector, RealProcessRunner};
+        let tmp = TempDir::new().unwrap();
+        let mut dev = DevManager::new(project(&tmp)).unwrap();
+        dev.state.native_runtime = true;
+        dev.native_timeout = Duration::from_secs(3);
+        dev.project.http_port = 0;
+        let component = Component::Spacetime;
+        let command = CommandSpec::new("sh")
+            .arg("-c")
+            .arg("echo 'failed to bind HTTP' >&2; exit 1");
+        let pid = RealProcessRunner
+            .spawn_logged(&command, &dev.project.log_file(component))
+            .unwrap();
+        // Keep the child unreaped until wait_for_port sees it, even if it already exited.
+        let identity = RealProcessInspector.identity(pid).unwrap();
+        dev.state.spacetime = Some(ProcessRecord { pid, identity });
+        let error = dev
+            .wait_for_port(component, &RealProcessInspector)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exited during startup"), "{error}");
+        assert!(error.contains("failed to bind HTTP"), "{error}");
+        assert!(RealProcessInspector.identity(pid).is_none());
     }
 
     #[test]

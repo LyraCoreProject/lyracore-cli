@@ -573,6 +573,10 @@ fn specific_stdout_overrides_the_command_default() {
 }
 
 impl ProcessInspector for FakeProcessInspector {
+    fn reap_exited(&self, _pid: u32) -> bool {
+        false
+    }
+
     fn identity(&self, pid: u32) -> Option<String> {
         let mut inner = self.0.lock().unwrap();
         if let Some(reads) = inner.shim_reads.get_mut(&pid) {
