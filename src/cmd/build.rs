@@ -248,6 +248,8 @@ pub fn run(
         ProjectLayout::PULL_VMANGOS_FILE,
         ProjectLayout::VMANGOS_LOCK_FILE,
         ProjectLayout::IMPORT_MANIFEST_FILE,
+        ProjectLayout::CLASS_SPELLS_FILE,
+        ProjectLayout::VMANGOS_SOURCE_FILE,
     ] {
         copy(
             &project.importer_scripts_dir().join(file),
@@ -556,7 +558,13 @@ mod tests {
         std::fs::write(downloads.join("bun-test-1.4.3.zip"), bun_zip).unwrap();
         std::fs::write(downloads.join("bun-1.4.3-LICENSE.md"), licence).unwrap();
         write(&downloads.join("bun-1.4.3/bun-test/bun"), "bun");
-        for file in ["pull-vmangos.py", "vmangos.lock", "import-manifest.sh"] {
+        for file in [
+            "pull-vmangos.py",
+            "vmangos.lock",
+            "import-manifest.sh",
+            "import-class-spells.sh",
+            "vmangos-source.sh",
+        ] {
             write(&root.join("importer/scripts").join(file), file);
         }
         for file in ["LICENSE-MIT", "LICENSE-APACHE"] {
@@ -649,6 +657,8 @@ mod tests {
             "share/importer/pull-vmangos.py",
             "share/importer/vmangos.lock",
             "share/importer/import-manifest.sh",
+            "share/importer/import-class-spells.sh",
+            "share/importer/vmangos-source.sh",
             "share/datascripts/lib/index.ts",
             "share/datascripts/runtime-scripts/build-scripts.ts",
             "licenses/SpacetimeDB-LICENSE.txt",
