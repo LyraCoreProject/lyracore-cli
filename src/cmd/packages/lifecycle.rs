@@ -154,7 +154,7 @@ fn teardown(
             realm
                 .http
                 .post_json(
-                    &reducer_url(shard, TEARDOWN_REDUCER),
+                    &reducer_url(project, shard, TEARDOWN_REDUCER),
                     Some(credential.token()),
                     &arguments,
                 )

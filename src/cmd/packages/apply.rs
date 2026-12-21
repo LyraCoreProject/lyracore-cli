@@ -375,7 +375,7 @@ pub fn run(
     }
     databases(&shards)?;
     super::refuse_enabled_rust_in_release(project)?;
-    publish::require_native_host(project, inspector, &ProjectLayout::stdb_uri())?;
+    publish::require_native_host(project, inspector, &project.stdb_uri())?;
     check::prepare(project, runner, prompt, options.client_data.as_deref())?;
     // Disabled Rust may still be deployed if it was disabled without a running local stack.
     // Its removal needs a publish even when the target has no pending teardown record.

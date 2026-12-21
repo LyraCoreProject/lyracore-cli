@@ -133,6 +133,7 @@ pub enum Command {
     Build(build::BuildOptions),
     Init {
         folder: String,
+        http_port: u16,
     },
     Start {
         bind: ClientBind,
@@ -171,8 +172,15 @@ impl Command {
             ["build", rest @ ..] => parse_build(rest),
             ["init", folder] if !folder.starts_with('-') => Ok(Command::Init {
                 folder: (*folder).to_string(),
+                http_port: ProjectLayout::STDB_PORT,
             }),
-            ["init", ..] => Err(Error::Usage("usage: lyracore init FOLDER".into())),
+            ["init", folder, "--http-port", port] if !folder.starts_with('-') => Ok(Command::Init {
+                folder: (*folder).to_string(),
+                http_port: init::validate_port(port.parse().map_err(|_| {
+                    Error::Usage("--http-port needs a port number from 1 to 65535".into())
+                })?)?,
+            }),
+            ["init", ..] => Err(Error::Usage("usage: lyracore init FOLDER [--http-port PORT]".into())),
             ["start"] => Ok(Command::Start {
                 bind: ClientBind::Loopback,
             }),
@@ -978,6 +986,23 @@ fn parse_import_world(args: &[&str]) -> Result<Command> {
     let mut rest = args;
     while let Some((head, tail)) = rest.split_first() {
         match *head {
+            "--latest" => {
+                options.latest = true;
+                rest = tail;
+            }
+            "--world-profile" => match tail.split_first() {
+                Some((name @ ("alliance-single" | "full-world"), after))
+                    if options.world_profile.is_none() =>
+                {
+                    options.world_profile = Some((*name).to_string());
+                    rest = after;
+                }
+                _ => {
+                    return Err(Error::Usage(
+                        "give --world-profile full-world or alliance-single once".into(),
+                    ))
+                }
+            },
             "--accept" => {
                 options.accept = true;
                 rest = tail;
@@ -1011,7 +1036,7 @@ fn parse_import_world(args: &[&str]) -> Result<Command> {
             other if other.starts_with('-') => {
                 return Err(Error::Usage(format!(
                     "unknown `import` option '{other}' — the options are --accept, --client-data \
-                     PATH, and --profile-shard PROFILE=SHARD"
+                     PATH, --latest, --world-profile NAME, and --profile-shard PROFILE=SHARD"
                 )))
             }
             other => {
@@ -1464,7 +1489,30 @@ mod tests {
     }
 
     #[test]
-    fn import_parses_its_two_options_in_any_order() {
+    fn release_import_and_http_options() {
+        assert_eq!(
+            parse("init realm --http-port 13001").unwrap(),
+            Command::Init {
+                folder: "realm".into(),
+                http_port: 13001
+            }
+        );
+        for port in ["0", "3724", "8085", "65536", "0.0.0.0:4000"] {
+            assert!(parse(&format!("init realm --http-port {port}")).is_err());
+        }
+        assert_eq!(
+            parse("import --latest --world-profile alliance-single").unwrap(),
+            Command::ImportWorld(ImportOptions {
+                world_profile: Some("alliance-single".into()),
+                latest: true,
+                ..Default::default()
+            })
+        );
+        assert!(parse("import --world-profile instances").is_err());
+    }
+
+    #[test]
+    fn import_parses_its_options_in_any_order() {
         assert_eq!(
             parse("import").unwrap(),
             Command::ImportWorld(import::ImportOptions::default())
@@ -1473,6 +1521,8 @@ mod tests {
             parse("import --accept").unwrap(),
             Command::ImportWorld(import::ImportOptions {
                 accept: true,
+                world_profile: None,
+                latest: false,
                 client_data: None,
                 profile_shards: vec![],
             })
@@ -1481,6 +1531,8 @@ mod tests {
             parse("import --client-data /games/wow/Data --accept").unwrap(),
             Command::ImportWorld(import::ImportOptions {
                 accept: true,
+                world_profile: None,
+                latest: false,
                 client_data: Some("/games/wow/Data".to_string()),
                 profile_shards: vec![],
             })
@@ -1489,6 +1541,8 @@ mod tests {
             parse("import --accept --client-data /games/wow/Data").unwrap(),
             Command::ImportWorld(import::ImportOptions {
                 accept: true,
+                world_profile: None,
+                latest: false,
                 client_data: Some("/games/wow/Data".to_string()),
                 profile_shards: vec![],
             })
@@ -1505,7 +1559,7 @@ mod tests {
         assert_eq!(
             parse("import world --profile-shard alliance-eastern=lyracore --profile-shard alliance-kalimdor=lyracore-world-1 --profile-shard instances=lyracore-instances").unwrap(),
             Command::ImportWorld(import::ImportOptions {
-                accept: false,
+                accept: false, world_profile:None,latest:false,
                 client_data: None,
                 profile_shards: profile_shards.clone(),
             })

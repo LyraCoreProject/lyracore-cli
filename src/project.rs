@@ -239,9 +239,9 @@ impl Component {
     }
 
     /// The port whose answering means "this component is serving".
-    pub fn health_port(&self) -> u16 {
+    pub fn health_port(&self, project: &ProjectLayout) -> u16 {
         match self {
-            Component::Spacetime => ProjectLayout::STDB_PORT,
+            Component::Spacetime => project.http_port,
             Component::Gateway => ProjectLayout::WORLD_PORT,
         }
     }
@@ -260,6 +260,7 @@ impl Component {
 #[derive(Debug)]
 pub struct ProjectLayout {
     pub root: PathBuf,
+    pub(crate) http_port: u16,
     pub state_dir: PathBuf,
     pub logs_dir: PathBuf,
     /// `Some` for a project folder, which runs this Release's prebuilt programs; `None` for a
@@ -417,11 +418,11 @@ impl ProjectLayout {
     pub const LOGON_PORT: u16 = 3724;
     pub const WORLD_PORT: u16 = 8085;
 
-    pub fn stdb_listen() -> String {
-        format!("127.0.0.1:{}", Self::STDB_PORT)
+    pub fn stdb_listen(&self) -> String {
+        format!("127.0.0.1:{}", self.http_port)
     }
-    pub fn stdb_uri() -> String {
-        format!("http://127.0.0.1:{}", Self::STDB_PORT)
+    pub fn stdb_uri(&self) -> String {
+        format!("http://127.0.0.1:{}", self.http_port)
     }
     pub fn logon_bind(bind: &ClientBind) -> String {
         format!("{}:{}", bind.host(), Self::LOGON_PORT)
@@ -500,6 +501,9 @@ impl ProjectLayout {
             root: root.to_path_buf(),
             logs_dir: state_dir.join("logs"),
             state_dir,
+            http_port: crate::cmd::init::validate_port(
+                crate::cmd::init::ProjectRecord::read(root)?.http_port,
+            )?,
             release: Some(release),
         })
     }
@@ -550,6 +554,7 @@ impl ProjectLayout {
             logs_dir: state_dir.join("logs"),
             state_dir,
             release: None,
+            http_port: Self::STDB_PORT,
         })
     }
 
@@ -856,8 +861,11 @@ mod tests {
         assert_eq!(ProjectLayout::world_bind(&lan), "192.168.1.50:8085");
         assert_eq!(ProjectLayout::realm_address(&lan), "192.168.1.50:8085");
         // The database never leaves loopback, whatever `--lan` says.
-        assert_eq!(ProjectLayout::stdb_listen(), "127.0.0.1:3000");
-        assert_eq!(ProjectLayout::stdb_uri(), "http://127.0.0.1:3000");
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("Cargo.toml"), "[workspace]").unwrap();
+        let project = ProjectLayout::from_root(tmp.path()).unwrap();
+        assert_eq!(project.stdb_listen(), "127.0.0.1:3000");
+        assert_eq!(project.stdb_uri(), "http://127.0.0.1:3000");
         assert_eq!(
             Component::Spacetime.health_host(&lan),
             "127.0.0.1",

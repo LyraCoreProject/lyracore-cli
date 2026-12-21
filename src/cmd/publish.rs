@@ -119,7 +119,7 @@ fn database_list(databases: &[String]) -> String {
 
 pub fn publish_command(project: &ProjectLayout, database: &str) -> Result<CommandSpec> {
     let server = if project.has_native_host() {
-        ProjectLayout::stdb_uri()
+        project.stdb_uri()
     } else {
         ProjectLayout::STDB_SERVER.into()
     };
@@ -165,16 +165,15 @@ fn require_native_configuration(project: &ProjectLayout, server: &str) -> Result
         .strip_prefix("http://")
         .and_then(|address| address.parse::<std::net::SocketAddr>().ok())
         .map(|address| address.port());
-    if port == Some(ProjectLayout::STDB_PORT)
+    if port == Some(project.http_port)
         && (state.gateway.is_some() || (!state.native_runtime && state.spacetime.is_some()))
     {
         return Err(Error::Usage("native publishing cannot target the recorded legacy runtime; stop it with `lyracore dev down` and start a native Realm first".into()));
     }
-    if port == Some(ProjectLayout::STDB_PORT)
-        && (!state.native_runtime || state.spacetime.is_none())
-    {
+    if port == Some(project.http_port) && (!state.native_runtime || state.spacetime.is_none()) {
         return Err(Error::Usage(format!(
-            "native publishing on port 3000 requires a recorded Native Host; run `{}` first",
+            "native publishing on port {} requires a recorded Native Host; run `{}` first",
+            project.http_port,
             project.start_command()
         )));
     }
@@ -192,13 +191,13 @@ pub(crate) fn require_native_host(
             .strip_prefix("http://")
             .and_then(|address| address.parse().ok())
             .ok_or_else(|| Error::Usage("invalid native publish address".into()))?;
-        if address.port() == ProjectLayout::STDB_PORT {
+        if address.port() == project.http_port {
             let state = RuntimeState::load(&project.state_file())?;
             let live = state.spacetime.as_ref().is_some_and(|record| {
                 inspector.identity(record.pid).as_deref() == Some(record.identity.as_str())
             });
             if !live || !inspector.serving(&address.ip().to_string(), address.port()) {
-                return Err(Error::Usage(format!("native publishing on port 3000 requires the recorded Native Host to be running; run `{}` first", project.start_command())));
+                return Err(Error::Usage(format!("native publishing on port {} requires the recorded Native Host to be running; run `{}` first", project.http_port,project.start_command())));
             }
         }
     }
@@ -370,7 +369,7 @@ pub fn run(
 
     let target = server
         .map(str::to_owned)
-        .unwrap_or_else(ProjectLayout::stdb_uri);
+        .unwrap_or_else(|| project.stdb_uri());
     require_native_host(project, inspector, &target)?;
 
     if skip_preflight {
@@ -422,13 +421,13 @@ pub(crate) fn publish_and_repair(
     inspector: &dyn ProcessInspector,
     database: &str,
 ) -> Result<()> {
-    require_native_host(project, inspector, &ProjectLayout::stdb_uri())?;
+    require_native_host(project, inspector, &project.stdb_uri())?;
     runner
         .run_streaming(&publish_command(project, database)?)
         .map_err(|error| {
             Error::Process(format!("Module publish failed at '{database}': {error}"))
         })?;
-    repair_after_publish(project, runner, database, &ProjectLayout::stdb_uri())
+    repair_after_publish(project, runner, database, &project.stdb_uri())
 }
 
 /// A republish does not re-arm the schedules or re-seed the fixtures, so every publish needs this.

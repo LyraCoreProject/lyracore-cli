@@ -96,8 +96,9 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
     check_place(&command, args, release.as_ref())?;
 
     match command {
-        Command::Init { folder } => {
-            cmd::init::run(std::path::Path::new(&folder), release.as_ref()).map(|_| EXIT_OK)
+        Command::Init { folder, http_port } => {
+            cmd::init::run_with_port(std::path::Path::new(&folder), release.as_ref(), http_port)
+                .map(|_| EXIT_OK)
         }
         Command::Build(options) => {
             cmd::build::run(&ProjectLayout::discover()?, &runner, &options).map(|_| EXIT_OK)
