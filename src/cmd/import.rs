@@ -10,6 +10,7 @@ use crate::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// What `import world` was asked to do.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -372,23 +373,35 @@ pub fn run_world(
         destinations[0].profile = single_profile(name)?;
     }
 
-    // ---- consent, first and always ------------------------------------------------------------
-    consent(prompt, options.accept)?;
-
-    for script in [
+    // Check the selected profile's files before prompting. Running them requires consent.
+    let dir = project.importer_scripts_dir();
+    let mut required = vec![
         project.pull_vmangos_script(),
+        dir.join(ProjectLayout::VMANGOS_LOCK_FILE),
         project.import_manifest_script(),
-    ] {
-        if !script.exists() {
+    ];
+    if destinations
+        .iter()
+        .any(|d| d.profile == WorldProfile::FullWorld)
+    {
+        required.push(dir.join(ProjectLayout::CLASS_SPELLS_FILE));
+        required.push(dir.join(ProjectLayout::VMANGOS_SOURCE_FILE));
+    }
+    if let Some(release) = project.release() {
+        required.push(release.importer_bin());
+        required.push(release.tools_dir().join("spacetime"));
+    }
+    for path in required {
+        if !path.is_file() {
             return Err(Error::PrerequisiteMissing(format!(
-                "{} is missing from this checkout — `lyracore import` drives the tooling under \
-                 {}/",
-                script.display(),
-                ProjectLayout::IMPORTER_SCRIPTS_DIR
+                "missing import file {}. Restore the importer tools before running `lyracore import`.",
+                path.display()
             )));
         }
     }
 
+    consent(prompt, options.accept)?;
+    let started = Instant::now();
     let mut floors = BTreeMap::new();
     for destination in &destinations {
         let profile = destination.profile.name();
@@ -414,16 +427,17 @@ pub fn run_world(
     );
     // Another fetch can replace current.json, even before this process gets to read it.
     // Use this fetch's own report for all destinations and modes.
-    let report = runner
-        .run_and_wait(&pull_command(project, options.pinned))
-        .map_err(|e| {
-            stage_failure(
-                "fetching vmangos",
-                "Check GitHub access and the fetch report. A digest mismatch refuses extraction; \
+    let report = timed_stage("vmangos snapshot", || {
+        runner.run_and_wait(&pull_command(project, options.pinned))
+    })
+    .map_err(|e| {
+        stage_failure(
+            "fetching vmangos",
+            "Check GitHub access and the fetch report. A digest mismatch refuses extraction; \
              do not bypass it. The importer checks the Source Profile before applying data.",
-                e,
-            )
-        })?;
+            e,
+        )
+    })?;
     let snapshot = parse_snapshot(project, report.as_bytes())?;
     println!("   vmangos/core commit {}", snapshot.commit);
     if let Some(warning) = &snapshot.warning {
@@ -444,7 +458,9 @@ pub fn run_world(
             None => "building the importer (cargo build --bin lyracore-importer)",
         },
     );
-    prepare_importer(project, runner)?;
+    timed_stage("preparing the importer", || {
+        prepare_importer(project, runner)
+    })?;
 
     // ---- the modes, the re-arm and the floors, per destination, interleaved -------------------
     // Interleaved rather than all-modes-then-all-floors so a failure part way leaves one COMPLETE
@@ -481,10 +497,8 @@ pub fn run_world(
             total,
             &format!("importing {profile} into {database} ({contents})"),
         );
-        if i == 0 {
-            println!(
-                "   World and geometry imports can take a long time. Each mode prints its progress."
-            );
+        if destination.profile == WorldProfile::FullWorld {
+            println!("   Allow about an hour for a full world, mostly for collision geometry.");
         } else if destination.profile == WorldProfile::Instances {
             println!("   instance-only profile: open-world terrain and navigation are skipped.");
         }
@@ -494,22 +508,21 @@ pub fn run_world(
             println!();
             println!("   -> {what}");
             let command = with_owner_config(command, owner_config.as_ref());
-            run_import_stage(runner, &command, database, &mut findings).map_err(|e| {
-                stage_failure(&format!("{what} for {database} ({profile})"), advice, e)
-            })?;
+            timed_stage(what, || {
+                run_import_stage(runner, &command, database, &mut findings)
+            })
+            .map_err(|e| stage_failure(&format!("{what} for {database} ({profile})"), advice, e))?;
         }
 
         // ---- re-arm this database --------------------------------------------------------------
-        // The bash flow swallowed these two calls' exit status (`>/dev/null 2>&1`, no guard). The
-        // port checks them deliberately: an un-rearmed creature tick or an unarmed gather pool is
-        // invisible to every floor below and only surfaces in play, which is exactly the
-        // silent-success shape this pipeline exists to refuse.
+        // World content already arms pools in batches. The one-shot reducer refuses
+        // more than 250 roots, well below a full world's pool count.
         stage(
             n + 1,
             total,
-            &format!("re-arming {database} (runtime schedules and gather pools)"),
+            &format!("re-arming runtime schedules on {database}"),
         );
-        let mut reducers = vec!["debug_repair_after_publish", "arm_all_pools"];
+        let mut reducers = vec!["debug_repair_after_publish"];
         if destination.profile.includes_eastern_corridors() {
             reducers.push("restore_taxi_fixture");
         }
@@ -534,28 +547,31 @@ pub fn run_world(
             total,
             &format!("asserting the import floors on {database} (the FLOOR_* manifest)"),
         );
-        assert_floors(
-            project,
-            runner,
-            database,
-            destination.profile,
-            &floors[profile],
-            owner_config.as_ref().map(|file| file.path()),
-        )
-        .map_err(|error| {
-            Error::Process(format!(
-                "asserting import floors for {database} ({profile}) failed: {error}"
-            ))
-        })?;
-        if destination.profile == WorldProfile::FullWorld {
-            verify_spatial_maps(
+        timed_stage(&format!("verifying {database} ({profile})"), || {
+            assert_floors(
                 project,
                 runner,
                 database,
-                &maps,
+                destination.profile,
+                &floors[profile],
                 owner_config.as_ref().map(|file| file.path()),
-            )?;
-        }
+            )
+            .map_err(|error| {
+                Error::Process(format!(
+                    "asserting import floors for {database} ({profile}) failed: {error}"
+                ))
+            })?;
+            if destination.profile == WorldProfile::FullWorld {
+                verify_spatial_maps(
+                    project,
+                    runner,
+                    database,
+                    &maps,
+                    owner_config.as_ref().map(|file| file.path()),
+                )?;
+            }
+            Ok(())
+        })?;
         if matches!(
             destination.profile,
             WorldProfile::FullWorld | WorldProfile::AllianceSingle
@@ -591,7 +607,7 @@ pub fn run_world(
 
     println!();
     println!(
-        "import complete. Every selected World Shard and Instance Pool passed the content checks."
+        "import complete in {}. Every selected World Shard and Instance Pool passed the content checks.", elapsed(started.elapsed())
     );
     // Geometry and verification can bury the importer's per-Shard summary in hours of output.
     for summary in findings {
@@ -897,24 +913,27 @@ pub fn run_vmaps(
         let profile = destination.profile.name();
         println!();
         println!("==> {shard}: vmap extract + import ({profile})");
-        runner
-            .run_streaming(&with_owner_config(
-                vmap_command(project, destination, &data),
-                owner_config.as_ref(),
-            ))
-            .map_err(|e| {
-                stage_failure(
-                    &format!("importing vmaps for {shard} ({profile})"),
-                    &format!(
-                        "The extract reads model.MPQ/wmo.MPQ out of the client archives; \
+        let command = with_owner_config(
+            vmap_command(project, destination, &data),
+            owner_config.as_ref(),
+        );
+        timed_stage(
+            &format!("collision geometry on {shard} ({profile})"),
+            || runner.run_streaming(&command),
+        )
+        .map_err(|e| {
+            stage_failure(
+                &format!("importing vmaps for {shard} ({profile})"),
+                &format!(
+                    "The extract reads model.MPQ/wmo.MPQ out of the client archives; \
                      `no MCNK cells intersected the profile` means its bounded slices matched no \
                      tiles. The --apply half needs the node up and the World Shard published \
                      (`{}`).",
-                        project.start_command()
-                    ),
-                    e,
-                )
-            })?;
+                    project.start_command()
+                ),
+                e,
+            )
+        })?;
     }
 
     println!();
@@ -1221,7 +1240,7 @@ fn world_etl_commands(
 
     if profile.includes_eastern_corridors() || profile.includes_instances() {
         commands.push((
-            "WMO map geometry (Deeprun Tram and Deadmines where owned)",
+            "collision geometry for the selected maps",
             "Reads wmo.MPQ and model.MPQ. The profile must include collision geometry for every \
              WMO map; a failure leaves the destination unavailable for play.",
             vmap_command(project, destination, client_data),
@@ -1261,6 +1280,30 @@ fn world_etl_commands(
             .arg("--talents")
             .arg("--apply"),
     ));
+    if profile == WorldProfile::FullWorld {
+        commands.push((
+            "class trainer offerings",
+            "Check the snapshot and client spell data used by the world import.",
+            CommandSpec::new("bash")
+                .arg(
+                    project
+                        .importer_scripts_dir()
+                        .join(ProjectLayout::CLASS_SPELLS_FILE)
+                        .to_string_lossy(),
+                )
+                .arg(&data)
+                .env(
+                    "LYRACORE_IMPORTER",
+                    project.importer_bin().to_string_lossy(),
+                )
+                .env("DB", database)
+                .env("SPACETIME_SERVER", project.stdb_uri())
+                .env("DUMP", &snapshot.sqlite_path)
+                .env("SOURCE_SHA", &snapshot.commit)
+                .env("LYRACORE_DEFER_CONTENT_READY", "1")
+                .cwd(project.root.clone()),
+        ));
+    }
     commands
 }
 
@@ -1331,6 +1374,39 @@ fn vmap_command(
         .arg("--world-profile")
         .arg(destination.profile.name())
         .arg("--apply")
+}
+
+fn elapsed(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+// Child processes and verification queries can be quiet for minutes. Dropping
+// the sender wakes the reporter immediately, including on an early failure.
+fn timed_stage<T>(name: &str, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        let (done, receiver) = channel::<()>();
+        scope.spawn(move || {
+            while let Err(RecvTimeoutError::Timeout) =
+                receiver.recv_timeout(Duration::from_secs(30))
+            {
+                println!(
+                    "   {name} still running ({} elapsed)",
+                    elapsed(started.elapsed())
+                );
+            }
+        });
+        let result = work();
+        drop(done);
+        result
+    })
 }
 
 fn stage(number: u8, total: u8, what: &str) {
@@ -2650,7 +2726,13 @@ pub(crate) mod tests {
         std::fs::write(tmp.path().join("Cargo.toml"), "[workspace]\n").unwrap();
         let dir = tmp.path().join(ProjectLayout::IMPORTER_SCRIPTS_DIR);
         std::fs::create_dir_all(&dir).unwrap();
-        for name in ["pull-vmangos.py", "import-manifest.sh"] {
+        for name in [
+            "pull-vmangos.py",
+            "vmangos.lock",
+            "import-manifest.sh",
+            "import-class-spells.sh",
+            "vmangos-source.sh",
+        ] {
             std::fs::write(dir.join(name), "#!/usr/bin/env bash\n").unwrap();
         }
         let project = ProjectLayout::from_root(tmp.path()).unwrap();
@@ -3125,9 +3207,12 @@ pub(crate) mod tests {
                 .iter()
                 .filter(|command| command.contains(" --dump "))
                 .all(|command| !command.contains("--include-creatures")));
-            assert!(!rendered(&stack)
-                .iter()
-                .any(|command| command.contains("import-class-spells.sh")));
+            assert_eq!(
+                rendered(&stack)
+                    .iter()
+                    .any(|command| command.contains("import-class-spells.sh")),
+                topology == Topology::Single
+            );
         }
     }
 
@@ -3602,8 +3687,16 @@ pub(crate) mod tests {
             &tmp.path().join("release"),
             &crate::release::tests::manifest(),
         );
+        std::fs::write(release.importer_bin(), "").unwrap();
+        std::fs::write(release.tools_dir().join("spacetime"), "").unwrap();
         std::fs::create_dir_all(release.importer_scripts_dir()).unwrap();
-        for name in ["pull-vmangos.py", "import-manifest.sh"] {
+        for name in [
+            "pull-vmangos.py",
+            "vmangos.lock",
+            "import-manifest.sh",
+            "import-class-spells.sh",
+            "vmangos-source.sh",
+        ] {
             std::fs::write(release.importer_scripts_dir().join(name), "").unwrap();
         }
         let folder =
@@ -3650,6 +3743,36 @@ pub(crate) mod tests {
             "{calls:?}"
         );
         let importer = release.importer_bin().to_string_lossy().to_string();
+        let trainer = stack
+            .calls()
+            .into_iter()
+            .find_map(|call| match call {
+                Call::Stream(spec) if spec.render().contains("import-class-spells.sh") => {
+                    Some(spec)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            Path::new(&trainer.args()[0]),
+            release
+                .importer_scripts_dir()
+                .join("import-class-spells.sh")
+        );
+        assert_eq!(Path::new(&trainer.args()[1]), data);
+        assert_eq!(
+            trainer.env_value("LYRACORE_IMPORTER"),
+            Some(importer.as_str())
+        );
+        assert_eq!(
+            trainer.env_value("SPACETIME_SERVER"),
+            Some("http://127.0.0.1:13001")
+        );
+        assert_eq!(trainer.env_value("DB"), Some("lyracore"));
+        assert_eq!(trainer.env_value("DUMP"), Some(DUMP_PATH));
+        assert_eq!(trainer.env_value("SOURCE_SHA"), Some(SOURCE_COMMIT));
+        assert_eq!(trainer.env_value("LYRACORE_DEFER_CONTENT_READY"), Some("1"));
+        assert!(trainer.env_value(SPACETIME_CONFIG_VAR).is_some());
         assert!(calls.iter().any(|call| call.starts_with(&format!(
             "{importer} --db lyracore --server http://127.0.0.1:13001"
         ))));
@@ -3686,9 +3809,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn stage_times_include_hours_minutes_and_seconds() {
+        assert_eq!(elapsed(Duration::from_secs(3914)), "01:05:14");
+    }
+
+    #[test]
     fn the_flow_orders_floors_pull_build_etl_repair_assertions() {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
+        set_topology(&project, Topology::Single);
         let data = client_data(&tmp);
         let stack = healthy();
 
@@ -3706,15 +3835,17 @@ pub(crate) mod tests {
             "import-manifest.sh",
             "pull-vmangos.py",
             "cargo build",
-            "--dump",
+            "--print-scope-maps",
+            "--source-sha",
             "--terrain",
             "--nav",
             "--vmap",
             "--talents",
+            "import-class-spells.sh",
             "debug_repair_after_publish",
-            "arm_all_pools",
             "spacetime sql",
         ];
+        assert!(calls.iter().all(|call| !call.contains("arm_all_pools")));
         for pair in order.windows(2) {
             assert!(
                 pos(&calls, pair[0]) < pos(&calls, pair[1]),
@@ -3954,19 +4085,18 @@ pub(crate) mod tests {
         }
         let commands = rendered(&stack);
         for shard in shards {
-            for reducer in ["debug_repair_after_publish", "arm_all_pools"] {
-                assert_eq!(
-                    commands
-                        .iter()
-                        .filter(|command| {
-                            command.as_str()
-                                == format!("spacetime call --server {server} {shard} {reducer}")
-                        })
-                        .count(),
-                    1,
-                    "{reducer} must run once on {shard}"
-                );
-            }
+            let reducer = "debug_repair_after_publish";
+            assert_eq!(
+                commands
+                    .iter()
+                    .filter(|command| {
+                        command.as_str()
+                            == format!("spacetime call --server {server} {shard} {reducer}")
+                    })
+                    .count(),
+                1,
+                "{reducer} must run once on {shard}"
+            );
             let shard_imports: Vec<&String> = commands
                 .iter()
                 .filter(|command| {
@@ -4448,9 +4578,16 @@ pub(crate) mod tests {
 
     #[test]
     fn a_checkout_without_the_import_tooling_says_so_before_consent_is_spent() {
-        for missing in ["pull-vmangos.py", "import-manifest.sh"] {
+        for missing in [
+            "pull-vmangos.py",
+            "vmangos.lock",
+            "import-manifest.sh",
+            "import-class-spells.sh",
+            "vmangos-source.sh",
+        ] {
             let tmp = TempDir::new().unwrap();
             let project = checkout(&tmp);
+            set_topology(&project, Topology::Single);
             std::fs::remove_file(
                 project
                     .root
@@ -4458,21 +4595,35 @@ pub(crate) mod tests {
                     .join(missing),
             )
             .unwrap();
-            let data = client_data(&tmp);
-            let stack = healthy();
-
-            let error = run_world(
-                &project,
-                &stack.runner(),
-                &FakeHttp::new(),
-                &ScriptedPrompt::new(&[]),
-                &accepted(&data),
-            )
-            .unwrap_err()
-            .to_string();
-            assert!(error.contains(missing), "{error}");
-            assert!(stack.calls().is_empty());
+            assert_missing_before_consent(&project, missing);
         }
+    }
+
+    #[test]
+    fn a_release_checks_its_prebuilt_tools_before_consent() {
+        for missing in ["lyracore-importer", "spacetime"] {
+            let tmp = TempDir::new().unwrap();
+            let (project, release) = project_folder(&tmp);
+            std::fs::remove_file(release.tools_dir().join(missing)).unwrap();
+            assert_missing_before_consent(&project, missing);
+        }
+    }
+
+    fn assert_missing_before_consent(project: &ProjectLayout, missing: &str) {
+        let prompt = ScriptedPrompt::new(&[]);
+        let stack = healthy();
+        let error = run_world(
+            project,
+            &stack.runner(),
+            &FakeHttp::new(),
+            &prompt,
+            &ImportOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(missing), "{error}");
+        assert!(prompt.asked().is_empty());
+        assert!(stack.calls().is_empty());
     }
 
     // ---- the floors ----
