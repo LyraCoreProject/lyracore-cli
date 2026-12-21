@@ -348,6 +348,8 @@ impl ProjectLayout {
     pub const PULL_VMANGOS_FILE: &'static str = "pull-vmangos.py";
     pub const VMANGOS_LOCK_FILE: &'static str = "vmangos.lock";
     pub const IMPORT_MANIFEST_FILE: &'static str = "import-manifest.sh";
+    pub const CLASS_SPELLS_FILE: &'static str = "import-class-spells.sh";
+    pub const VMANGOS_SOURCE_FILE: &'static str = "vmangos-source.sh";
     pub const WORLD_SOURCE_DIR: &'static str = ".import/vmangos";
 
     /// Marks a project folder: `lyracore init` writes it, naming the Release that made it.
