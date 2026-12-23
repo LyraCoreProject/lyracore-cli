@@ -678,14 +678,13 @@ into a Package Delta; `packages apply`, below, is what applies it to a Shard.
 
 A **Runtime Script** is the opposite kind of code: Lua the Module runs *on the realm*, inside the
 Runtime Script Host, with a Fuel Budget and no access to anything the Host did not hand it. Write
-one in TypeScript or in Lua:
+it in TypeScript, and the toolchain compiles it to Lua:
 
 ```text
 packages/fire_nova/
   script-ids.json          stable IDs assigned by the Runtime Script Toolchain
   scripts/
     ember_echo.ts    compiled by the Runtime Script Toolchain
-    bonus.lua        compiled for the author who writes Lua
   data/.generated/
     fire_nova.script.json   the Script Artifact. Committed in the Official Package Collection
 ```
@@ -703,15 +702,8 @@ function welcome(event: PlayerLoginEvent): void {
 events.player.onLogin(welcome);
 ```
 
-Lua uses the same authoring shape:
-
-```lua
-local function welcome(event)
-  send_chat(event.player, "Welcome to the realm.")
-end
-
-events.player.onLogin(welcome)
-```
+In 0.1, `scripts/*.lua` files with the same registration still build. LyraCore 0.2 removes them, so
+write new scripts in TypeScript.
 
 Each file has one Event Binding. Registration selects the function the Invocation calls with its
 typed event. The toolchain captures registration in a local wrapper. It does not add Event Bindings
@@ -723,8 +715,8 @@ sources and the Script Artifact. Removed entries stay in the ledger so a later s
 reuse their IDs. The Runtime Script name is `<package>.<file stem>`, so renaming the handler keeps
 its name and ID.
 
-The builder still accepts legacy `@event` and `@id` Script Directives for migration. It preserves
-IDs from those directives or an existing Script Artifact with the same Runtime Script name. New
+The builder still accepts legacy `@event` and `@id` Script Directives for migration, until 0.2. It
+preserves IDs from those directives or an existing Script Artifact with the same Runtime Script name. New
 sources use typed registration and let the toolchain manage IDs. Optional `@priority` and
 `@enabled` directives default to 0 and true. Use `//` comments in TypeScript and `--` in Lua.
 
