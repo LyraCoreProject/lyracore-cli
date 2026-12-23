@@ -101,7 +101,7 @@ fn is_scp_style(url: &str) -> bool {
     !user.is_empty() && !host.is_empty() && !host.contains('/') && !path.is_empty()
 }
 
-/// A repository cloned at its default branch or a named tag. Dropping it removes the scratch copy.
+/// A repository cloned at its default branch or an exact ref. Dropping it removes the scratch copy.
 ///
 /// `pub(crate)`: [`official`](super::official) clones the Official Package Collection through the
 /// same machinery, rather than a second copy of it, so a clone behaves identically (depth-1,
@@ -116,7 +116,7 @@ impl RepositoryClone {
         project: &ProjectLayout,
         runner: &dyn ProcessRunner,
         source: &GitSource,
-        tag: Option<&str>,
+        reference: Option<&str>,
     ) -> Result<Self> {
         let root = project.state_dir.join(CLONE_DIR);
         std::fs::create_dir_all(&root)?;
@@ -131,14 +131,13 @@ impl RepositoryClone {
         };
 
         println!("· cloning {}", source.url());
-        if let Some(tag) = tag {
+        if let Some(reference) = reference {
             runner.run_and_wait(
                 &CommandSpec::new("git")
                     .arg("init")
                     .arg("--")
                     .arg(clone.dir.to_string_lossy().to_string()),
             )?;
-            // Fetch the full ref so a branch with the same name cannot shadow the tag.
             runner.run_and_wait(
                 &CommandSpec::new("git")
                     .cwd(clone.dir.clone())
@@ -148,7 +147,7 @@ impl RepositoryClone {
                     .arg("1")
                     .arg("--")
                     .arg(source.url())
-                    .arg(format!("refs/tags/{tag}")),
+                    .arg(reference),
             )?;
             runner.run_and_wait(
                 &CommandSpec::new("git")
@@ -1486,7 +1485,7 @@ mod tests {
             &GitSource {
                 url: remote.to_string_lossy().into_owned(),
             },
-            Some("api-v1"),
+            Some("refs/tags/api-v1"),
         )
         .unwrap();
 

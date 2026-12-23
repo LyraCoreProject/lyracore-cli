@@ -5,7 +5,7 @@ use crate::cmd::doctor;
 use crate::cmd::preflight::module_command;
 use crate::proc::{CommandSpec, ProcessRunner};
 use crate::project::ProjectLayout;
-use crate::release::{Manifest, Release, LAUNCHER_SCRIPT, MODULE_FEATURES};
+use crate::release::{is_git_commit, Manifest, Release, LAUNCHER_SCRIPT, MODULE_FEATURES};
 use crate::{Error, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -150,6 +150,36 @@ const DATASCRIPT_ENTRIES: [&str; 6] = [
     "src",
 ];
 
+/// Release CI passes the same checkout that completed the Packages compatibility checks.
+fn official_packages_commit(
+    root: &Path,
+    runner: &dyn ProcessRunner,
+    checkout: &Path,
+) -> Result<String> {
+    let dir = root.join(checkout);
+    if !dir.join(".git").try_exists()? {
+        return Err(Error::State(format!(
+            "{} is not an Official Packages checkout",
+            dir.display()
+        )));
+    }
+    let response = runner.run_and_wait(
+        &CommandSpec::new("git")
+            .arg("rev-parse")
+            .arg("--verify")
+            .arg("HEAD")
+            .cwd(&dir),
+    )?;
+    let commit = response.trim();
+    if !is_git_commit(commit) {
+        return Err(Error::State(format!(
+            "invalid Official Packages commit from {}",
+            dir.display()
+        )));
+    }
+    Ok(commit.to_owned())
+}
+
 /// Returns the archive it wrote.
 pub fn run(
     project: &ProjectLayout,
@@ -179,6 +209,9 @@ pub fn run(
         glibc,
         module_features: MODULE_FEATURES.iter().map(|f| f.to_string()).collect(),
         packages: rust_packages(project)?,
+        official_packages_commit: std::env::var_os("LYRACORE_OFFICIAL_PACKAGES")
+            .map(|checkout| official_packages_commit(&project.root, runner, Path::new(&checkout)))
+            .transpose()?,
     };
     let bun = bun_download(project, &manifest.platform())?;
     doctor::require_python(runner, crate::cmd::doctor::HOST_BUILD_NEEDS_PYTHON)?;

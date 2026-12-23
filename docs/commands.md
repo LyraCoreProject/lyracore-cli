@@ -72,7 +72,8 @@ Downloads are cached under `.lyracore/downloads/`.
 
 `release.json` records `version`, `core_commit`, `os`, `arch`, `glibc` (the build machine's, which
 is the oldest the Release runs on; `null` on macOS), `module_features` and `packages`, the Packages
-whose Rust the Module carries. `bin/lyracore` compares `os`, `arch` and `glibc` with the machine and
+whose Rust the Module carries. Official Releases also record `official_packages_commit`, the
+collection revision checked against that Release. `bin/lyracore` compares `os`, `arch` and `glibc` with the machine and
 prints a sentence instead of a loader error when they do not match. It does not check `libstdc++`,
 which the Native Host also links; every glibc distribution from the same era ships one.
 
@@ -374,14 +375,16 @@ waiting on a hidden prompt.
 **A bare word that is not a path on this machine is an Official Package Source.** `packages add
 greeter` resolves `greeter` against the one Official Package Collection this CLI knows,
 `LyraCoreProject/packages`, which holds several first-party Packages side by side, one top-level
-directory each. The version in the checkout's `docs/package-api.md` selects a tag such as `api-v1`.
-The CLI fetches that tag and sends the named directory through the same Trust Review and consent
-question as any other install. A missing tag refuses the install; the rest of the clone is
-discarded. An unknown name is refused before anything is copied; a name that only differs
+directory each. An Official Release fetches the verified commit in its manifest. A Source
+Checkout fetches the tag selected by its Package API version, such as `api-v1`. Releases with
+no commit in the manifest use the tag for their Package API version. The CLI sends the named
+directory through the same Trust Review and consent question as any other install, then discards
+the clone. A missing commit or tag refuses the install before it changes the Package folder.
+An unknown name is refused before anything is copied; a name that only differs
 from one already in the collection by hyphen/underscore folding is named in the refusal instead of
 installed in its place. The Provenance Stamp records the collection's URL and the exact commit the
-directory was resolved at. `packages update` can advance the installed Package to the current
-commit at the compatible tag, after the normal Trust Review and confirmation.
+directory was resolved at. `packages update` can advance the installed Package to the commit
+selected by the current Release or Source Checkout, after the normal Trust Review and confirmation.
 
 The command prints the next steps for the content it installed:
 
@@ -496,8 +499,8 @@ owns, and an unknown source kind is not cloned. With no name, `update` selects b
 source kinds from the enabled and disabled inventories.
 
 A Git Package Source uses the recorded repository's current commit. An Official Package Source
-uses the tag matching the checkout's Package API version and resolves the same Package name there.
-A missing tag or Package refuses the update before changing the installed copy.
+uses the Release's verified commit or the applicable Package API tag and resolves the same Package
+name there. A missing ref or Package refuses the update before changing the installed copy.
 
 If the resolved commit matches the Provenance Stamp, there is nothing to do. A different commit
 gets the same Trust Review and confirmation as an install, with both commits named.
