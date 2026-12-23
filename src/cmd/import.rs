@@ -724,6 +724,11 @@ fn single_profile(name: &str) -> Result<WorldProfile> {
 // A later check must use the maps we completed, even after the source cache changes.
 const WORLD_RECORD: &str = "world-import.json";
 
+/// Whether an import wrote a world into this project's Realm and its content passed the checks.
+pub(crate) fn world_was_imported(project: &ProjectLayout) -> bool {
+    project.state_dir.join(WORLD_RECORD).is_file()
+}
+
 impl ImportDestination {
     fn recorded_maps(&mut self, project: &ProjectLayout) -> Result<Option<Vec<u32>>> {
         if self.profile != WorldProfile::FullWorld {

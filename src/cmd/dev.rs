@@ -19,7 +19,10 @@ use crate::{Error, Result};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+/// How long a start waits for the Host: from its process to its open database, and after the publish
+/// to the game ports. Between them a Source Checkout builds the Module, which can take longer.
 const NATIVE_STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long `dev down` waits for a signalled process to exit and release its port. SpacetimeDB
@@ -76,6 +79,29 @@ pub fn stop_action(record: Option<&ProcessRecord>, live_identity: Option<&str>) 
             expected: record.identity.clone(),
             found: found.to_string(),
         },
+    }
+}
+
+/// Tells the operator now and then what a wait is for.
+struct Progress {
+    since: Instant,
+    told: Duration,
+}
+
+impl Progress {
+    fn new(since: Instant) -> Self {
+        Self {
+            since,
+            told: Duration::ZERO,
+        }
+    }
+
+    fn tell(&mut self, what: &str) {
+        let waited = self.since.elapsed();
+        if waited >= self.told + PROGRESS_INTERVAL {
+            println!("{what}, {} s so far", waited.as_secs());
+            self.told = waited;
+        }
     }
 }
 
@@ -637,6 +663,26 @@ impl DevManager {
         Error::Process(message)
     }
 
+    /// Fails if the process that this CLI recorded has exited. Compared on only the start-time
+    /// prefix, not the full identity: the version-manager shim `exec`s into the versioned binary
+    /// during startup, which changes `comm` while preserving PID and start time. Comparing the full
+    /// identity here reads that ordinary `exec` as the process having died (#431).
+    fn still_running(&self, component: Component, inspector: &dyn ProcessInspector) -> Result<()> {
+        let Some(record) = self.state.record(component) else {
+            return Ok(());
+        };
+        // ps still returns the original identity for an unreaped zombie.
+        let alive = !inspector.reap_exited(record.pid)
+            && inspector
+                .identity(record.pid)
+                .is_some_and(|live| start_signature(&live) == start_signature(&record.identity));
+        if alive {
+            Ok(())
+        } else {
+            Err(self.startup_exit(component, record.pid))
+        }
+    }
+
     fn wait_for_port(
         &mut self,
         component: Component,
@@ -647,18 +693,14 @@ impl DevManager {
         } else {
             STARTUP_TIMEOUT
         };
-        let deadline = Instant::now() + timeout;
+        let started = Instant::now();
+        let mut progress = Progress::new(started);
         let host = component.health_host(&self.bind);
-        while Instant::now() < deadline {
-            // ps still returns the original identity for an unreaped zombie.
-            if let Some(record) = self.state.record(component) {
-                if inspector.reap_exited(record.pid) {
-                    return Err(self.startup_exit(component, record.pid));
-                }
-            }
+        while started.elapsed() < timeout {
+            self.still_running(component, inspector)?;
             if inspector.serving(&host, component.health_port(&self.project)) {
                 // The process may have `exec`'d since we captured its identity right after
-                // spawning it (see the died-during-startup check below) — SpacetimeDB's
+                // spawning it (see `still_running`) — SpacetimeDB's
                 // version-manager shim keeps the PID and start time but replaces `comm`. Refresh
                 // the persisted identity to the settled one now, so a later `dev down`/`dev
                 // status` — which reads `comm` long after the exec has happened — compares
@@ -680,19 +722,7 @@ impl DevManager {
                 }
                 return Ok(());
             }
-            // Died during startup — fail now rather than after the full timeout. Compared on
-            // only the start-time prefix, not the full identity: the version-manager shim
-            // `exec`s into the versioned binary sometime during this poll loop, which changes
-            // `comm` while preserving PID and start time. Comparing the full identity here reads
-            // that ordinary `exec` as the process having died (#431).
-            if let Some(record) = self.state.record(component) {
-                let alive = inspector.identity(record.pid).is_some_and(|live| {
-                    start_signature(&live) == start_signature(&record.identity)
-                });
-                if !alive {
-                    return Err(self.startup_exit(component, record.pid));
-                }
-            }
+            progress.tell("the Realm is starting");
             sleep(Duration::from_millis(200));
         }
         Err(Error::Process(format!(
