@@ -184,6 +184,45 @@ impl DevManager {
 
     // ---- up ----
 
+    fn start_release(
+        &mut self,
+        runner: &dyn ProcessRunner,
+        inspector: &dyn ProcessInspector,
+        http: &dyn HttpClient,
+        bind: ClientBind,
+    ) -> Result<()> {
+        let mut spawned = None;
+        let result = self.up_native_tracking_spawn(
+            runner,
+            inspector,
+            http,
+            bind,
+            native::NativeMode::Normal,
+            &mut spawned,
+        );
+        let Err(error) = result else {
+            return Ok(());
+        };
+        let Some(pid) = spawned else {
+            return Err(error);
+        };
+        if inspector.reap_exited(pid) || inspector.identity(pid).is_none() {
+            self.state.spacetime = None;
+            if let Err(cleanup) = self.state.save(&self.project.state_file()) {
+                return Err(Error::Process(format!("{error}\nThe Native Host exited, but its process record could not be cleared: {cleanup}")));
+            }
+            eprintln!("Startup failed. The Native Host launched by this start has already exited.");
+            return Err(error);
+        }
+        eprintln!("Startup failed. Stopping the Native Host launched by this start.");
+        match self.down(runner, inspector, false) {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(Error::Process(format!(
+                "{error}\nNative Host cleanup: {cleanup}"
+            ))),
+        }
+    }
+
     pub fn up(
         &mut self,
         runner: &dyn ProcessRunner,
@@ -192,6 +231,9 @@ impl DevManager {
         bind: ClientBind,
         topology: Topology,
     ) -> Result<()> {
+        if self.project.release().is_some() {
+            return self.start_release(runner, inspector, http, bind);
+        }
         if self.project.has_native_host() {
             return self
                 .up_native(runner, inspector, http, bind, native::NativeMode::Normal)
@@ -397,9 +439,15 @@ impl DevManager {
                 published.len() + 1,
                 databases.len()
             );
-            if let Err(e) =
-                runner.run_streaming(&publish::publish_command(&self.project, database)?)
-            {
+            let command = publish::publish_command(&self.project, database)?;
+            let result = if self.project.release().is_some() {
+                self.publish_with_log(runner, &command)
+            } else {
+                runner
+                    .run_streaming(&command)
+                    .map_err(|error| error.to_string())
+            };
+            if let Err(e) = result {
                 return Err(Error::Process(format!(
                     "{e}\n  publishing {database} failed. Published so far: {}. Still to do: {}.\n  \
                      Every database runs the SAME module, so a partial publish is a schema skew — \
@@ -412,6 +460,45 @@ impl DevManager {
             published.push(database);
         }
         Ok(())
+    }
+
+    fn publish_with_log(
+        &self,
+        runner: &dyn ProcessRunner,
+        command: &CommandSpec,
+    ) -> std::result::Result<(), String> {
+        use std::io::Write;
+
+        let path = self.project.logs_dir.join("publish.log");
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut log = options
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .map_err(|error| format!("Could not open {} ({error}).", path.display()))?;
+        let mut log_result = Ok(());
+        runner
+            .run_streaming_observing_stderr(command, &mut |line| {
+                if log_result.is_ok() {
+                    log_result = writeln!(log, "{line}");
+                }
+            })
+            .map_err(|error| {
+                let detail = match log_result {
+                    Ok(()) => format!("See {} for the publish diagnostics.", path.display()),
+                    Err(error) => format!(
+                        "Could not finish writing {} ({error}). Read the diagnostic output above.",
+                        path.display()
+                    ),
+                };
+                format!("{error}\n{detail}")
+            })
     }
 
     /// Claim the operator AS the identity the gateway is about to use, on EVERY database.
@@ -993,13 +1080,15 @@ impl DevManager {
                     // (core #542). "Stopped" must mean gone, not signalled.
                     let host = component.health_host(&self.bind);
                     let deadline = Instant::now() + self.shutdown_timeout;
-                    while (inspector.identity(pid).is_some()
+                    let running =
+                        || !inspector.reap_exited(pid) && inspector.identity(pid).is_some();
+                    while (running()
                         || inspector.serving(&host, component.health_port(&self.project)))
                         && Instant::now() < deadline
                     {
                         sleep(Duration::from_millis(100));
                     }
-                    if inspector.identity(pid).is_some() {
+                    if running() {
                         failure.get_or_insert(Error::Process(format!(
                             "{} (PID {pid}) still runs {} s after the signal to stop. Run `{}` \
                              again to wait for it.",
