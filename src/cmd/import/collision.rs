@@ -96,7 +96,7 @@ impl<'a> Rollout<'a> {
     }
 
     fn has_players(&self) -> Result<bool> {
-        // Module init seeds Tester. Once played, even this Character requires manual review.
+        // An older Module seeds Tester. Once played, even this Character requires manual review.
         let counts = self.query::<(u64,)>(
             "SELECT COUNT(*) AS n FROM game_character WHERE guid <> 1 OR name <> 'Tester' \
              OR first_login = false OR online = true OR played_total_secs <> 0",

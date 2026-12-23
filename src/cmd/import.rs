@@ -533,24 +533,25 @@ pub fn run_world(
             total,
             &format!("re-arming runtime schedules on {database}"),
         );
-        let mut reducers = vec!["debug_repair_after_publish"];
-        if destination.profile.includes_eastern_corridors() {
-            reducers.push("restore_taxi_fixture");
-        }
-        for reducer in reducers {
-            call_as_operator(project, runner, http, &credential, database, reducer, &[]).map_err(
-                |e| {
-                    stage_failure(
-                        &format!("{reducer} for {database} ({profile})"),
-                        &format!(
-                            "Check the Realm with `{}` and use the Operator that started it.",
-                            project.status_command()
-                        ),
-                        e,
-                    )
-                },
-            )?;
-        }
+        call_as_operator(
+            project,
+            runner,
+            http,
+            &credential,
+            database,
+            "debug_repair_after_publish",
+            &[],
+        )
+        .map_err(|e| {
+            stage_failure(
+                &format!("debug_repair_after_publish for {database} ({profile})"),
+                &format!(
+                    "Check the Realm with `{}` and use the Operator that started it.",
+                    project.status_command()
+                ),
+                e,
+            )
+        })?;
 
         // ---- the FLOOR_* assertions ------------------------------------------------------------
         stage(
@@ -1839,21 +1840,6 @@ fn service_coverage(
     (providing as i64, line)
 }
 
-fn verify_taxi_fixture(a: &mut Assertions<'_>) -> Result<()> {
-    for (label, floor, query) in [
-        ("reserved taxi source storage/wire node", 1, "SELECT id FROM game_taxi_node WHERE id=5090100 AND client_node_id=255 AND map_id=0"),
-        ("reserved taxi destination storage/wire node", 1, "SELECT id FROM game_taxi_node WHERE id=5090101 AND client_node_id=256 AND map_id=0"),
-        ("reserved directed taxi route", 1, "SELECT id FROM game_taxi_path WHERE id=5090102 AND source_node_id=5090100 AND destination_node_id=5090101 AND fare=25"),
-        ("reserved ordered taxi geometry", 3, "SELECT id FROM game_taxi_path_node WHERE path_id=5090102 AND map_id=0"),
-        ("reserved flight-master template", 1, "SELECT entry FROM game_creature_template WHERE entry=51006 AND npc_flags=9"),
-        ("reserved flight-master spawn", 1, "SELECT guid FROM game_creature_spawn WHERE guid=17379391817761423361 AND entry=51006 AND map_id=0"),
-        ("reserved live flight-master entity", 1, "SELECT guid FROM game_world_entity WHERE guid=17379391817761423361 AND entry=51006 AND map_id=0"),
-    ] {
-        a.minimum(label, a.count(query, RowMatch::Numeric)?, floor);
-    }
-    Ok(())
-}
-
 fn verify_alliance_creation_data(a: &mut Assertions<'_>) -> Result<()> {
     for (key, label, query) in [
         (
@@ -2189,9 +2175,6 @@ fn assert_floors(
     };
     println!("   assertions ({} → {database}):", profile.name());
 
-    if profile.includes_eastern_corridors() {
-        verify_taxi_fixture(&mut a)?;
-    }
     verify_alliance_creation_data(&mut a)?;
     verify_profile_corridors(&mut a, profile)?;
 
