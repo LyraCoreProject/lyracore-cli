@@ -13,7 +13,6 @@ USAGE:
                            your own 1.12.1 client before play
   lyracore dev check       check imported content on every playable Shard
   lyracore dev watch       rebuild and reload Module source in a local Native Host
-  lyracore editor          build and run the pinned Meld World Editor
   lyracore dev status      report the running processes and published Shards
   lyracore dev down        stop the local Realm
 

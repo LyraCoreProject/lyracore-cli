@@ -482,7 +482,7 @@ mod tests {
             .unwrap_err()
             .to_string();
 
-        assert!(error.contains("run `lyracore start` first"), "{error}");
+        assert!(error.contains("Run `lyracore start` first"), "{error}");
         assert!(!error.contains("dev up"), "{error}");
         assert!(stack.calls().is_empty());
     }
