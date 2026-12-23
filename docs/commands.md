@@ -1079,6 +1079,10 @@ an imported world, which takes the Host up to a minute on a cold disk. `start` a
 that, say every ten seconds how long it has taken, and give up after 300 seconds without stopping
 the Host. If the Host process exits, they fail at once and show the end of its log.
 
+`stop` and `dev down` succeed only if the Host confirmed that it saved every Character. The Host has
+10 seconds for that. If it did not, the command fails and says so: at the next start a Character can
+be back at its last save. They also fail if the Host still runs after 15 seconds.
+
 Publishing and Operator calls use the same retained identity.
 The CLI reuses the retained native credential first, then a SpacetimeDB login if available, or
 mints a local identity. It writes the credential

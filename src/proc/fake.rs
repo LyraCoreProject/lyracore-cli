@@ -35,6 +35,7 @@ struct Inner {
     listeners: HashMap<u32, Vec<String>>,
     next_pid: u32,
     missing_world_challenge: bool,
+    ignores_signals: bool,
     failures: HashMap<String, String>,
     failure_cures: Vec<(String, String)>,
     /// Canned stdout, keyed by a substring of the rendered command. Overrides the defaults below.
@@ -73,6 +74,12 @@ impl FakeStack {
 
     pub fn without_world_challenge(self) -> Self {
         self.0.lock().unwrap().missing_world_challenge = true;
+        self
+    }
+
+    /// Processes that outlive the signal to stop.
+    pub fn ignoring_signals(self) -> Self {
+        self.0.lock().unwrap().ignores_signals = true;
         self
     }
 
@@ -544,6 +551,9 @@ impl ProcessRunner for FakeProcessRunner {
     fn terminate(&self, pid: u32) -> Result<()> {
         self.record(Call::Terminate(pid), "kill")?;
         let mut inner = self.0.lock().unwrap();
+        if inner.ignores_signals {
+            return Ok(());
+        }
         inner.processes.remove(&pid);
         inner.shim_reads.remove(&pid);
         inner.shim_pending_endpoint.remove(&pid);
