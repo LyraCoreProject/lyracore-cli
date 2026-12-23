@@ -1,6 +1,6 @@
 use super::*;
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -148,7 +148,49 @@ fn is_opening(error: &Error) -> bool {
     message.contains("unable to lock database") || message.contains("request timed out")
 }
 
+/// A planned stop logs the signal before removing `unsaved`. Both records must agree.
+fn logged_native_stop(log: &Path, start: u64) -> std::io::Result<bool> {
+    let mut log = BufReader::new(fs::File::open(log)?);
+    log.seek(SeekFrom::Start(start))?;
+    for line in log.lines() {
+        let line = line?;
+        if line.contains("SIGTERM: stopping every Shard within ")
+            || line.contains("SIGINT: stopping every Shard within ")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl DevManager {
+    pub(super) fn previous_native_stop(&self) -> Result<()> {
+        let log = self.project.log_file(Component::Spacetime);
+        match self
+            .project
+            .state_dir
+            .join("native-data/unsaved")
+            .try_exists()
+        {
+            Ok(true) => Err(Error::Process(format!(
+                "the Native Host is gone and did not confirm that it saved every Character. See {}",
+                log.display()
+            ))),
+            Ok(false)
+                if self
+                    .state
+                    .native_log_start
+                    .is_some_and(|start| logged_native_stop(&log, start).unwrap_or(false)) =>
+            {
+                Ok(())
+            }
+            _ => Err(Error::Process(format!(
+                "the Native Host is gone without a record of a clean stop. See {}",
+                log.display()
+            ))),
+        }
+    }
+
     /// Returns a credential when watch must initialize the Realm after its first publish.
     pub(super) fn up_native(
         &mut self,
@@ -291,6 +333,14 @@ impl DevManager {
             } else {
                 command = command.env_remove("LYRACORE_NATIVE_DEV");
             }
+            let log = self.project.log_file(Component::Spacetime);
+            self.state.native_log_start = match fs::metadata(log) {
+                Ok(metadata) => Some(metadata.len()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(0),
+                Err(_) => None,
+            };
+            // Persist the boundary even if the Host exits before we can record its identity.
+            self.state.save(&self.project.state_file())?;
             let record = self.spawn_recorded(Component::Spacetime, &command, runner, inspector)?;
             self.state.spacetime = Some(record);
             self.state.save(&self.project.state_file())?;
@@ -1054,12 +1104,83 @@ mod tests {
         let data = dev.project.state_dir.join("native-data");
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(data.join("unsaved"), "").unwrap();
+        let log = dev.project.log_file(Component::Spacetime);
         let mut down = || dev.down(&stack.runner(), &stack.inspector(), false);
         let error = down().unwrap_err().to_string();
         assert!(error.contains("last save"), "{error}");
-        // The Host is gone all the same.
-        down().unwrap();
+        let error = down().unwrap_err();
+        assert_eq!(error.exit_code(), crate::error::EXIT_FAILURE);
+        assert!(error.to_string().contains(log.to_str().unwrap()), "{error}");
         assert_eq!(stack.terminated().len(), 1);
+    }
+
+    const PLANNED_STOP: &str = "INFO SIGTERM: stopping every Shard within 10s\n";
+
+    #[test]
+    fn an_already_stopped_native_host_with_a_clean_stop_record_succeeds() {
+        let tmp = TempDir::new().unwrap();
+        let dev = started(&tmp, &FakeStack::new());
+        fs::write(dev.project.log_file(Component::Spacetime), PLANNED_STOP).unwrap();
+
+        // A fresh inspector no longer finds the PID recorded at startup.
+        let stack = FakeStack::new();
+        for _ in 0..2 {
+            let mut dev = DevManager::new(project(&tmp)).unwrap();
+            dev.down(&stack.runner(), &stack.inspector(), false)
+                .unwrap();
+            assert!(dev.state.spacetime.is_none());
+        }
+        assert!(stack.terminated().is_empty());
+    }
+
+    #[test]
+    fn a_native_host_gone_without_a_clean_stop_fails_even_with_an_older_stop_in_the_log() {
+        let tmp = TempDir::new().unwrap();
+        let layout = project(&tmp);
+        fs::create_dir_all(&layout.logs_dir).unwrap();
+        let log = layout.log_file(Component::Spacetime);
+        fs::write(&log, PLANNED_STOP).unwrap();
+        started(&tmp, &FakeStack::new());
+        let stack = FakeStack::new();
+        for _ in 0..2 {
+            let mut dev = DevManager::new(project(&tmp)).unwrap();
+            let error = dev
+                .down(&stack.runner(), &stack.inspector(), false)
+                .unwrap_err();
+            assert_eq!(error.exit_code(), crate::error::EXIT_FAILURE);
+            let error = error.to_string();
+            assert!(
+                error.contains("without a record of a clean stop"),
+                "{error}"
+            );
+            assert!(error.contains(log.to_str().unwrap()), "{error}");
+            assert!(dev.state.spacetime.is_none());
+        }
+        assert!(stack.terminated().is_empty());
+    }
+
+    #[test]
+    fn an_unsaved_marker_overrides_the_planned_stop_log_for_a_dead_host() {
+        let tmp = TempDir::new().unwrap();
+        let mut dev = started(&tmp, &FakeStack::new());
+        let log = dev.project.log_file(Component::Spacetime);
+        fs::write(&log, PLANNED_STOP).unwrap();
+        let data = dev.project.state_dir.join("native-data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("unsaved"), "").unwrap();
+
+        let stack = FakeStack::new();
+        let error = dev
+            .down(&stack.runner(), &stack.inspector(), false)
+            .unwrap_err();
+        assert_eq!(error.exit_code(), crate::error::EXIT_FAILURE);
+        let error = error.to_string();
+        assert!(
+            error.contains("did not confirm that it saved every Character"),
+            "{error}"
+        );
+        assert!(error.contains(log.to_str().unwrap()), "{error}");
+        assert!(stack.terminated().is_empty());
     }
 
     #[test]
