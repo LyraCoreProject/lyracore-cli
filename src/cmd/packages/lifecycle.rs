@@ -83,7 +83,7 @@ pub struct Realm<'a> {
 }
 
 /// Move an enabled Package out of `packages/`, so the build stops seeing it. Package Teardown runs
-/// on every Shard first when the recorded dev stack is up.
+/// on every Shard first for compiled Packages when a stack is recorded.
 pub fn disable(project: &ProjectLayout, realm: &Realm, name: &str, yes: bool) -> Result<()> {
     let name = PackageName::parse(name)?;
     let package = find(project, &name)?;
@@ -96,8 +96,15 @@ pub fn disable(project: &ProjectLayout, realm: &Realm, name: &str, yes: bool) ->
     }
 
     let review = TrustReview::scan(&project.root, &package.dir)?;
-    let state = RuntimeState::load(&project.state_file())?;
-    if state.record(Component::Spacetime).is_some() {
+    let compiled = project.release().map_or_else(
+        || package.dir.join("src/mod.rs").is_file(),
+        |release| release.compiles_in(name.as_str()),
+    );
+    if compiled
+        && RuntimeState::load(&project.state_file())?
+            .record(Component::Spacetime)
+            .is_some()
+    {
         let shards = super::recorded_databases(project)?;
         println!();
         print!("{}", teardown_notice(&name, &shards));
@@ -111,7 +118,7 @@ pub fn disable(project: &ProjectLayout, realm: &Realm, name: &str, yes: bool) ->
             yes,
         )?;
         teardown(project, realm, &name, &shards)?;
-    } else if !review.tables.is_empty() {
+    } else if compiled && !review.tables.is_empty() {
         // No recorded stack to tear down on. The tables are reported before the move, because a
         // publish that would remove them refuses while they hold rows.
         println!();
@@ -133,9 +140,14 @@ pub fn disable(project: &ProjectLayout, realm: &Realm, name: &str, yes: bool) ->
     );
     println!();
     println!(
-        "re-enable the source with `lyracore packages enable {}`. This does not restore data deleted by Package Teardown.",
+        "re-enable the source with `lyracore packages enable {}`.",
         name.as_str()
     );
+    if compiled {
+        println!("Re-enabling does not restore data deleted by Package Teardown.");
+    } else {
+        println!("Disabling only moves the Package folder. Data and scripts already applied to the Realm remain in place.");
+    }
     Ok(())
 }
 
@@ -489,6 +501,32 @@ pub(crate) mod tests {
             assert!(call.contains(&format!("/database/{shard}/")), "{call}");
         }
         assert!(project.packages_disabled_dir().join("greeter").is_dir());
+    }
+
+    #[test]
+    fn disabling_a_data_package_with_a_running_stack_only_moves_the_folder() {
+        let tmp = TempDir::new().unwrap();
+        let project = checkout(&tmp);
+        let data = project.packages_dir().join("greeter/data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("sample.json"), "{}").unwrap();
+        with_stack(&project);
+        let stack = FakeStack::new();
+        let http = FakeHttp::failing("data-only disable must not reach the Realm");
+        let realm = Realm {
+            runner: &stack.runner(),
+            http: &http,
+            prompt: &Answer("no"),
+        };
+
+        disable(&project, &realm, "greeter", false).unwrap();
+
+        assert!(http.requests().is_empty());
+        assert!(!data.exists());
+        assert!(project
+            .packages_disabled_dir()
+            .join("greeter/data/sample.json")
+            .is_file());
     }
 
     #[test]

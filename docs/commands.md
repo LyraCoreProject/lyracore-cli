@@ -444,7 +444,7 @@ Name collisions fail before anything moves, on the Rust identifier rather than t
 disabled `foo_bar` cannot be enabled next to an enabled `foo-bar`, because both fold onto
 `pkg_foo_bar`.
 
-**`disable` runs Package Teardown before it moves anything.** Disabling takes the Package's tables
+**`disable` runs Package Teardown for compiled Packages before it moves them.** Disabling takes the Package's tables
 out of the schema, so the next publish removes them. SpacetimeDB refuses to remove a table that
 still holds rows, and `lyracore publish` never passes the destructive wipe flag, so that publish
 stops. Teardown prevents this. When the recorded dev stack is up, `disable` calls
@@ -461,6 +461,9 @@ moves. The usual Refusal is a Package Character that is crossing
 between Shards. Re-run `disable` when the crossing settles. When the stack is down, `disable` moves
 the folder without a teardown and reports the Package's tables. The next publish then stops if
 those tables hold rows; enable the Package, start the stack, and disable it again.
+
+For a Package without compiled Rust, `disable` moves the folder without calling Package
+Teardown. Data, Package Config, and Runtime Scripts already applied to the Realm remain in place.
 
 The off path for a Package on a running Realm:
 
