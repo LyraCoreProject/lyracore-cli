@@ -121,6 +121,7 @@ pub struct DevManager {
     /// ever end at the deadline — does not spend ten real seconds proving it.
     verify_timeout: Duration,
     native_timeout: Duration,
+    shutdown_timeout: Duration,
     /// Byte length of the gateway log at the moment THIS run spawned the gateway. The log is
     /// opened append (`spawn_logged`), so it accumulates runs; verifying against the whole file
     /// let a PREVIOUS run's connect lines pass a collapsed gateway, and a previous run's
@@ -158,6 +159,7 @@ impl DevManager {
             topology,
             verify_timeout: TOPOLOGY_VERIFY_TIMEOUT,
             native_timeout: NATIVE_STARTUP_TIMEOUT,
+            shutdown_timeout: SHUTDOWN_TIMEOUT,
             gateway_log_start: 0,
         }
     }
@@ -950,7 +952,7 @@ impl DevManager {
         forget: bool,
     ) -> Result<()> {
         // Gateway first: it holds connections to the database.
-        let mut refusal = None;
+        let mut failure = None;
         for component in [Component::Gateway, Component::Spacetime] {
             let record = self.state.record(component);
             let live = record.and_then(|r| inspector.identity(r.pid));
@@ -972,7 +974,7 @@ impl DevManager {
                     // classify the dying node External, "reuse" it — and publish against a corpse
                     // (core #542). "Stopped" must mean gone, not signalled.
                     let host = component.health_host(&self.bind);
-                    let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+                    let deadline = Instant::now() + self.shutdown_timeout;
                     while (inspector.identity(pid).is_some()
                         || inspector.serving(&host, component.health_port(&self.project)))
                         && Instant::now() < deadline
@@ -980,14 +982,29 @@ impl DevManager {
                         sleep(Duration::from_millis(100));
                     }
                     if inspector.identity(pid).is_some() {
-                        println!(
-                            "  {} (PID {pid}) is taking longer than {}s to exit — it was \
-                             signalled and will finish on its own; wait for it before `dev up`.",
+                        failure.get_or_insert(Error::Process(format!(
+                            "{} (PID {pid}) still runs {} s after the signal to stop. Run `{}` \
+                             again to wait for it.",
                             component.as_str(),
-                            SHUTDOWN_TIMEOUT.as_secs()
-                        );
+                            self.shutdown_timeout.as_secs(),
+                            self.project.stop_command()
+                        )));
+                        continue;
                     }
                     self.state.set(component, None);
+                    // The Native Host has this file while it runs, and removes it once every
+                    // Character is saved. One from before the file leaves none.
+                    if self.state.native_runtime
+                        && self.project.state_dir.join("native-data/unsaved").exists()
+                    {
+                        failure.get_or_insert(Error::Process(format!(
+                            "the Realm stopped, but the Native Host did not confirm that it saved \
+                             every Character. At the next start a Character can be back at its last \
+                             save, up to a minute and a half earlier: its position, health and \
+                             power. Items, money and quests are kept. The reason can be in {}",
+                            self.project.log_file(component).display()
+                        )));
+                    }
                 }
                 StopAction::Refuse {
                     pid,
@@ -1001,7 +1018,7 @@ impl DevManager {
                         );
                         self.state.set(component, None);
                     } else {
-                        refusal.get_or_insert(Error::ForeignProcess {
+                        failure.get_or_insert(Error::ForeignProcess {
                             component: component.as_str(),
                             pid,
                             expected,
@@ -1019,7 +1036,7 @@ impl DevManager {
             self.bind = ClientBind::Loopback;
         }
         self.state.save(&self.project.state_file())?;
-        match refusal {
+        match failure {
             Some(error) => Err(error),
             None => {
                 println!("✓ the Realm stopped.");
