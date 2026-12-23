@@ -84,12 +84,15 @@ pub fn run_with_port(folder: &Path, release: Option<&Release>, http_port: u16) -
         release.manifest.version,
         folder.display()
     );
-    println!("Next:");
-    println!("  cd {}", folder.display());
-    println!("  lyracore start");
-    println!("  lyracore account create NAME");
-    println!("  lyracore import");
+    println!("{}", next_steps(&folder));
     Ok(folder)
+}
+
+fn next_steps(folder: &Path) -> String {
+    format!(
+        "Next:\n  cd {}\n  lyracore start\n  lyracore import --client-data /path/to/WoW-1.12.1/Data\n  lyracore import check\n  lyracore account create admin",
+        super::packages::shell_quote(folder)
+    )
 }
 
 /// Refuse a project folder another Release made. The alpha has no update command: a new Release
@@ -114,6 +117,21 @@ mod tests {
     use crate::release::tests::{manifest, release};
     use crate::release::Manifest;
     use tempfile::TempDir;
+
+    #[test]
+    fn init_prints_the_release_quickstart_steps_in_order() {
+        let output = next_steps(Path::new("my realm"));
+        assert_eq!(
+            output.lines().skip(1).collect::<Vec<_>>(),
+            [
+                "  cd 'my realm'",
+                "  lyracore start",
+                "  lyracore import --client-data /path/to/WoW-1.12.1/Data",
+                "  lyracore import check",
+                "  lyracore account create admin",
+            ]
+        );
+    }
 
     #[test]
     fn init_makes_a_folder_that_holds_only_what_a_checkout_ignores() {

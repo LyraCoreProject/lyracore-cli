@@ -12,6 +12,56 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+#[cfg(all(test, unix))]
+mod schema_diagnostics;
+
+const SCHEMA_EXTRACT_SOURCE: &str = "crates/cli/src/schema_extract.rs";
+const SCHEMA_READ_LIMIT: &str = "        let keep = n.min(limit - kept.len());\n        kept.extend_from_slice(&chunk[..keep]);\n        truncated |= keep < n;";
+const SCHEMA_FAILURE: &str = "\"Local module schema inspection failed{}\",\n                        inspector_diagnostics(&diagnostics)";
+
+/// Keep the bundled CLI's existing extractor supervision and give its error the child status.
+fn patch_schema_diagnostics(checkout: &Path) -> Result<()> {
+    let path = checkout.join(SCHEMA_EXTRACT_SOURCE);
+    let source = std::fs::read_to_string(&path)?;
+    let diagnostics = include_str!("build/schema_diagnostics.rs");
+    let module = format!("\nmod lyracore_diagnostics {{\n{diagnostics}\n}}\n");
+    if source.ends_with(&module) {
+        return Ok(());
+    }
+
+    let old_diagnostics = source.find("/// The inspector's stderr as an error message suffix");
+    let inspect = source.find("/// Inspect exactly the artifact bytes");
+    let (Some(old_diagnostics), Some(inspect)) = (old_diagnostics, inspect) else {
+        return Err(schema_patch_error(&path));
+    };
+    if old_diagnostics >= inspect
+        || source[..old_diagnostics].matches(SCHEMA_READ_LIMIT).count() != 1
+        || source[inspect..].matches(SCHEMA_FAILURE).count() != 1
+    {
+        return Err(schema_patch_error(&path));
+    }
+    let patched = source[..old_diagnostics]
+        .replace("Reads to EOF, keeping at most", "Reads to EOF, retaining the last")
+        .replace(
+            SCHEMA_READ_LIMIT,
+            "        truncated |= lyracore_diagnostics::retain_tail(&mut kept, &chunk[..n], limit);",
+        )
+        + &source[inspect..].replace(
+            SCHEMA_FAILURE,
+            "\"{}\", lyracore_diagnostics::failure(status, &diagnostics.0, diagnostics.1)",
+        )
+        + &module;
+    std::fs::write(path, patched)?;
+    Ok(())
+}
+
+fn schema_patch_error(path: &Path) -> Error {
+    Error::Process(format!(
+        "cannot patch schema helper diagnostics in {}. The bundled SpacetimeDB source changed.",
+        path.display()
+    ))
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct BuildOptions {
     pub version: Option<String>,
@@ -148,6 +198,7 @@ pub fn run(
     let checkout = project.host_checkout();
     // Both builds write to the checkout's own target folder, where the copies below read them.
     runner.run_streaming(&prepare_host_command(project, &checkout, true))?;
+    patch_schema_diagnostics(&checkout)?;
     runner.run_streaming(
         &CommandSpec::new("cargo")
             .env_remove("CARGO_TARGET_DIR")
@@ -582,6 +633,14 @@ mod tests {
             write(&host.join("target/release").join(binary), binary);
         }
         write(&host.join("LICENSE.txt"), "Business Source License 1.1");
+        write(
+            &host.join(SCHEMA_EXTRACT_SOURCE),
+            &format!(
+                "// Reads to EOF, keeping at most\nasync fn read_bounded(\n{SCHEMA_READ_LIMIT}\n\
+                 /// The inspector's stderr as an error message suffix\n\
+                 /// Inspect exactly the artifact bytes\n{SCHEMA_FAILURE}\n"
+            ),
+        );
         for version in ["0.1.0-alpha.1", "custom-01234567"] {
             write(
                 &root.join(format!(
@@ -632,6 +691,14 @@ mod tests {
         let stack = stack(&project);
 
         let tarball = build(&project, &stack).unwrap();
+
+        let checkout = project.host_checkout();
+        let source = checkout.join(SCHEMA_EXTRACT_SOURCE);
+        let patched = std::fs::read_to_string(&source).unwrap();
+        assert!(patched.contains("lyracore_diagnostics::failure(status"));
+        assert!(!patched.contains("inspector_diagnostics(&diagnostics)"));
+        patch_schema_diagnostics(&checkout).unwrap();
+        assert_eq!(std::fs::read_to_string(source).unwrap(), patched);
 
         let name = format!("lyracore-0.1.0-alpha.1-{}", platform());
         let out = project.root.join("target/lyracore-release");
