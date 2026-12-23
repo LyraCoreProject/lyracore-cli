@@ -148,6 +148,13 @@ pub(crate) fn prepare_host_command(
     }
 }
 
+/// Whether the Host answers so because the start of the Module holds the database. A request that
+/// opens the database itself gets no answer until that is done.
+fn is_opening(error: &Error) -> bool {
+    let message = error.to_string();
+    message.contains("unable to lock database") || message.contains("request timed out")
+}
+
 impl DevManager {
     /// Returns a credential when watch must initialize the Realm after its first publish.
     pub(super) fn up_native(
@@ -285,6 +292,7 @@ impl DevManager {
             self.state.spacetime = Some(record);
             self.state.save(&self.project.state_file())?;
         }
+        let started = Instant::now();
         self.wait_for_port(Component::Spacetime, inspector)?;
         self.state.save(&self.project.state_file())?;
         let credential = match self.project.release() {
@@ -302,12 +310,55 @@ impl DevManager {
         };
         // Native Core connections and operator calls must use the Module publisher's identity.
         let credential = crate::token::retain_native_owner(&self.project, credential)?;
+        self.wait_for_database(inspector, http, &credential, started)?;
         if mode == NativeMode::HotReload {
             return Ok(Some(credential));
         }
         self.publish(runner)?;
         self.initialize_native(runner, inspector, http, &credential)?;
         Ok(None)
+    }
+
+    /// Waits until the Host has opened the database. The Host answers HTTP before that, but the start
+    /// of the Module holds the database until every Creature stands, and a publish or a call gives up
+    /// after ten seconds. Once the database is open, nothing but a publish holds it.
+    fn wait_for_database(
+        &self,
+        inspector: &dyn ProcessInspector,
+        http: &dyn HttpClient,
+        credential: &Credential,
+        started: Instant,
+    ) -> Result<()> {
+        let url = format!(
+            "{}/v1/database/{}/sql",
+            self.project.stdb_uri(),
+            ProjectLayout::DATABASE
+        );
+        let mut progress = Progress::new(started);
+        loop {
+            let answer = http.post_json(
+                &url,
+                Some(credential.token()),
+                "SELECT table_id FROM st_table WHERE table_id = 1",
+            );
+            self.still_running(Component::Spacetime, inspector)?;
+            // Every other refusal is for the publish: it creates a database that does not exist, and
+            // repairs one whose Module could not start.
+            if !answer.is_err_and(|error| is_opening(&error)) {
+                return Ok(());
+            }
+            if started.elapsed() >= self.native_timeout {
+                return Err(Error::Process(format!(
+                    "the Realm is still starting after {} s. The Native Host keeps running; \
+                     follow it in {}, then run `{}` again",
+                    self.native_timeout.as_secs(),
+                    self.project.log_file(Component::Spacetime).display(),
+                    self.project.start_command()
+                )));
+            }
+            progress.tell("the Realm is starting");
+            sleep(Duration::from_millis(200));
+        }
     }
 
     pub(super) fn initialize_native(
@@ -334,32 +385,36 @@ impl DevManager {
         }
         self.provision_realm(runner, http, credential)?;
         // The game listeners can come up after the HTTP listener and the publish.
-        let deadline = Instant::now() + self.native_timeout;
+        let started = Instant::now();
+        let mut progress = Progress::new(started);
         while !inspector.world_ready(&self.bind.host(), ProjectLayout::WORLD_PORT) {
-            if Instant::now() < deadline
-                && self.status_for(Component::Spacetime, inspector) == ComponentStatus::Healthy
-            {
-                sleep(Duration::from_millis(200));
-                continue;
+            self.still_running(Component::Spacetime, inspector)?;
+            if started.elapsed() >= self.native_timeout {
+                return Err(Error::Process(format!(
+                    "the Native Host did not return a world authentication challenge; check the Module's Operator identity and {}",
+                    self.project.log_file(Component::Spacetime).display()
+                )));
             }
-            return Err(Error::Process(format!(
-                "the Native Host did not return a world authentication challenge; check the Module's Operator identity and {}",
-                self.project.log_file(Component::Spacetime).display()
-            )));
+            progress.tell("the game ports are opening");
+            sleep(Duration::from_millis(200));
         }
         println!(
             "Native Realm is ready on {}. State: {}",
             self.bind.host(),
             self.project.state_dir.join("native-data").display()
         );
+        let imported = import::world_was_imported(&self.project);
         match self.project.release() {
             Some(release) => {
                 println!(
                     "The Module runs with debug reducers on ({}), as in every alpha Release.",
                     release.manifest.module_features.join(", ")
                 );
-                println!("Before play, run `lyracore import`.");
+                if !imported {
+                    println!("Before play, run `lyracore import`.");
+                }
             }
+            None if imported => {}
             None => println!("Before play, run `lyracore import`, then `lyracore dev check`."),
         }
         Ok(())
@@ -937,6 +992,124 @@ mod tests {
         dev.down(&stack.runner(), &stack.inspector(), false)
             .unwrap();
         assert_eq!(stack.terminated().len(), 1);
+    }
+
+    const OPENING: &str = "http://127.0.0.1:3000/v1/database/lyracore/sql answered HTTP 500 Internal Server Error: error starting database: unable to lock database c200 for initialization";
+
+    /// A Host whose database gives these answers before it opens.
+    struct OpeningHost {
+        stack: FakeStack,
+        answers: std::sync::Mutex<Vec<&'static str>>,
+        dies: bool,
+        http: FakeHttp,
+    }
+
+    impl OpeningHost {
+        fn new(answers: &[&'static str]) -> Self {
+            Self {
+                stack: FakeStack::new(),
+                answers: std::sync::Mutex::new(answers.to_vec()),
+                dies: false,
+                http: FakeHttp::new(),
+            }
+        }
+
+        fn up(&self, dev: &mut DevManager) -> Result<()> {
+            dev.up(
+                &self.stack.runner(),
+                &self.stack.inspector(),
+                self,
+                ClientBind::Loopback,
+                Topology::Single,
+            )
+        }
+
+        fn published(&self) -> bool {
+            self.stack
+                .rendered()
+                .iter()
+                .any(|call| call.contains(" publish "))
+        }
+    }
+
+    impl HttpClient for OpeningHost {
+        fn publish_module(&self, url: &str, bearer: &str, wasm: &[u8]) -> Result<()> {
+            self.http.publish_module(url, bearer, wasm)
+        }
+
+        fn post_json(&self, url: &str, bearer: Option<&str>, body: &str) -> Result<String> {
+            if url.ends_with("/sql") {
+                assert!(
+                    !self.published(),
+                    "asked for the database after the publish"
+                );
+                if self.dies {
+                    // The first process of a `FakeStack`.
+                    self.stack.runner().terminate(4001)?;
+                }
+                if let Some(answer) = self.answers.lock().unwrap().pop() {
+                    return Err(Error::Http(answer.into()));
+                }
+            } else if url.contains("/call/") {
+                assert!(
+                    self.answers.lock().unwrap().is_empty(),
+                    "{url} came too early"
+                );
+            }
+            self.http.post_json(url, bearer, body)
+        }
+    }
+
+    #[test]
+    fn a_start_waits_for_a_database_that_is_still_opening() {
+        let tmp = TempDir::new().unwrap();
+        let mut dev = DevManager::new(project(&tmp)).unwrap();
+        let host = OpeningHost::new(&[
+            OPENING,
+            "cannot complete request to http://127.0.0.1:3000/v1/database/lyracore/sql: request timed out",
+            OPENING,
+        ]);
+        host.up(&mut dev).unwrap();
+        assert!(host.answers.lock().unwrap().is_empty());
+        assert!(host.published());
+    }
+
+    #[test]
+    fn a_database_that_does_not_exist_or_could_not_start_is_published_at_once() {
+        for answer in [
+            "http://127.0.0.1:3000/v1/database/lyracore/sql answered HTTP 404: `lyracore` not found",
+            "http://127.0.0.1:3000/v1/database/lyracore/sql answered HTTP 500: no such module",
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let mut dev = DevManager::new(project(&tmp)).unwrap();
+            let host = OpeningHost::new(&[answer]);
+            host.up(&mut dev).unwrap();
+            assert!(host.published());
+        }
+    }
+
+    #[test]
+    fn a_host_that_dies_while_its_database_opens_fails_the_start_at_once() {
+        let tmp = TempDir::new().unwrap();
+        let mut dev = DevManager::new(project(&tmp)).unwrap();
+        let mut host = OpeningHost::new(&[OPENING, OPENING]);
+        host.dies = true;
+        let error = host.up(&mut dev).unwrap_err().to_string();
+        assert!(error.contains("exited during startup"), "{error}");
+        assert_eq!(host.answers.lock().unwrap().len(), 1);
+        assert!(!host.published());
+    }
+
+    #[test]
+    fn a_start_that_outlasts_its_deadline_says_so_in_plain_words() {
+        let tmp = TempDir::new().unwrap();
+        let mut dev = DevManager::new(project(&tmp)).unwrap();
+        dev.native_timeout = Duration::from_millis(50);
+        let host = OpeningHost::new(&[OPENING; 10]);
+        let error = host.up(&mut dev).unwrap_err().to_string();
+        assert!(error.contains("still starting"), "{error}");
+        assert!(!error.contains("unable to lock"), "{error}");
+        assert!(!host.published());
     }
 
     #[test]
