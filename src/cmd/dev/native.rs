@@ -994,6 +994,51 @@ mod tests {
         assert_eq!(stack.terminated().len(), 1);
     }
 
+    fn started(tmp: &TempDir, stack: &FakeStack) -> DevManager {
+        let mut dev = DevManager::new(project(tmp)).unwrap();
+        dev.up(
+            &stack.runner(),
+            &stack.inspector(),
+            &FakeHttp::new(),
+            ClientBind::Loopback,
+            Topology::Single,
+        )
+        .unwrap();
+        dev
+    }
+
+    #[test]
+    fn a_stop_after_which_characters_can_return_to_their_last_save_fails() {
+        let tmp = TempDir::new().unwrap();
+        let stack = FakeStack::new();
+        let mut dev = started(&tmp, &stack);
+        let data = dev.project.state_dir.join("native-data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("unsaved"), "").unwrap();
+        let mut down = || dev.down(&stack.runner(), &stack.inspector(), false);
+        let error = down().unwrap_err().to_string();
+        assert!(error.contains("last save"), "{error}");
+        // The Host is gone all the same.
+        down().unwrap();
+        assert_eq!(stack.terminated().len(), 1);
+    }
+
+    #[test]
+    fn a_stop_that_the_host_outlives_fails_and_can_be_repeated() {
+        let tmp = TempDir::new().unwrap();
+        let stack = FakeStack::new().ignoring_signals();
+        let mut dev = started(&tmp, &stack);
+        dev.shutdown_timeout = Duration::from_millis(1);
+        for signals in 1..=2 {
+            let error = dev
+                .down(&stack.runner(), &stack.inspector(), false)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("still runs"), "{error}");
+            assert_eq!(stack.terminated().len(), signals);
+        }
+    }
+
     const OPENING: &str = "http://127.0.0.1:3000/v1/database/lyracore/sql answered HTTP 500 Internal Server Error: error starting database: unable to lock database c200 for initialization";
 
     /// A Host whose database gives these answers before it opens.
