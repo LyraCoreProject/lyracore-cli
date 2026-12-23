@@ -170,7 +170,7 @@ lyracore packages check
 lyracore packages list
 lyracore packages new NAME [--from RUNG]
 lyracore production status --server URI --gateway-log PATH --realm-core DB DATABASE ...
-lyracore update [--reset-mirror]
+lyracore update [--reset-mirror] [--prerelease]
 ```
 <!-- command-reference:end -->
 
@@ -1661,20 +1661,21 @@ It does not fetch or reset the Core checkout.
 ./lyracore update --reset-mirror  # only when replacing rewritten mirror history
 ```
 
-An ordinary update refuses tracked edits, fetches `origin`, and checks for commits in `HEAD`
-that are absent from `origin/main`. Any such commits stop the update, including a clean local
-branch ahead of the remote. Reconcile development branches with Git yourself. Otherwise the
-checkout moves to the fetched revision using `git reset --keep`.
+An ordinary update selects the latest full Release from GitHub without a token. If there is no
+full Release, it selects the newest published prerelease. Use `--prerelease` to include prereleases
+when a full Release exists. If there is no published Release, the command stops.
 
-Some mirror releases replace history rather than advancing it. `--reset-mirror` explicitly
-allows that replacement and first retains the old revision on a local
-`lyracore-backup/<full-commit-sha>` branch. The printed branch can be inspected or switched to
-for recovery. This option still refuses tracked edits and incoming paths that overlap untracked
-or ignored files/directories. Unrelated untracked files are preserved. A failed update leaves
-any recovery branch in place. If the recovery branch already exists, the update refuses to
-overwrite it; rename that branch with Git before retrying.
+The command refuses tracked edits, local commits absent from the target, and branches you made.
+An old installer checkout on `main` tracking `origin/main` can also update. It fetches the tag from
+`origin`, switches to the tagged commit in detached HEAD, and prints both versions and commits.
+Unrelated untracked files are preserved. Incoming paths that overlap untracked or ignored files
+stop the update.
 
-A checkout already at `origin/main` reports that it is current. When the CLI pin changes, the
+For rewritten mirror history, `--reset-mirror` permits replacing a verified origin tag or the
+tracked `origin/main` commit. It first saves the previous revision on a
+`lyracore-backup/<full-commit-sha>` branch. It refuses to overwrite an existing recovery branch.
+
+A detached checkout already at the target reports that it is current. When the CLI pin changes, the
 new revision installs on the next `lyracore` invocation.
 
 Nothing restarts automatically. To rebuild and republish after an update, run:

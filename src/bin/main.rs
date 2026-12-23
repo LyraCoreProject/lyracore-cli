@@ -339,8 +339,15 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
                 EXIT_OK
             })
         }
-        Command::Update { reset_mirror } => {
-            cmd::update::run(&ProjectLayout::discover()?, &runner, reset_mirror).map(|_| EXIT_OK)
-        }
+        Command::Update {
+            reset_mirror,
+            prerelease,
+        } => cmd::update::run(
+            &ProjectLayout::discover()?,
+            &runner,
+            reset_mirror,
+            prerelease,
+        )
+        .map(|_| EXIT_OK),
     }
 }
