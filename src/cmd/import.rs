@@ -620,15 +620,20 @@ pub fn run_world(
     }
 
     println!();
-    println!(
-        "import complete in {}. Every selected World Shard and Instance Pool passed the content checks.", elapsed(started.elapsed())
-    );
     // Geometry and verification can bury the importer's per-Shard summary in hours of output.
     for summary in findings {
         println!("{summary}");
     }
     println!("LyraCore does not distribute the imported data. See the consent notice for its source status.");
+    println!("{}", completion_message(started.elapsed()));
     Ok(())
+}
+
+fn completion_message(duration: Duration) -> String {
+    format!(
+        "World import complete in {}. Every selected World Shard and Instance Pool passed the content checks. The World is ready to use.",
+        elapsed(duration)
+    )
 }
 
 fn run_import_stage(
@@ -1513,14 +1518,7 @@ const CONSUMED_FLOORS: [&str; 71] = [
     "FLOOR_CREATURES_WITH_SKIN",
 ];
 
-/// Trainers with NO offerings BY DESIGN — each has a system that is not the class-spell path, so
-/// they are annotated in the coverage audit rather than reported as dead.
-const KNOWN_EMPTY_TRAINERS: [(u32, &str); 4] = [
-    (2485, "portal trainer (teleports not curated yet)"),
-    (4732, "riding trainer (189 mounts)"),
-    (2879, "pet trainer (188 pet system)"),
-    (15351, "PvP-rank reward vendor (no honor system yet)"),
-];
+const KNOWN_EMPTY: [u32; 4] = [2485, 4732, 2879, 15351];
 
 /// The FLOOR_* minimums, as sourced from the manifest by [`load_floors`].
 struct Floors(BTreeMap<String, i64>);
@@ -1796,73 +1794,49 @@ impl Assertions<'_> {
     }
 }
 
-/// One flagged-NPC service audit: which spawned templates advertise `bit` in npc_flags, and how
-/// many of those actually appear in the provider table. Prints the bash/python audit's line and
-/// returns the covered count for its floor.
-fn audit_service(
+fn service_coverage(
     label: &str,
+    service: &str,
     bit: u32,
     spawned: &BTreeSet<u32>,
     templates: &BTreeMap<u32, (u32, String)>,
     providers: &BTreeSet<u32>,
-) -> i64 {
-    let known_empty: BTreeMap<u32, &str> = KNOWN_EMPTY_TRAINERS.iter().copied().collect();
-    let flagged: BTreeSet<u32> = spawned
-        .iter()
-        .filter(|entry| {
-            templates
-                .get(entry)
-                .is_some_and(|(flags, _)| flags & bit != 0)
-        })
-        .copied()
-        .collect();
-    let providing: Vec<u32> = flagged.intersection(providers).copied().collect();
-    let silent: Vec<u32> = flagged.difference(providers).copied().collect();
-    let dead: Vec<u32> = silent
-        .iter()
-        .filter(|entry| !known_empty.contains_key(entry))
-        .copied()
-        .collect();
-    let known: Vec<u32> = silent
-        .iter()
-        .filter(|entry| known_empty.contains_key(entry))
-        .copied()
-        .collect();
-
-    let mark = if dead.is_empty() { "ok   " } else { "GAP  " };
-    let mut line = format!(
-        "  {mark} {label}: flagged+spawned={} providing={} dead={}",
-        flagged.len(),
-        providing.len(),
-        dead.len()
-    );
-    if !known.is_empty() {
-        let notes: Vec<&str> = known.iter().map(|entry| known_empty[entry]).collect();
-        line.push_str(&format!(
-            " known-empty={} ({})",
-            known.len(),
-            notes.join(", ")
-        ));
-    }
-    if !dead.is_empty() {
-        let names: Vec<String> = dead
-            .iter()
-            .take(12)
-            .map(|entry| {
-                let name = templates
-                    .get(entry)
-                    .map(|(_, name)| name.as_str())
-                    .unwrap_or("?");
-                format!("{name}({entry})")
-            })
-            .collect();
-        line.push_str(&format!(": {}", names.join(", ")));
-        if dead.len() > 12 {
-            line.push_str(" …");
+) -> (i64, String) {
+    let mut providing = 0;
+    let mut known = 0;
+    let mut missing = Vec::new();
+    for entry in spawned {
+        let Some((flags, name)) = templates.get(entry) else {
+            continue;
+        };
+        if flags & bit == 0 {
+            continue;
+        }
+        if providers.contains(entry) {
+            providing += 1;
+        } else if KNOWN_EMPTY.contains(entry) {
+            known += 1;
+        } else {
+            missing.push((entry, name));
         }
     }
-    println!("{line}");
-    providing.len() as i64
+    let total = providing + known + missing.len();
+    let mut line = format!(
+        "   {label} ({total} marked) — {providing} with {service}, {} without {service}",
+        missing.len()
+    );
+    if !missing.is_empty() {
+        let names = missing
+            .iter()
+            .take(3)
+            .map(|(entry, name)| format!("{name} #{entry}"))
+            .collect::<Vec<_>>();
+        line.push_str(&format!(" (including {})", names.join(", ")));
+    }
+    if known > 0 {
+        line.push_str(&format!(", {known} expected to offer none"));
+    }
+    (providing as i64, line)
 }
 
 fn verify_taxi_fixture(a: &mut Assertions<'_>) -> Result<()> {
@@ -2335,13 +2309,8 @@ fn assert_floors(
             RowMatch::Numeric,
         )?;
 
-        // --- Service coverage: an NPC that ADVERTISES a service via npc_flags must actually PROVIDE
-        // it. This audit exists because the row-count assertions above once certified an import "OK"
-        // while every spawned Northshire class trainer taught NOTHING — it joins spawned+flagged
-        // templates against the provider tables HERE (spacetime sql has no JOIN) and names the dead
-        // NPCs. Floors guard non-regression on the COVERED counts; the dead lists are the honest gap
-        // ledger (fix = give them rows, not silence).
-        println!("   service coverage (flagged NPCs that actually provide their service):");
+        // A nonempty provider table can still miss every spawned trainer in a starting zone.
+        println!("   NPC services by creature type. The checks below use the number that offer each service.");
         let mut templates: BTreeMap<u32, (u32, String)> = BTreeMap::new();
         for row in table_cells(&a.sql("SELECT entry, npc_flags, name FROM game_creature_template")?)
         {
@@ -2370,27 +2339,15 @@ fn assert_floors(
         let teach = entry_set(&a, "SELECT trainer_entry FROM game_trainer_spell")?;
         let sell = entry_set(&a, "SELECT creature_entry FROM game_npc_vendor")?;
         let give = entry_set(&a, "SELECT creature_entry FROM game_creature_quest")?;
-        let trainers = audit_service(
-            "trainers (npc_flags&0x10 vs game_trainer_spell)",
-            0x10,
-            &spawned,
-            &templates,
-            &teach,
-        );
-        let vendors = audit_service(
-            "vendors (npc_flags&0x4 vs game_npc_vendor)",
-            0x4,
-            &spawned,
-            &templates,
-            &sell,
-        );
-        let questgivers = audit_service(
-            "questgivers (npc_flags&0x2 vs game_creature_quest)",
-            0x2,
-            &spawned,
-            &templates,
-            &give,
-        );
+        let coverage = |label: &str, service: &str, bit, providers: &BTreeSet<u32>| {
+            let (count, line) =
+                service_coverage(label, service, bit, &spawned, &templates, providers);
+            println!("{line}");
+            count
+        };
+        let trainers = coverage("Trainers", "spells", 0x10, &teach);
+        let vendors = coverage("Vendors", "goods", 0x4, &sell);
+        let questgivers = coverage("Quest givers", "quests", 0x2, &give);
         a.chk(
             "FLOOR_TRAINER_COVERAGE",
             "trainer coverage (spawned trainers that teach)",
@@ -2673,7 +2630,7 @@ fn assert_floors(
             ProjectLayout::IMPORT_MANIFEST_SCRIPT
         )));
     }
-    println!("   OK — all profile blockers present");
+    println!("   All required content checks passed for this profile.");
     Ok(())
 }
 
@@ -2684,6 +2641,34 @@ pub(crate) mod tests {
     use crate::proc::fake::{Call, FakeStack};
     use std::cell::RefCell;
     use tempfile::TempDir;
+
+    #[test]
+    fn coverage_separates_missing_services_from_expected_exceptions() {
+        let templates = BTreeMap::from([
+            (1, (2, "Giver".into())),
+            (2, (2, "Quiet".into())),
+            (2879, (2, "Pet trainer".into())),
+            (3, (4, "Vendor".into())),
+        ]);
+        let (count, line) = service_coverage(
+            "Quest givers",
+            "quests",
+            2,
+            &BTreeSet::from([1, 2, 3, 2879]),
+            &templates,
+            &BTreeSet::from([1]),
+        );
+        assert_eq!(count, 1);
+        assert_eq!(line, "   Quest givers (3 marked) — 1 with quests, 1 without quests (including Quiet #2), 1 expected to offer none");
+    }
+
+    #[test]
+    fn completion_confirms_both_the_import_and_the_content_checks() {
+        let message = completion_message(Duration::from_secs(90));
+        assert!(message.contains("import complete in 00:01:30"));
+        assert!(message.contains("passed the content checks"));
+        assert!(message.ends_with("The World is ready to use."));
+    }
 
     #[test]
     fn source_findings_are_reported_per_shard_and_only_a_failed_stage_stops_the_import() {
