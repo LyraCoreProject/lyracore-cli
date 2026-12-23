@@ -257,6 +257,40 @@ impl Component {
     }
 }
 
+/// Create Realm data directories with owner-only access from the first write.
+pub(crate) fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    // Keep the platform defaults on systems without Unix modes.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+#[cfg(unix)]
+pub(crate) fn restrict_state_dir(path: &Path) -> std::io::Result<bool> {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() {
+        return Err(std::io::Error::other("expected a directory at .lyracore"));
+    }
+    if metadata.permissions().mode() & 0o077 == 0 {
+        return Ok(false);
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    if fs::metadata(path)?.permissions().mode() & 0o077 != 0 {
+        return Err(std::io::Error::other(
+            "the filesystem still allows group or other access",
+        ));
+    }
+    Ok(true)
+}
+
 #[derive(Debug)]
 pub struct ProjectLayout {
     pub root: PathBuf,
@@ -759,7 +793,19 @@ impl ProjectLayout {
     }
 
     pub fn ensure_dirs(&self) -> Result<()> {
-        std::fs::create_dir_all(&self.logs_dir)?;
+        #[cfg(unix)]
+        {
+            create_private_dir(&self.state_dir)?;
+            match restrict_state_dir(&self.state_dir) {
+                Ok(true) => eprintln!("Set {} permissions to 0700.", self.state_dir.display()),
+                Ok(false) => {}
+                Err(error) => eprintln!(
+                    "Could not make {} private ({error}).",
+                    self.state_dir.display()
+                ),
+            }
+        }
+        create_private_dir(&self.logs_dir)?;
         Ok(())
     }
 }
