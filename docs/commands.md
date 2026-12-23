@@ -1072,7 +1072,14 @@ owns all three listeners. No Gateway process starts.
 
 Startup runs preflight, publishes one Shard named `lyracore`, claims the Operator, installs its
 GUID range and provisions the Realm address. It checks for an actual WoW world authentication
-challenge before reporting success. Publishing and Operator calls use the same retained identity.
+challenge before reporting success.
+
+The Host answers HTTP a while before the Realm is up. The Module first puts back every Creature of
+an imported world, which takes the Host up to a minute on a cold disk. `start` and `dev up` wait for
+that, say every ten seconds how long it has taken, and give up after 300 seconds without stopping
+the Host. If the Host process exits, they fail at once and show the end of its log.
+
+Publishing and Operator calls use the same retained identity.
 The CLI reuses the retained native credential first, then a SpacetimeDB login if available, or
 mints a local identity. It writes the credential
 and publisher configuration to `.lyracore/native-owner-token` and `.lyracore/native-cli.toml`,
