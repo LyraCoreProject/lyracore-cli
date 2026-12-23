@@ -90,9 +90,14 @@ fn release_spell_env(
         launch = launch.env(COMPILER, project.importer_bin().to_string_lossy());
     }
     if !env_is_set(WORLD_SOURCE) && project.root.join(import::SOURCE_REPORT).try_exists()? {
-        let snapshot = import::world_snapshot(project)?;
-        let sqlite = project.root.join(snapshot.sqlite_path).canonicalize()?;
-        launch = launch.env(WORLD_SOURCE, sqlite.to_string_lossy());
+        // Only spell edits read the World Source, so a missing one must not stop the editor.
+        match import::world_snapshot(project) {
+            Ok(snapshot) => {
+                let sqlite = project.root.join(snapshot.sqlite_path).canonicalize()?;
+                launch = launch.env(WORLD_SOURCE, sqlite.to_string_lossy());
+            }
+            Err(error) => println!("spells cannot be edited: {error}"),
+        }
     }
     Ok(launch)
 }
@@ -542,6 +547,11 @@ mod tests {
             launch.env_value(compiler),
             Some(release.importer_bin().to_string_lossy().as_ref())
         );
+        assert_eq!(launch.env_value(source), None);
+
+        // A fetch report whose database is gone leaves spells out and still starts the editor.
+        std::fs::remove_file(&sqlite).unwrap();
+        let launch = release_spell_env(&project, CommandSpec::new("meld"), |_| false).unwrap();
         assert_eq!(launch.env_value(source), None);
     }
 
