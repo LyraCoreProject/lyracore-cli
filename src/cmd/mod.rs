@@ -129,6 +129,7 @@ pub enum Command {
     ProductionStatus(production::StatusOptions),
     Update {
         reset_mirror: bool,
+        prerelease: bool,
     },
     Build(build::BuildOptions),
     Init {
@@ -391,11 +392,18 @@ impl Command {
                 "host service administration moved to `lyracore-ops service reconcile`; it uses the checked-out unit without updating source".into(),
             )),
 
-            ["update"] => Ok(Command::Update { reset_mirror: false }),
-            ["update", "--reset-mirror"] => Ok(Command::Update { reset_mirror: true }),
-            ["update", other, ..] => Err(Error::Usage(format!(
-                "`update` accepts only --reset-mirror (got '{other}')"
-            ))),
+            ["update", flags @ ..] => {
+                let mut reset_mirror = false;
+                let mut prerelease = false;
+                for flag in flags {
+                    match *flag {
+                        "--reset-mirror" if !reset_mirror => reset_mirror = true,
+                        "--prerelease" if !prerelease => prerelease = true,
+                        other => return Err(Error::Usage(format!("`update` accepts --reset-mirror and --prerelease (got '{other}')"))),
+                    }
+                }
+                Ok(Command::Update { reset_mirror, prerelease })
+            }
 
             [other, ..] => Err(Error::Usage(format!("unknown command '{other}'"))),
         }

@@ -8,39 +8,170 @@ use crate::{Error, Result};
 
 const LYRACORE_CLI_PIN: &str = ".lyracore-cli-rev";
 
-pub fn run(project: &ProjectLayout, runner: &dyn ProcessRunner, reset_mirror: bool) -> Result<()> {
-    let git = || CommandSpec::new("git").cwd(project.root.clone());
-    // Refuse local edits before even fetching. --keep below also protects edits made during fetch.
-    refuse_if_dirty(&runner.run_and_wait(&git().arg("status").arg("--porcelain"))?)?;
-    println!("· fetching origin...");
-    runner.run_and_wait(&git().arg("fetch").arg("origin"))?;
-    let head = runner.run_and_wait(&git().arg("rev-parse").arg("HEAD"))?;
-    let upstream = runner.run_and_wait(&git().arg("rev-parse").arg("origin/main"))?;
-    let head = head.trim();
-    let upstream = upstream.trim();
-    if head == upstream {
-        println!("already up to date.");
-        return Ok(());
-    }
-    if !reset_mirror {
-        let local = runner.run_and_wait(
-            &git()
-                .arg("rev-list")
-                .arg("--count")
-                .arg(format!("{upstream}..{head}")),
+const RELEASE_API: &str = "https://api.github.com/repos/LyraCoreProject/LyraCore/releases";
+
+#[derive(serde::Deserialize)]
+struct PublishedRelease {
+    tag_name: String,
+}
+
+fn latest_release(runner: &dyn ProcessRunner, prerelease: bool) -> Result<String> {
+    let get = |suffix: &str| -> Result<(String, String)> {
+        let response = runner.run_and_wait(
+            &CommandSpec::new("curl")
+                .arg("-q")
+                .arg("-sSL")
+                .arg("--max-time")
+                .arg("30")
+                .arg("--write-out")
+                .arg("\n%{http_code}")
+                .arg(format!("{RELEASE_API}{suffix}")),
         )?;
-        let count = local.trim().parse::<u64>().map_err(|_| {
-            Error::Process("could not count local commits; nothing was updated".into())
-        })?;
-        if count != 0 {
+        let (body, status) = response
+            .rsplit_once('\n')
+            .ok_or_else(|| Error::Process("GitHub did not return a Release response.".into()))?;
+        Ok((body.to_owned(), status.to_owned()))
+    };
+    let failed = |status| {
+        Error::Process(format!(
+            "GitHub could not list LyraCore Releases (HTTP {status})."
+        ))
+    };
+    let tag = if prerelease {
+        None
+    } else {
+        let (body, status) = get("/latest")?;
+        match status.as_str() {
+            "200" => Some(serde_json::from_str::<PublishedRelease>(&body)?.tag_name),
+            "404" => None,
+            _ => return Err(failed(status)),
+        }
+    };
+    let tag = match tag {
+        Some(tag) => tag,
+        None => {
+            let (body, status) = get("?per_page=1")?;
+            if status != "200" {
+                return Err(failed(status));
+            }
+            serde_json::from_str::<Vec<PublishedRelease>>(&body)?
+                .into_iter()
+                .next()
+                .map(|release| release.tag_name)
+                .ok_or_else(|| {
+                    Error::Process("No LyraCore Release has been published yet.".into())
+                })?
+        }
+    };
+    if !tag.strip_prefix('v').is_some_and(|version| {
+        version.starts_with(|c: char| c.is_ascii_digit())
+            && version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
+    }) {
+        return Err(Error::Process(format!(
+            "GitHub returned an invalid LyraCore Release tag {tag:?}."
+        )));
+    }
+    Ok(tag)
+}
+
+pub fn run(
+    project: &ProjectLayout,
+    runner: &dyn ProcessRunner,
+    reset_mirror: bool,
+    prerelease: bool,
+) -> Result<()> {
+    let git = || CommandSpec::new("git").cwd(project.root.clone());
+    refuse_if_dirty(&runner.run_and_wait(&git().arg("status").arg("--porcelain"))?)?;
+    let branch = runner.run_and_wait(&git().arg("rev-parse").arg("--abbrev-ref").arg("HEAD"))?;
+    let branch = branch.trim();
+    if branch != "HEAD" {
+        let upstream = runner.run_and_wait(
+            &git()
+                .arg("for-each-ref")
+                .arg("--format=%(upstream:short)")
+                .arg("refs/heads/main"),
+        )?;
+        if branch != "main" || upstream.trim() != "origin/main" {
             return Err(Error::Process(format!(
-                "HEAD has {count} commit(s) absent from origin/main. Nothing was updated. \
-                 Reconcile local development with Git. To replace rewritten mirror history, use \
-                 `lyracore update --reset-mirror`; it saves the current revision on a recovery branch first."
+                "The checkout is on branch {branch:?}. Switch to a Release tag or manage this branch with Git. Nothing was updated."
             )));
         }
     }
-    // Git reset protects ordinary untracked files, but can overwrite ignored ones. Check both,
+    let head = runner.run_and_wait(&git().arg("rev-parse").arg("HEAD"))?;
+    let head = head.trim();
+    let tags = runner.run_and_wait(
+        &git()
+            .arg("tag")
+            .arg("--points-at")
+            .arg(head)
+            .arg("--list")
+            .arg("v[0-9]*")
+            .arg("--sort=-version:refname"),
+    )?;
+    let current_tag = tags.lines().next();
+    let current = current_tag.unwrap_or_else(|| short(head));
+    let target = latest_release(runner, prerelease)?;
+    println!("· fetching Release {target} from origin...");
+    let tag_ref = format!("refs/tags/{target}");
+    runner.run_and_wait(
+        &git()
+            .arg("fetch")
+            .arg("--no-tags")
+            .arg("origin")
+            .arg(format!("{tag_ref}:{tag_ref}")),
+    )?;
+    let upstream =
+        runner.run_and_wait(&git().arg("rev-parse").arg(format!("{tag_ref}^{{commit}}")))?;
+    let upstream = upstream.trim();
+    if head == upstream && branch == "HEAD" {
+        println!("already up to date at {target}.");
+        return Ok(());
+    }
+
+    let local = runner.run_and_wait(
+        &git()
+            .arg("rev-list")
+            .arg("--count")
+            .arg(format!("{upstream}..{head}")),
+    )?;
+    let count = local
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| Error::Process("could not count local commits; nothing was updated".into()))?;
+    if count != 0 {
+        let published_base = if !reset_mirror {
+            false
+        } else if branch == "main" {
+            runner
+                .run_and_wait(&git().arg("rev-parse").arg("origin/main"))?
+                .trim()
+                == head
+        } else if let Some(tag) = current_tag {
+            let reference = format!("refs/tags/{tag}");
+            let refs = runner.run_and_wait(
+                &git()
+                    .arg("ls-remote")
+                    .arg("--tags")
+                    .arg("origin")
+                    .arg(&reference)
+                    .arg(format!("{reference}^{{}}")),
+            )?;
+            refs.lines()
+                .any(|line| line.split_whitespace().next() == Some(head))
+        } else {
+            false
+        };
+        if !published_base {
+            return Err(Error::Process(format!(
+                "{current} has {count} commit(s) absent from Release {target}. Nothing was updated. \
+                 Reconcile local commits with Git. For rewritten mirror history, `--reset-mirror` \
+                 requires a checkout at an origin tag or at the tracked origin/main commit."
+            )));
+        }
+    }
+    // Check untracked and ignored paths before switching,
     // including untracked directories that an incoming tracked file would replace. Reset affects
     // the whole repository, even when the selected workspace is nested below its root.
     let untracked = runner.run_and_wait(
@@ -73,7 +204,7 @@ pub fn run(project: &ProjectLayout, runner: &dyn ProcessRunner, reset_mirror: bo
                     || path.starts_with(&format!("{tracked}/"))
             })
         {
-            return Err(Error::Process(format!("untracked or ignored path {path:?} overlaps origin/main. Move it aside before updating; nothing was updated.")));
+            return Err(Error::Process(format!("untracked or ignored path {path:?} overlaps Release {target}. Move it aside before updating; nothing was updated.")));
         }
     }
     if reset_mirror {
@@ -84,8 +215,19 @@ pub fn run(project: &ProjectLayout, runner: &dyn ProcessRunner, reset_mirror: bo
         println!("saved the previous revision on branch {backup}");
     }
     let old_pin = read_pin(project);
-    runner.run_and_wait(&git().arg("reset").arg("--keep").arg(upstream))?;
-    println!("updated {} → {}", short(head), short(upstream));
+    refuse_if_dirty(&runner.run_and_wait(&git().arg("status").arg("--porcelain"))?)?;
+    runner.run_and_wait(
+        &git()
+            .arg("checkout")
+            .arg("--no-overwrite-ignore")
+            .arg("--detach")
+            .arg(upstream),
+    )?;
+    println!(
+        "updated {current} ({}) → {target} ({})",
+        short(head),
+        short(upstream)
+    );
     if old_pin != read_pin(project) {
         println!(
             "the CLI pin changed; the next `lyracore` invocation installs the pinned revision."
