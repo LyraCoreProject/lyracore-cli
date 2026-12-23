@@ -151,7 +151,14 @@ impl ProcessRunner for RealProcessRunner {
         if let Some(parent) = log.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new().create(true).append(true).open(log)?;
+        let mut options = OpenOptions::new();
+        // Keep the default file permissions on platforms without Unix modes.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.create(true).append(true).open(log)?;
         let errors = file.try_clone()?;
         let child = cmd
             .build()
