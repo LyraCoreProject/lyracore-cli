@@ -200,6 +200,18 @@ impl DevManager {
         bind: ClientBind,
         mode: NativeMode,
     ) -> Result<Option<Credential>> {
+        self.up_native_tracking_spawn(runner, inspector, http, bind, mode, &mut None)
+    }
+
+    pub(super) fn up_native_tracking_spawn(
+        &mut self,
+        runner: &dyn ProcessRunner,
+        inspector: &dyn ProcessInspector,
+        http: &dyn HttpClient,
+        bind: ClientBind,
+        mode: NativeMode,
+        spawned: &mut Option<u32>,
+    ) -> Result<Option<Credential>> {
         self.project.ensure_dirs()?;
         for component in Component::ALL {
             if let Some(record) = self.state.record(component) {
@@ -342,6 +354,7 @@ impl DevManager {
             // Persist the boundary even if the Host exits before we can record its identity.
             self.state.save(&self.project.state_file())?;
             let record = self.spawn_recorded(Component::Spacetime, &command, runner, inspector)?;
+            *spawned = Some(record.pid);
             self.state.spacetime = Some(record);
             self.state.save(&self.project.state_file())?;
         }
@@ -1058,6 +1071,76 @@ mod tests {
         dev.down(&stack.runner(), &stack.inspector(), false)
             .unwrap();
         assert_eq!(stack.terminated().len(), 1);
+    }
+
+    fn release_project(tmp: &TempDir) -> ProjectLayout {
+        use crate::release::tests::{manifest, release};
+
+        let release = release(&tmp.path().join("release"), &manifest());
+        let folder = crate::cmd::init::run(&tmp.path().join("realm"), Some(&release)).unwrap();
+        ProjectLayout::from_project_folder(&folder, release).unwrap()
+    }
+
+    #[test]
+    fn failed_release_start_stops_the_host_it_launched() {
+        let tmp = TempDir::new().unwrap();
+        let mut dev = DevManager::new(release_project(&tmp)).unwrap();
+        let stack = FakeStack::new().fail_on(" publish ", "publish failed");
+        let error = dev
+            .up(
+                &stack.runner(),
+                &stack.inspector(),
+                &FakeHttp::new(),
+                ClientBind::Loopback,
+                Topology::Single,
+            )
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("publish failed"), "{error}");
+        let log = dev.project.logs_dir.join("publish.log");
+        assert!(error.contains(log.to_str().unwrap()), "{error}");
+        assert_eq!(stack.terminated().len(), 1);
+        assert!(RuntimeState::load(&dev.project.state_file())
+            .unwrap()
+            .spacetime
+            .is_none());
+        for port in [3000, 3724, 8085] {
+            assert!(!stack.inspector().serving("127.0.0.1", port));
+        }
+    }
+
+    #[test]
+    fn failed_release_start_leaves_an_existing_host_running() {
+        let tmp = TempDir::new().unwrap();
+        let mut dev = DevManager::new(release_project(&tmp)).unwrap();
+        let host = ProcessRecord {
+            pid: 42,
+            identity: "native-host".into(),
+        };
+        dev.state.spacetime = Some(host.clone());
+        dev.state.native_runtime = true;
+        let stack = FakeStack::new()
+            .with_process(host.pid, &host.identity)
+            .with_port(ProjectLayout::STDB_PORT)
+            .fail_on(" publish ", "publish failed");
+        let error = dev
+            .up(
+                &stack.runner(),
+                &stack.inspector(),
+                &FakeHttp::new(),
+                ClientBind::Loopback,
+                Topology::Single,
+            )
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("publish failed"), "{error}");
+        assert!(stack.terminated().is_empty());
+        assert_eq!(dev.state.spacetime, Some(host));
+        assert!(stack
+            .inspector()
+            .serving("127.0.0.1", ProjectLayout::STDB_PORT));
     }
 
     #[test]
