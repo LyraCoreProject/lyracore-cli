@@ -1344,6 +1344,35 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_apply_reapplies_spells_after_a_same_snapshot_reimport() {
+        let checkout = Checkout::new();
+        checkout
+            .with_package("bolt", 133, 1500)
+            .with_script("bolt", 100_001, "bolt.greet");
+        // A spell reload invalidates the previously applied artifact digest but keeps the base SHA.
+        let stack = scripted_shard(
+            applied_shard(FakeStack::new(), "lyracore", "bolt", ""),
+            "lyracore",
+            "bolt",
+            &checkout.script_hash("bolt"),
+        );
+
+        run(
+            &checkout.project,
+            &stack.runner(),
+            &stack.inspector(),
+            &ScriptedPrompt::new(&["yes"]),
+            &checkout.options(&["lyracore"]),
+        )
+        .unwrap();
+
+        let applied = applies(&stack);
+        assert_eq!(applied.len(), 1, "{applied:?}");
+        assert!(applied[0].contains("--spells"), "{applied:?}");
+        assert!(script_applies(&stack).is_empty());
+    }
+
+    #[test]
     fn force_all_reapplies_a_shard_whose_provenance_already_matches() {
         let checkout = Checkout::new();
         checkout.with_package("bolt", 133, 1500);
