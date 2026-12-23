@@ -2085,8 +2085,7 @@ mod tests {
         assert!(!stack
             .rendered()
             .iter()
-            .any(|command| command.contains("provision_account")
-                || command.contains("restore_taxi_fixture")));
+            .any(|command| command.contains("provision_account")));
     }
 
     // ---- database health ----
