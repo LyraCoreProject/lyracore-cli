@@ -13,14 +13,7 @@ pub(super) enum NativeMode {
 fn native_jwt_keys(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<PathBuf> {
     crate::proc::require_openssl(runner)?;
     let directory = project.state_dir.join("native-jwt");
-    let mut create = fs::DirBuilder::new();
-    create.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        create.mode(0o700);
-    }
-    create.create(&directory)?;
+    crate::project::create_private_dir(&directory)?;
     if fs::symlink_metadata(&directory)?.file_type().is_symlink() {
         return Err(Error::State(
             "native-jwt must be a private directory, not a symlink".into(),
@@ -263,13 +256,17 @@ impl DevManager {
                     )
                 }
             };
+            let data_dir = self.project.state_dir.join("native-data");
+            // On other platforms, leave directory creation to the Host.
+            #[cfg(unix)]
+            crate::project::create_private_dir(&data_dir)?;
             let mut command = CommandSpec::new(host_bin.to_string_lossy())
                 .own_process_group()
                 .arg("start")
                 .arg("--listen-addr")
                 .arg(self.project.stdb_listen())
                 .arg("--data-dir")
-                .arg(self.project.state_dir.join("native-data").to_string_lossy())
+                .arg(data_dir.to_string_lossy())
                 .arg("--jwt-key-dir")
                 .arg(jwt_keys.to_string_lossy())
                 .arg("--non-interactive")
@@ -767,6 +764,37 @@ mod tests {
             .iter()
             .any(|arg| arg == "--jwt-pub-key-path" || arg == "--jwt-priv-key-path"));
         assert_eq!(fs::read_to_string(config).unwrap(), configured);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_up_makes_an_existing_state_directory_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let mut dev = DevManager::new(project(&tmp)).unwrap();
+        let state_dir = &dev.project.state_dir;
+        fs::create_dir_all(state_dir).unwrap();
+        fs::set_permissions(state_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let stack = FakeStack::new();
+
+        dev.up(
+            &stack.runner(),
+            &stack.inspector(),
+            &FakeHttp::new(),
+            ClientBind::Loopback,
+            Topology::Single,
+        )
+        .unwrap();
+
+        for dir in [
+            dev.project.state_dir.clone(),
+            dev.project.logs_dir.clone(),
+            dev.project.state_dir.join("native-data"),
+        ] {
+            let mode = fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
+        }
     }
 
     #[test]

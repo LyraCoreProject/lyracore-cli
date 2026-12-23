@@ -1,5 +1,5 @@
 //! `lyracore init <folder>`: make a project folder that the running Release runs a Realm from.
-use crate::project::ProjectLayout;
+use crate::project::{create_private_dir, ProjectLayout};
 use crate::release::Release;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -70,7 +70,10 @@ pub fn run_with_port(folder: &Path, release: Option<&Release>, http_port: u16) -
         )));
     }
     std::fs::create_dir_all(folder.join(ProjectLayout::PACKAGES_DIR))?;
-    std::fs::create_dir_all(folder.join(".lyracore"))?;
+    let state_dir = folder.join(".lyracore");
+    create_private_dir(&state_dir)?;
+    #[cfg(unix)]
+    crate::project::restrict_state_dir(&state_dir)?;
     std::fs::write(
         folder.join(ProjectLayout::PROJECT_FILE),
         serde_json::to_string_pretty(&ProjectRecord::of(release, http_port))? + "\n",
@@ -126,6 +129,15 @@ mod tests {
             .collect();
         entries.sort();
         assert_eq!(entries, [".lyracore", "packages"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(made.join(".lyracore"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
         let project =
             ProjectLayout::discover_from(&made.join("packages"), Some(release.clone())).unwrap();
         assert_eq!(project.root, made);
