@@ -503,7 +503,7 @@ pub fn run_world(
             &format!("importing {profile} into {database} ({contents})"),
         );
         if destination.profile == WorldProfile::FullWorld {
-            println!("   Allow about an hour for a full world, mostly for collision geometry.");
+            println!("   Allow 15 to 30 minutes for the full world on 8 to 12 cores, and longer on fewer.");
         } else if destination.profile == WorldProfile::Instances {
             println!("   instance-only profile: open-world terrain and navigation are skipped.");
         }
