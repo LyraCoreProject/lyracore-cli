@@ -62,6 +62,62 @@ fn schema_patch_error(path: &Path) -> Error {
     ))
 }
 
+const HOST_LOG_SOURCE: &str = "crates/core/src/startup.rs";
+const HOST_STOP_SOURCE: &str = "crates/standalone/src/native_stop.rs";
+const HOST_DISK_WRITER: &str = "    let file_fmt_layer = if let Some(logs_dir) = opts.disk_logging {\n        let roller = rolling::Builder::new()\n            .filename_prefix(LogsDir::filename_prefix(&opts.edition))";
+const HOST_CONSOLE_WRITER: &str = "    let fmt_layer = tracing_subscriber::fmt::Layer::default()\n        .with_ansi(use_ansi)\n        .with_writer(std::io::stdout)\n        .event_format(format);";
+const HOST_STOP_LINE: &str =
+    r#"    log::info!("{signal}: stopping every Shard within {LIMIT:?}");"#;
+
+fn patch_release_host_logs(checkout: &Path) -> Result<()> {
+    use crate::cmd::dev::native::RELEASE_LOG_DIR;
+
+    let disk_writer = format!(
+        "    let release_logs = std::env::var_os({RELEASE_LOG_DIR:?}).map(PathBuf::from);\n{}",
+        include_str!("build/host_disk_writer.txt").trim_end()
+    );
+    let console_writer = r#"    let fmt_layer = release_logs.is_none().then(|| {
+        tracing_subscriber::fmt::Layer::default()
+            .with_ansi(use_ansi)
+            .with_writer(std::io::stdout)
+            .event_format(format)
+    });"#;
+    let stop_line = format!(
+        "    if std::env::var_os({RELEASE_LOG_DIR:?}).is_some() {{\n        use std::io::Write as _;\n        let _ = writeln!(std::io::stdout().lock(), \"{{signal}}: stopping every Shard within {{LIMIT:?}}\");\n    }}\n{HOST_STOP_LINE}"
+    );
+
+    for (name, replacements) in [
+        (
+            HOST_LOG_SOURCE,
+            vec![
+                (HOST_DISK_WRITER, disk_writer.as_str()),
+                (HOST_CONSOLE_WRITER, console_writer),
+            ],
+        ),
+        (HOST_STOP_SOURCE, vec![(HOST_STOP_LINE, stop_line.as_str())]),
+    ] {
+        let path = checkout.join(name);
+        let old = std::fs::read_to_string(&path)?;
+        let mut source = old.clone();
+        for (original, patched) in replacements {
+            if source.contains(patched) {
+                continue;
+            }
+            if source.matches(original).count() != 1 {
+                return Err(Error::Process(format!(
+                    "cannot enable Release log rotation in {}. The Host source changed.",
+                    path.display()
+                )));
+            }
+            source = source.replace(original, patched);
+        }
+        if source != old {
+            std::fs::write(path, source)?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct BuildOptions {
     pub version: Option<String>,
@@ -196,9 +252,9 @@ pub fn run(
 
     println!("== Native Host and SpacetimeDB CLI");
     let checkout = project.host_checkout();
-    // Both builds write to the checkout's own target folder, where the copies below read them.
-    runner.run_streaming(&prepare_host_command(project, &checkout, true))?;
+    runner.run_streaming(&prepare_host_command(project, &checkout, false))?;
     patch_schema_diagnostics(&checkout)?;
+    patch_release_host_logs(&checkout)?;
     runner.run_streaming(
         &CommandSpec::new("cargo")
             .env_remove("CARGO_TARGET_DIR")
@@ -208,7 +264,13 @@ pub fn run(
             .arg("--locked")
             .arg("-p")
             .arg("spacetimedb-cli")
-            // The profile prepare-host.py builds the Host with, so the shared crates are reused.
+            .arg("-p")
+            .arg("spacetimedb-standalone")
+            // Use the Native Host profile and default job limit from prepare-host.py.
+            .env(
+                "CARGO_BUILD_JOBS",
+                std::env::var("CARGO_BUILD_JOBS").unwrap_or_else(|_| "3".into()),
+            )
             .env("CARGO_PROFILE_RELEASE_DEBUG", "0")
             .env("CARGO_PROFILE_RELEASE_LTO", "false")
             .cwd(&checkout),
@@ -634,6 +696,12 @@ mod tests {
         }
         write(&host.join("LICENSE.txt"), "Business Source License 1.1");
         write(
+            &host.join(HOST_LOG_SOURCE),
+            &format!("{HOST_DISK_WRITER}\n{HOST_CONSOLE_WRITER}\n"),
+        );
+        write(&host.join(HOST_STOP_SOURCE), HOST_STOP_LINE);
+
+        write(
             &host.join(SCHEMA_EXTRACT_SOURCE),
             &format!(
                 "// Reads to EOF, keeping at most\nasync fn read_bounded(\n{SCHEMA_READ_LIMIT}\n\
@@ -699,6 +767,15 @@ mod tests {
         assert!(!patched.contains("inspector_diagnostics(&diagnostics)"));
         patch_schema_diagnostics(&checkout).unwrap();
         assert_eq!(std::fs::read_to_string(source).unwrap(), patched);
+
+        let source = checkout.join(HOST_LOG_SOURCE);
+        let host_log = std::fs::read_to_string(&source).unwrap();
+        assert!(host_log.contains(".rotation(rolling::Rotation::DAILY)"));
+        assert!(host_log.contains(".max_log_files(7)"));
+        let stop = std::fs::read_to_string(checkout.join(HOST_STOP_SOURCE)).unwrap();
+        assert!(stop.contains("writeln!(std::io::stdout().lock()"));
+        patch_release_host_logs(&checkout).unwrap();
+        assert_eq!(std::fs::read_to_string(source).unwrap(), host_log);
 
         let name = format!("lyracore-0.1.0-alpha.1-{}", platform());
         let out = project.root.join("target/lyracore-release");
