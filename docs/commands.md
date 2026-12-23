@@ -1579,7 +1579,11 @@ The CLI sets these variables for Meld.
 | `MELD_LYRACORE_URL` | The Realm's loopback HTTP address, using its configured port |
 | `MELD_LYRACORE_DATABASE` | `lyracore` |
 | `MELD_LYRACORE_TOKEN_FILE` | the absolute path of `.lyracore/native-owner-token`, the retained Owner Token |
+| `MELD_LYRACORE_PROJECT` | Absolute path to `editor/` in a Release Project Folder or `.lyracore/editor-project/` in a Source Checkout |
 | `MELD_WOW_PATH` | the client folder holding the configured client-data `Data/` folder |
+
+Maps you save go in this Realm's editor project folder. Meld reopens the same folder the next
+time you start the editor.
 
 The token stays in its file. The CLI passes the file's path, never the token itself.
 The CLI sets `MELD_WOW_PATH` when client data is configured. Otherwise, Meld uses the
