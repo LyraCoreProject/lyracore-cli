@@ -675,7 +675,7 @@ mod tests {
                 panic!("{banner} must block native startup");
             };
             assert!(guidance.contains(banner));
-            assert!(guidance.contains("docs/quickstart.md#1-prerequisites"));
+            assert!(guidance.contains("docs/requirements.md"));
         }
         let stack = FakeStack::new().fail_on("openssl version", "not found");
         assert!(check_native_openssl(Some(&project), &stack.runner())

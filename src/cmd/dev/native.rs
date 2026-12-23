@@ -488,11 +488,10 @@ impl DevManager {
             }
             if started.elapsed() >= self.native_timeout {
                 return Err(Error::Process(format!(
-                    "the Realm is still starting after {} s. The Native Host keeps running; \
-                     follow it in {}, then run `{}` again",
+                    "the Realm is still starting after {} s. See {} and check `{}` before retrying.",
                     self.native_timeout.as_secs(),
                     self.project.log_file(Component::Spacetime).display(),
-                    self.project.start_command()
+                    self.project.status_command()
                 )));
             }
             progress.tell("the Realm is starting");
@@ -1531,6 +1530,8 @@ mod tests {
         let host = OpeningHost::new(&[OPENING; 10]);
         let error = host.up(&mut dev).unwrap_err().to_string();
         assert!(error.contains("still starting"), "{error}");
+        assert!(error.contains("lyracore dev status"), "{error}");
+        assert!(!error.contains("keeps running"), "{error}");
         assert!(!error.contains("unable to lock"), "{error}");
         assert!(!host.published());
     }

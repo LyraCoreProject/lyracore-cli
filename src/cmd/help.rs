@@ -47,7 +47,7 @@ macro_rules! commands {
         pub const USAGE_ALL: &str = concat!(
             "lyracore: local Realm development\n\nUSAGE:\n",
             $("  lyracore ", $usage, "\n    ", $summary, "\n\n",)*
-            "Use `lyracore COMMAND --help` for focused help.\nHost administration: lyracore-ops service reconcile.\nFull reference: docs/commands.md"
+            "Use `lyracore COMMAND --help` for focused help.\nHost administration: lyracore-ops service reconcile.\nFull reference: https://github.com/LyraCoreProject/lyracore-cli/blob/release/0.1/docs/commands.md"
         );
     }
 }
