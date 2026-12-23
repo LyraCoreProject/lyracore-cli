@@ -18,8 +18,15 @@ pub struct Manifest {
     /// macOS.
     pub glibc: Option<String>,
     pub module_features: Vec<String>,
+    /// The Official Package Collection revision verified for this Release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub official_packages_commit: Option<String>,
     /// The Packages whose Rust is compiled into the Module. Empty for an Official Release.
     pub packages: Vec<String>,
+}
+
+pub(crate) fn is_git_commit(commit: &str) -> bool {
+    commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 impl Manifest {
@@ -197,6 +204,7 @@ pub(crate) mod tests {
             arch: std::env::consts::ARCH.into(),
             glibc: None,
             module_features: vec!["debug_reducers".into()],
+            official_packages_commit: None,
             packages: vec![],
         }
     }
