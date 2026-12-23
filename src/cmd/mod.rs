@@ -504,6 +504,9 @@ impl Command {
                     "`lyracore {name}` is for a Source Checkout. In a project folder, use \
                      `lyracore start`, `stop`, `status` and `logs`."
                 ),
+                Command::Editor => "The World Editor needs a LyraCore Source Checkout for now. \
+                     To start the Realm in this Release Project Folder, use `lyracore start`."
+                    .to_string(),
                 Command::Build(_) => "`lyracore build` makes a Release from a Source Checkout; \
                      clone LyraCore to build one."
                     .to_string(),
@@ -1126,6 +1129,17 @@ mod tests {
             .check_place(&project, "dev up")
             .unwrap_err();
         assert!(error.to_string().contains("`lyracore start`"), "{error}");
+        let error = command(&["editor"])
+            .check_place(&project, "editor")
+            .unwrap_err();
+        assert_eq!(error.exit_code(), crate::error::EXIT_USAGE);
+        let message = error.to_string();
+        assert!(
+            message.contains("World Editor needs a LyraCore Source Checkout for now"),
+            "{message}"
+        );
+        assert!(message.contains("`lyracore start`"), "{message}");
+        assert!(!message.contains("dev up"), "{message}");
         for args in [
             &["build"][..],
             &["publish"],

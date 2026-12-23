@@ -135,6 +135,10 @@ pub const CONSENT: &str = "\
  The result is a local database. Publishing, hosting or redistributing it
  is your decision and responsibility.
 
+ A new import removes World Editor edits to spawns, patrols, gameobjects and
+ imported creatures, items and spells. Items, creatures and spells created
+ in the editor stay.
+
  No source data has been fetched or read yet.
 ";
 
@@ -3497,7 +3501,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_notice_names_the_source_its_licence_and_who_supplies_the_client() {
+    fn the_notice_names_the_source_its_licence_who_supplies_the_client_and_which_edits_stay() {
         for needle in [
             "vmangos/core",
             "brotalnia/database",
@@ -3507,6 +3511,9 @@ pub(crate) mod tests {
             "copyrighted",
             "1.12.1",
             "never distribute",
+            "spawns, patrols, gameobjects",
+            "imported creatures, items and spells",
+            "Items, creatures and spells created\n in the editor stay.",
         ] {
             assert!(CONSENT.contains(needle), "the notice must say {needle:?}");
         }

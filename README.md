@@ -25,6 +25,10 @@ Core checkouts with `native-host/prepare-host.py` run one Native Host and one Sh
 checkouts retain the four-Shard runtime, with `dev up --single` selecting one. Import your world
 content before play. Stop the processes owned by the CLI with `lyracore dev down`.
 
+A new import removes World Editor edits to spawns, patrols, gameobjects and
+imported creatures, items and spells. Items, creatures and spells created
+in the editor stay.
+
 ## Find a command
 
 ```bash
