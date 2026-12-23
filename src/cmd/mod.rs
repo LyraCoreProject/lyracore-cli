@@ -2427,11 +2427,19 @@ mod tests {
     // ---- update ----
 
     #[test]
-    fn update_takes_no_arguments() {
+    fn update_defaults_to_stable_and_accepts_both_flags() {
         assert_eq!(
             parse("update").unwrap(),
             Command::Update {
-                reset_mirror: false
+                reset_mirror: false,
+                prerelease: false,
+            }
+        );
+        assert_eq!(
+            parse("update --prerelease --reset-mirror").unwrap(),
+            Command::Update {
+                reset_mirror: true,
+                prerelease: true,
             }
         );
         assert!(parse("update origin").is_err());
