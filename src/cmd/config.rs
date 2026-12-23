@@ -3,7 +3,8 @@
 //! Bare `config` reports the persisted values — currently the one, the 1.12.1 client's `Data/`
 //! directory `import`'s fallback chain (`cmd/import.rs`) reads and writes. `config set client-data
 //! PATH` validates with the same diagnostics `import` uses, then canonicalizes and saves — the
-//! explicit form of what `import`'s interactive prompt already does once an answer validates.
+//! explicit way to change the path later. A validated import flag saves the initial path, and
+//! a validated prompt answer can also repair a stale configuration.
 
 use crate::cmd::import;
 use crate::config::Config;

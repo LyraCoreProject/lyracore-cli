@@ -322,10 +322,12 @@ Stored in the git-ignored `.lyracore/config.json`, repo-local to this checkout �
 validation `import` does (the install-root-vs-`Data/` check, the TBC-or-later rejection) before
 writing anything, so a bad path is refused with the same diagnosis either command would give you.
 
-This is also `import`'s fallback chain, not just a separate command: stage 2 tries `--client-data`
-first, then the value in `config.json` if one is set and still valid, and only then falls back to
-the interactive prompt — which, once you type a path that validates, is **saved to `config.json`
-for you**, so a plain `./lyracore import` never asks twice.
+Imports use `--client-data` first, then a valid path from `config.json`, then an
+interactive prompt. A validated flag saves the canonical path when client data is
+unset. If a different path is already configured, the flag applies to this run and
+the CLI reports which path stays configured for commands such as `client sync`.
+Use `lyracore config set client-data PATH` to change it. A validated prompt answer
+is saved and can replace a stale path.
 
 ## `packages` — install, scaffold, and see what is installed
 
@@ -1588,12 +1590,15 @@ The CLI sets these variables for Meld.
 | `MELD_WOW_PATH` | the client folder holding the configured client-data `Data/` folder |
 
 The token stays in its file. The CLI passes the file's path, never the token itself.
-The CLI sets `MELD_WOW_PATH` when client data is configured.
+The CLI sets `MELD_WOW_PATH` when client data is configured. Otherwise, Meld uses the
+client folder it remembers. Run `lyracore config set client-data PATH` to set the
+client for this Realm.
 
 For a Release, the Spell Editor defaults to the bundled importer
 (`MELD_LYRACORE_SPELL_COMPILER`) and the absolute SQLite path from the latest fetch
 report at `.import/vmangos/current.json` (`MELD_LYRACORE_WORLD_SOURCE`), when the report
-exists. Either variable can be overridden in the environment.
+exists. Either variable can be overridden in the environment. With no World Source,
+the editor still opens and tells you to run `lyracore import` before editing spells.
 
 ## What `dev status` verifies
 

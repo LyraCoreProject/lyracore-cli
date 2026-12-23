@@ -23,6 +23,15 @@ pub fn run(
     runner: &dyn ProcessRunner,
     inspector: &dyn ProcessInspector,
 ) -> Result<()> {
+    run_with_notices(project, runner, inspector, |line| println!("{line}"))
+}
+
+fn run_with_notices(
+    project: &ProjectLayout,
+    runner: &dyn ProcessRunner,
+    inspector: &dyn ProcessInspector,
+    mut notice: impl FnMut(&str),
+) -> Result<()> {
     let (binary, cwd, rev) = if let Some(release) = project.release() {
         let binary = release.dir.join(Release::EDITOR);
         if !binary.is_file() {
@@ -67,9 +76,19 @@ pub fn run(
         .env("MELD_LYRACORE_TOKEN_FILE", token_file.to_string_lossy());
     if let Some(wow_path) = wow_path {
         launch = launch.env("MELD_WOW_PATH", wow_path.to_string_lossy());
+    } else {
+        notice(
+            "No client folder is set for this Realm. Meld will use the one it already knows. \
+             To set it for this Realm, run `lyracore config set client-data PATH`.",
+        );
     }
     if project.release().is_some() {
-        launch = release_spell_env(project, launch, |name| std::env::var_os(name).is_some())?;
+        launch = release_spell_env(
+            project,
+            launch,
+            |name| std::env::var_os(name).is_some(),
+            &mut notice,
+        );
     }
     println!(
         "starting Meld on {} (close it or press Ctrl+C to stop)",
@@ -82,24 +101,29 @@ fn release_spell_env(
     project: &ProjectLayout,
     mut launch: CommandSpec,
     env_is_set: impl Fn(&str) -> bool,
-) -> Result<CommandSpec> {
+    mut notice: impl FnMut(&str),
+) -> CommandSpec {
     const COMPILER: &str = "MELD_LYRACORE_SPELL_COMPILER";
     const WORLD_SOURCE: &str = "MELD_LYRACORE_WORLD_SOURCE";
 
     if !env_is_set(COMPILER) {
         launch = launch.env(COMPILER, project.importer_bin().to_string_lossy());
     }
-    if !env_is_set(WORLD_SOURCE) && project.root.join(import::SOURCE_REPORT).try_exists()? {
+    if !env_is_set(WORLD_SOURCE) {
         // Only spell edits read the World Source, so a missing one must not stop the editor.
-        match import::world_snapshot(project) {
-            Ok(snapshot) => {
-                let sqlite = project.root.join(snapshot.sqlite_path).canonicalize()?;
-                launch = launch.env(WORLD_SOURCE, sqlite.to_string_lossy());
-            }
-            Err(error) => println!("spells cannot be edited: {error}"),
+        let sqlite = import::world_snapshot(project).and_then(|snapshot| {
+            project
+                .root
+                .join(snapshot.sqlite_path)
+                .canonicalize()
+                .map_err(Error::from)
+        });
+        match sqlite {
+            Ok(path) => launch = launch.env(WORLD_SOURCE, path.to_string_lossy()),
+            Err(error) => notice(&format!("spells cannot be edited: {error}")),
         }
     }
-    Ok(launch)
+    launch
 }
 
 #[cfg(target_os = "linux")]
@@ -522,7 +546,18 @@ mod tests {
         let compiler = "MELD_LYRACORE_SPELL_COMPILER";
         let source = "MELD_LYRACORE_WORLD_SOURCE";
 
-        let launch = release_spell_env(&project, CommandSpec::new("meld"), |_| false).unwrap();
+        let mut notices = Vec::new();
+        let launch = release_spell_env(
+            &project,
+            CommandSpec::new("meld"),
+            |_| false,
+            |line| {
+                notices.push(line.to_owned());
+            },
+        );
+        assert!(matches!(notices.as_slice(), [line]
+            if line.starts_with("spells cannot be edited:") && line.contains("`lyracore import`")));
+
         assert_eq!(
             launch.env_value(compiler),
             Some(release.importer_bin().to_string_lossy().as_ref())
@@ -532,8 +567,12 @@ mod tests {
         import::stage_test_snapshot(&project);
         let sqlite = project.world_source_dir().join("fixture.sqlite");
 
-        let launch =
-            release_spell_env(&project, CommandSpec::new("meld"), |name| name == compiler).unwrap();
+        let launch = release_spell_env(
+            &project,
+            CommandSpec::new("meld"),
+            |name| name == compiler,
+            |line| panic!("{line}"),
+        );
         let sqlite = sqlite.canonicalize().unwrap();
         assert_eq!(launch.env_value(compiler), None);
         assert_eq!(
@@ -541,8 +580,12 @@ mod tests {
             Some(sqlite.to_string_lossy().as_ref())
         );
 
-        let launch =
-            release_spell_env(&project, CommandSpec::new("meld"), |name| name == source).unwrap();
+        let launch = release_spell_env(
+            &project,
+            CommandSpec::new("meld"),
+            |name| name == source,
+            |line| panic!("{line}"),
+        );
         assert_eq!(
             launch.env_value(compiler),
             Some(release.importer_bin().to_string_lossy().as_ref())
@@ -551,7 +594,7 @@ mod tests {
 
         // A fetch report whose database is gone leaves spells out and still starts the editor.
         std::fs::remove_file(&sqlite).unwrap();
-        let launch = release_spell_env(&project, CommandSpec::new("meld"), |_| false).unwrap();
+        let launch = release_spell_env(&project, CommandSpec::new("meld"), |_| false, |_| {});
         assert_eq!(launch.env_value(source), None);
     }
 
@@ -833,8 +876,19 @@ mod tests {
         let fixture = Fixture::new();
         fixture.installed();
 
-        fixture.run().unwrap();
+        let mut notices = Vec::new();
+        run_with_notices(
+            &fixture.project,
+            &fixture.stack.runner(),
+            &fixture.stack.inspector(),
+            |line| notices.push(line.to_owned()),
+        )
+        .unwrap();
 
+        assert!(matches!(notices.as_slice(), [line]
+            if line.contains("No client folder is set for this Realm")
+                && line.contains("Meld will use the one it already knows")
+                && line.contains("`lyracore config set client-data PATH`")));
         assert_eq!(fixture.launch().env_value("MELD_WOW_PATH"), None);
     }
 }
