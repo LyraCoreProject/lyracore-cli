@@ -96,25 +96,29 @@ fn wow_client_folder(project: &ProjectLayout) -> Result<Option<PathBuf>> {
 /// Builds in a sibling `.partial` folder and renames it into place, so an interrupted build is
 /// never mistaken for an installed one.
 fn build(runner: &dyn ProcessRunner, rev: &str, install: &Path) -> Result<()> {
-    require_prerequisites(runner)?;
-    println!("preparing Meld (first run, this takes a few minutes)...");
     let staging = install.with_extension("partial");
-    if staging.exists() {
-        std::fs::remove_dir_all(&staging)?;
+    if let Some(parent) = install.parent() {
+        std::fs::create_dir_all(parent)?;
     }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(install.with_extension("lock"))?;
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(std::io::Error::from)?;
+    if install.join(MELD_BINARY).is_file() {
+        return Ok(());
+    }
+
+    require_prerequisites(runner)?;
+    println!("preparing Meld (this may take a few minutes)...");
     std::fs::create_dir_all(&staging)?;
-    let built = fetch_and_build(runner, rev, &staging).and_then(|()| {
-        if staging.join(MELD_BINARY).is_file() {
-            Ok(())
-        } else {
-            Err(Error::Process(format!(
-                "`make {MAKE_TARGET}` reported success but left no {MELD_BINARY}"
-            )))
-        }
-    });
-    if let Err(error) = built {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(error);
+    fetch_and_build(runner, rev, &staging)?;
+    if !staging.join(MELD_BINARY).is_file() {
+        return Err(Error::Process(format!(
+            "`make {MAKE_TARGET}` reported success but left no {MELD_BINARY}"
+        )));
     }
     if install.exists() {
         std::fs::remove_dir_all(install)?;
@@ -134,19 +138,31 @@ fn fetch_and_build(runner: &dyn ProcessRunner, rev: &str, staging: &Path) -> Res
                 ))
             })
     };
-    git(CommandSpec::new("git").arg("init").arg("--quiet"))?;
-    git(CommandSpec::new("git")
-        .arg("fetch")
-        .arg("--quiet")
-        .arg("--depth")
-        .arg("1")
-        .arg("--")
-        .arg(MELD_REPOSITORY)
-        .arg(rev))?;
-    git(CommandSpec::new("git")
-        .arg("checkout")
-        .arg("--detach")
-        .arg("FETCH_HEAD"))?;
+    // A failed build stays in staging. Reuse it only if its checkout is at the pinned commit.
+    let head = CommandSpec::new("git")
+        .arg("--git-dir=.git")
+        .arg("rev-parse")
+        .arg("--verify")
+        .arg("HEAD")
+        .cwd(staging);
+    if !runner
+        .run_and_wait(&head)
+        .is_ok_and(|sha| sha.trim() == rev)
+    {
+        git(CommandSpec::new("git").arg("init").arg("--quiet"))?;
+        git(CommandSpec::new("git")
+            .arg("fetch")
+            .arg("--quiet")
+            .arg("--depth")
+            .arg("1")
+            .arg("--")
+            .arg(MELD_REPOSITORY)
+            .arg(rev))?;
+        git(CommandSpec::new("git")
+            .arg("checkout")
+            .arg("--detach")
+            .arg("FETCH_HEAD"))?;
+    }
 
     let build = CommandSpec::new("make").cwd(staging).arg(MAKE_TARGET);
     runner
@@ -175,6 +191,47 @@ fn require_prerequisites(runner: &dyn ProcessRunner) -> Result<()> {
         {
             return Err(Error::PrerequisiteMissing(format!(
                 "`{program}` is needed to build Meld; {hint}"
+            )));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    for (command, needed, debian, fedora, arch) in [
+        (
+            CommandSpec::new("cc").arg("--version"),
+            "a C compiler (`cc`)",
+            "build-essential",
+            "gcc",
+            "gcc",
+        ),
+        (
+            CommandSpec::new("pkg-config").arg("--version"),
+            "`pkg-config`",
+            "pkg-config",
+            "pkgconf-pkg-config",
+            "pkgconf",
+        ),
+        (
+            CommandSpec::new("pkg-config")
+                .arg("--exists")
+                .arg("gtk+-3.0"),
+            "`gtk+-3.0`",
+            "libgtk-3-dev",
+            "gtk3-devel",
+            "gtk3",
+        ),
+        (
+            CommandSpec::new("pkg-config")
+                .arg("--exists")
+                .arg("webkit2gtk-4.1"),
+            "`webkit2gtk-4.1`",
+            "libwebkit2gtk-4.1-dev",
+            "webkit2gtk4.1-devel",
+            "webkit2gtk-4.1",
+        ),
+    ] {
+        if runner.run_capturing_stderr(&command).is_err() {
+            return Err(Error::PrerequisiteMissing(format!(
+                "Meld needs {needed} to build. Install `{debian}` on Debian/Ubuntu, `{fedora}` on Fedora, or `{arch}` on Arch."
             )));
         }
     }
@@ -341,6 +398,59 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_linux_build_dependencies_name_each_distributions_package_before_fetch() {
+        for (command, names) in [
+            (
+                "cc --version",
+                ["C compiler", "`build-essential`", "`gcc`", "`gcc`"],
+            ),
+            (
+                "pkg-config --version",
+                [
+                    "`pkg-config`",
+                    "`pkg-config`",
+                    "`pkgconf-pkg-config`",
+                    "`pkgconf`",
+                ],
+            ),
+            (
+                "pkg-config --exists gtk+-3.0",
+                ["`gtk+-3.0`", "`libgtk-3-dev`", "`gtk3-devel`", "`gtk3`"],
+            ),
+            (
+                "pkg-config --exists webkit2gtk-4.1",
+                [
+                    "`webkit2gtk-4.1`",
+                    "`libwebkit2gtk-4.1-dev`",
+                    "`webkit2gtk4.1-devel`",
+                    "`webkit2gtk-4.1`",
+                ],
+            ),
+        ] {
+            let fixture = Fixture::new();
+            fixture.stack.clone().fail_on(command, "not found");
+
+            let error = fixture.run().unwrap_err().to_string();
+
+            let [needed, debian, fedora, arch] = names;
+            for expected in [
+                needed.to_owned(),
+                format!("{debian} on Debian/Ubuntu"),
+                format!("{fedora} on Fedora"),
+                format!("{arch} on Arch"),
+            ] {
+                assert!(error.contains(&expected), "{command}: {error}");
+            }
+            assert!(!fixture
+                .stack
+                .rendered()
+                .iter()
+                .any(|cmd| cmd.starts_with("git ")));
+        }
+    }
+
     #[test]
     fn the_first_run_fetches_the_pinned_commit_builds_it_and_launches_it() {
         let fixture = Fixture::new();
@@ -351,11 +461,12 @@ mod tests {
         let rendered = fixture.stack.rendered();
         let work: Vec<&String> = rendered
             .iter()
-            .filter(|command| !command.contains("version"))
+            .filter(|command| !command.contains("version") && !command.starts_with("pkg-config "))
             .collect();
         assert_eq!(
             work,
             vec![
+                "git --git-dir=.git rev-parse --verify HEAD",
                 "git init --quiet",
                 &format!(
                     "git fetch --quiet --depth 1 -- https://github.com/LyraCoreProject/Meld.git {REV}"
@@ -397,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_build_leaves_nothing_that_looks_installed() {
+    fn a_failed_build_keeps_the_checkout_for_a_retry() {
         let mut fixture = Fixture::new();
         fixture.stack = fixture.stack.clone().fail_on("make build", "compile error");
 
@@ -405,7 +516,23 @@ mod tests {
 
         assert!(error.contains("building Meld failed"), "{error}");
         assert!(!fixture.install().exists());
-        assert!(!fixture.install().with_extension("partial").exists());
+        assert!(fixture.install().with_extension("partial").is_dir());
+
+        fixture.stack = FakeStack::new()
+            .with_process(42, "native host")
+            .with_port(ProjectLayout::STDB_PORT)
+            .with_stdout(
+                "git --git-dir=.git rev-parse --verify HEAD",
+                &format!("{REV}\n"),
+            );
+        fixture.run().unwrap();
+
+        assert!(fixture.install().join(MELD_BINARY).is_file());
+        assert!(!fixture
+            .stack
+            .rendered()
+            .iter()
+            .any(|command| command.starts_with("git fetch")));
     }
 
     #[test]

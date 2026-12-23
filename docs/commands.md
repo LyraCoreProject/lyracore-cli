@@ -205,6 +205,10 @@ copyrighted game world and that LyraCore never distributes it or databases built
 Operator supplies their own 1.12.1 client and is responsible for rights to those files. Only a typed `yes` or `--accept` proceeds; anything else exits 2 having run nothing.
 There is no terminal-less default: `import` with no TTY and no `--accept` refuses.
 
+A new import removes World Editor edits to spawns, patrols, gameobjects and
+imported creatures, items and spells. Items, creatures and spells created
+in the editor stay.
+
 The CLI verifies the snapshot, finds the client’s `Data/` directory and prepares the importer.
 A Release uses its prebuilt importer. A Source Checkout builds it with Cargo. For each
 destination, the CLI runs the importer modes, re-arms runtime schedules and checks the content.
@@ -1532,6 +1536,9 @@ SpacetimeDB reports a failure, for example a malformed query.
 ./lyracore editor
 ```
 
+The World Editor needs a LyraCore Source Checkout for now. In a Release Project Folder,
+use `lyracore start` to start the Realm.
+
 Starts [Meld](https://github.com/LyraCoreProject/Meld), a 1.12 world editor, connected to the local Native
 Host. Spawn edits go live through the Module's operator reducers. The command runs Meld in the
 foreground; close the window or press Ctrl+C to stop it.
@@ -1539,9 +1546,18 @@ foreground; close the window or press Ctrl+C to stop it.
 `.lyracore-editor-rev` in this checkout holds the Meld commit to run, one 40-character lowercase hex
 SHA. The first run for a commit fetches it over anonymous HTTPS and builds it with Meld's Makefile
 (`make build`, or `make build-darwin` on macOS) into `.lyracore/editor/<rev>/`. That build takes a
-few minutes and needs `git`, `make`, `go` and `bun`; on Linux it also needs the GTK 3 and
-WebKitGTK 4.1 development packages. Later runs reuse the build. An interrupted build leaves nothing
-that counts as installed.
+few minutes and needs `git`, `make`, `go` and `bun`. On Linux, the first build also
+checks for these dependencies before downloading Meld:
+
+| Dependency | Debian/Ubuntu | Fedora | Arch |
+|---|---|---|---|
+| C compiler | `build-essential` | `gcc` | `gcc` |
+| pkg-config | `pkg-config` | `pkgconf-pkg-config` | `pkgconf` |
+| GTK 3 | `libgtk-3-dev` | `gtk3-devel` | `gtk3` |
+| WebKitGTK 4.1 | `libwebkit2gtk-4.1-dev` | `webkit2gtk4.1-devel` | `webkit2gtk-4.1` |
+
+Later runs reuse the installed build. If the build fails after checkout, a retry reuses
+the pinned checkout.
 
 The Native Host must be running, so start it with `lyracore dev up` first. Meld reads four
 variables:
