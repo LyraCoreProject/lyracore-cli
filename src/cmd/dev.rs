@@ -105,6 +105,28 @@ impl Progress {
     }
 }
 
+struct RealmStartLock(std::fs::File);
+
+impl RealmStartLock {
+    fn acquire(state_dir: &std::path::Path) -> Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(state_dir.join("start.lock"))?;
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .map_err(|error| Error::Process(format!("could not lock Realm startup: {error}")))?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for RealmStartLock {
+    fn drop(&mut self) {
+        // A fork can retain the same open file description until exec closes its copy.
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
 pub struct DevManager {
     project: ProjectLayout,
     state: RuntimeState,
@@ -192,13 +214,7 @@ impl DevManager {
         bind: ClientBind,
     ) -> Result<()> {
         // A second start must not rotate the log while the first is launching its Host.
-        let lock = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.project.state_dir.join("start.lock"))?;
-        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-            .map_err(|error| Error::Process(format!("could not lock Realm startup: {error}")))?;
+        let _lock = RealmStartLock::acquire(&self.project.state_dir)?;
         let mut spawned = None;
         let result = self.up_native_tracking_spawn(
             runner,
@@ -1390,6 +1406,22 @@ mod tests {
     use crate::http::fake::{FakeHttp, MINTED_TOKEN};
     use crate::proc::fake::{Call, FakeStack, FAKE_TOKEN};
     use tempfile::TempDir;
+
+    #[test]
+    fn realm_start_unlocks_even_if_a_fork_still_holds_the_descriptor() {
+        let realm = TempDir::new().unwrap();
+        let other_realm = TempDir::new().unwrap();
+        let first = RealmStartLock::acquire(realm.path()).unwrap();
+        // A duplicate models the child's inherited descriptor without racing a real fork.
+        let inherited = first.0.try_clone().unwrap();
+        assert!(RealmStartLock::acquire(realm.path()).is_err());
+        let _other = RealmStartLock::acquire(other_realm.path()).unwrap();
+
+        drop(first);
+
+        let _next = RealmStartLock::acquire(realm.path()).unwrap();
+        drop(inherited);
+    }
 
     fn record(pid: u32, identity: &str) -> ProcessRecord {
         ProcessRecord {
