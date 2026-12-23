@@ -1,9 +1,10 @@
-//! `lyracore editor`: build the pinned Meld world editor once, then run it against the local
+//! `lyracore editor`: run the bundled or locally built Meld World Editor against the local
 //! Native Host. The `MELD_*` variables are Meld's launch contract; see docs/commands.md#editor.
-use crate::cmd::client;
+use crate::cmd::{client, import};
 use crate::config::Config;
 use crate::proc::{CommandSpec, ProcessInspector, ProcessRunner};
 use crate::project::ProjectLayout;
+use crate::release::Release;
 use crate::{Error, Result};
 use std::path::{Path, PathBuf};
 
@@ -22,7 +23,19 @@ pub fn run(
     runner: &dyn ProcessRunner,
     inspector: &dyn ProcessInspector,
 ) -> Result<()> {
-    let rev = read_pin(project)?;
+    let (binary, cwd, rev) = if let Some(release) = project.release() {
+        let binary = release.dir.join(Release::EDITOR);
+        if !binary.is_file() {
+            return Err(Error::Usage(
+                "This Release was built without the World Editor.".into(),
+            ));
+        }
+        (binary, project.root.clone(), None)
+    } else {
+        let rev = read_pin(project)?;
+        let install = project.editor_install(&rev);
+        (install.join(MELD_BINARY), install, Some(rev))
+    };
     if !project.has_native_host() {
         return Err(Error::Usage(
             "lyracore editor needs a Native Host checkout (native-host/prepare-host.py)".into(),
@@ -31,34 +44,87 @@ pub fn run(
     crate::cmd::publish::require_native_host(project, inspector, &project.stdb_uri()).map_err(
         |error| {
             Error::Usage(format!(
-                "lyracore editor needs the local Native Host running; run `lyracore dev up` \
-                 first ({error})"
+                "lyracore editor needs the local Native Host running. Run `{}` first ({error})",
+                project.start_command(),
             ))
         },
     )?;
     crate::token::native_owner(project)?;
     let wow_path = wow_client_folder(project)?;
 
-    let install = project.editor_install(&rev);
-    if !install.join(MELD_BINARY).is_file() {
-        build(runner, &rev, &install)?;
+    if let Some(rev) = rev.filter(|_| !binary.is_file()) {
+        build(runner, &rev, &cwd)?;
     }
+    #[cfg(target_os = "linux")]
+    require_libraries(runner, &binary)?;
 
     let token_file = project.token_file();
     let token_file = std::fs::canonicalize(&token_file).unwrap_or(token_file);
-    let mut launch = CommandSpec::new(install.join(MELD_BINARY).to_string_lossy())
-        .cwd(install.clone())
+    let mut launch = CommandSpec::new(binary.to_string_lossy())
+        .cwd(cwd)
         .env("MELD_LYRACORE_URL", project.stdb_uri())
         .env("MELD_LYRACORE_DATABASE", ProjectLayout::DATABASE)
         .env("MELD_LYRACORE_TOKEN_FILE", token_file.to_string_lossy());
     if let Some(wow_path) = wow_path {
         launch = launch.env("MELD_WOW_PATH", wow_path.to_string_lossy());
     }
+    if project.release().is_some() {
+        launch = release_spell_env(project, launch, |name| std::env::var_os(name).is_some())?;
+    }
     println!(
         "starting Meld on {} (close it or press Ctrl+C to stop)",
         project.stdb_uri()
     );
     runner.run_streaming(&launch)
+}
+
+fn release_spell_env(
+    project: &ProjectLayout,
+    mut launch: CommandSpec,
+    env_is_set: impl Fn(&str) -> bool,
+) -> Result<CommandSpec> {
+    const COMPILER: &str = "MELD_LYRACORE_SPELL_COMPILER";
+    const WORLD_SOURCE: &str = "MELD_LYRACORE_WORLD_SOURCE";
+
+    if !env_is_set(COMPILER) {
+        launch = launch.env(COMPILER, project.importer_bin().to_string_lossy());
+    }
+    if !env_is_set(WORLD_SOURCE) && project.root.join(import::SOURCE_REPORT).try_exists()? {
+        // Only spell edits read the World Source, so a missing one must not stop the editor.
+        match import::world_snapshot(project) {
+            Ok(snapshot) => {
+                let sqlite = project.root.join(snapshot.sqlite_path).canonicalize()?;
+                launch = launch.env(WORLD_SOURCE, sqlite.to_string_lossy());
+            }
+            Err(error) => println!("spells cannot be edited: {error}"),
+        }
+    }
+    Ok(launch)
+}
+
+#[cfg(target_os = "linux")]
+fn require_libraries(runner: &dyn ProcessRunner, binary: &Path) -> Result<()> {
+    let output = runner.run_capturing_stderr(
+        &CommandSpec::new("ldd")
+            .arg(binary.to_string_lossy())
+            .env("LC_ALL", "C"),
+    )?;
+    let missing: Vec<_> = output
+        .lines()
+        .filter_map(|line| {
+            let (library, target) = line.split_once("=>")?;
+            (target.trim() == "not found").then(|| library.trim())
+        })
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(Error::PrerequisiteMissing(format!(
+        "the World Editor is missing shared libraries: {}. For WebKitGTK 4.1, install \
+         `libwebkit2gtk-4.1-0` on Debian/Ubuntu, `webkit2gtk-4.1` on Arch, or \
+         `webkit2gtk4.1` on Fedora.",
+        missing.join(", ")
+    )))
 }
 
 fn read_pin(project: &ProjectLayout) -> Result<String> {
@@ -263,30 +329,11 @@ mod tests {
             std::fs::write(tmp.path().join("native-host/prepare-host.py"), "").unwrap();
             let project = ProjectLayout::from_root(tmp.path()).unwrap();
             std::fs::write(project.editor_pin(), format!("{REV}\n")).unwrap();
-            std::fs::create_dir_all(&project.state_dir).unwrap();
-            std::fs::write(project.token_file(), TOKEN).unwrap();
-            std::fs::write(
-                project.native_cli_config(),
-                format!("spacetimedb_token = \"{TOKEN}\""),
-            )
-            .unwrap();
-            RuntimeState {
-                native_runtime: true,
-                spacetime: Some(ProcessRecord {
-                    pid: 42,
-                    identity: "native host".into(),
-                }),
-                ..Default::default()
-            }
-            .save(&project.state_file())
-            .unwrap();
+            let stack = running_host(&project);
             let meld = tmp.path().join("meld-source");
             std::fs::create_dir_all(meld.join(MELD_BINARY).parent().unwrap()).unwrap();
             std::fs::write(meld.join(MELD_BINARY), "").unwrap();
-            let stack = FakeStack::new()
-                .with_process(42, "native host")
-                .with_port(ProjectLayout::STDB_PORT)
-                .with_git_clone(&meld);
+            let stack = stack.with_git_clone(&meld);
             Self {
                 tmp,
                 project,
@@ -318,6 +365,194 @@ mod tests {
                 })
                 .expect("Meld was launched")
         }
+    }
+
+    fn running_host(project: &ProjectLayout) -> FakeStack {
+        std::fs::create_dir_all(&project.state_dir).unwrap();
+        std::fs::write(project.token_file(), TOKEN).unwrap();
+        std::fs::write(
+            project.native_cli_config(),
+            format!("spacetimedb_token = \"{TOKEN}\""),
+        )
+        .unwrap();
+        RuntimeState {
+            native_runtime: true,
+            spacetime: Some(ProcessRecord {
+                pid: 42,
+                identity: "native host".into(),
+            }),
+            ..Default::default()
+        }
+        .save(&project.state_file())
+        .unwrap();
+        FakeStack::new()
+            .with_process(42, "native host")
+            .with_port(project.http_port)
+    }
+
+    fn release_project(tmp: &TempDir) -> (ProjectLayout, Release) {
+        let release = crate::release::tests::release(
+            &tmp.path().join("release"),
+            &crate::release::tests::manifest(),
+        );
+        let folder =
+            crate::cmd::init::run_with_port(&tmp.path().join("realm"), Some(&release), 13001)
+                .unwrap();
+        let project = ProjectLayout::from_project_folder(&folder, release.clone()).unwrap();
+        (project, release)
+    }
+
+    #[test]
+    fn a_release_uses_its_bundled_editor_and_the_project_folders_port_and_client_data() {
+        let tmp = TempDir::new().unwrap();
+        let (project, release) = release_project(&tmp);
+        let binary = release.dir.join(Release::EDITOR);
+        std::fs::write(&binary, "").unwrap();
+        let stack = running_host(&project);
+        let data = project.root.join("wow/Data");
+        std::fs::create_dir_all(&data).unwrap();
+        for archive in ["dbc.MPQ", "terrain.MPQ", "model.MPQ", "wmo.MPQ"] {
+            std::fs::write(data.join(archive), "").unwrap();
+        }
+        Config {
+            client_data: Some("wow/Data".into()),
+        }
+        .save(&project.config_file())
+        .unwrap();
+
+        run(&project, &stack.runner(), &stack.inspector()).unwrap();
+
+        #[cfg(target_os = "linux")]
+        assert!(matches!(stack.calls().first(), Some(Call::Wait(spec)) if spec.program() == "ldd"));
+        let calls = stack.calls();
+        let Some(Call::Stream(launch)) = calls.last() else {
+            panic!("Meld was not launched");
+        };
+        assert_eq!(launch.program(), binary.to_string_lossy());
+        assert_eq!(launch.cwd_value(), Some(project.root.as_path()));
+        assert_eq!(
+            launch.env_value("MELD_LYRACORE_URL"),
+            Some("http://127.0.0.1:13001")
+        );
+        assert_eq!(launch.env_value("MELD_LYRACORE_DATABASE"), Some("lyracore"));
+        let token = project.token_file().canonicalize().unwrap();
+        assert_eq!(
+            launch.env_value("MELD_LYRACORE_TOKEN_FILE"),
+            Some(token.to_string_lossy().as_ref())
+        );
+        let wow = data.parent().unwrap().canonicalize().unwrap();
+        assert_eq!(
+            launch.env_value("MELD_WOW_PATH"),
+            Some(wow.to_string_lossy().as_ref())
+        );
+        assert!(calls.iter().all(|call| match call {
+            Call::Wait(spec) => spec.program() == "ldd",
+            Call::Stream(spec) => spec.program() == binary.to_string_lossy(),
+            _ => false,
+        }));
+        assert!(!project.editor_pin().exists());
+        assert!(!project.state_dir.join("editor").exists());
+    }
+
+    #[test]
+    fn a_release_without_an_editor_says_so_before_checking_the_host() {
+        let tmp = TempDir::new().unwrap();
+        let (project, _) = release_project(&tmp);
+        let stack = FakeStack::new();
+
+        let error = run(&project, &stack.runner(), &stack.inspector()).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("This Release was built without the World Editor"),
+            "{error}"
+        );
+        assert!(stack.calls().is_empty());
+    }
+
+    #[test]
+    fn a_release_editor_with_a_stopped_host_points_to_start() {
+        let tmp = TempDir::new().unwrap();
+        let (project, release) = release_project(&tmp);
+        std::fs::write(release.dir.join(Release::EDITOR), "").unwrap();
+        let stack = FakeStack::new();
+
+        let error = run(&project, &stack.runner(), &stack.inspector())
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("Run `lyracore start` first"), "{error}");
+        assert!(!error.contains("dev up"), "{error}");
+        assert!(stack.calls().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_release_editor_names_missing_libraries_and_the_runtime_packages() {
+        let tmp = TempDir::new().unwrap();
+        let (project, release) = release_project(&tmp);
+        let binary = release.dir.join(Release::EDITOR);
+        std::fs::write(&binary, "").unwrap();
+        let stack = running_host(&project).with_stdout(
+            "ldd ",
+            "\tlibwebkit2gtk-4.1.so.0 => not found\n\tlibgtk-3.so.0 => /lib/libgtk-3.so.0 (0x123)\n",
+        );
+
+        let error = run(&project, &stack.runner(), &stack.inspector())
+            .unwrap_err()
+            .to_string();
+
+        for expected in [
+            "libwebkit2gtk-4.1.so.0",
+            "`libwebkit2gtk-4.1-0` on Debian/Ubuntu",
+            "`webkit2gtk-4.1` on Arch",
+            "`webkit2gtk4.1` on Fedora",
+        ] {
+            assert!(error.contains(expected), "{error}");
+        }
+        assert!(!error.contains("libgtk-3"), "{error}");
+        assert_eq!(stack.rendered(), [format!("ldd {}", binary.display())]);
+    }
+
+    #[test]
+    fn release_spell_defaults_use_the_bundled_importer_and_respect_overrides() {
+        let tmp = TempDir::new().unwrap();
+        let (project, release) = release_project(&tmp);
+        let compiler = "MELD_LYRACORE_SPELL_COMPILER";
+        let source = "MELD_LYRACORE_WORLD_SOURCE";
+
+        let launch = release_spell_env(&project, CommandSpec::new("meld"), |_| false).unwrap();
+        assert_eq!(
+            launch.env_value(compiler),
+            Some(release.importer_bin().to_string_lossy().as_ref())
+        );
+        assert_eq!(launch.env_value(source), None);
+
+        import::stage_test_snapshot(&project);
+        let sqlite = project.world_source_dir().join("fixture.sqlite");
+
+        let launch =
+            release_spell_env(&project, CommandSpec::new("meld"), |name| name == compiler).unwrap();
+        let sqlite = sqlite.canonicalize().unwrap();
+        assert_eq!(launch.env_value(compiler), None);
+        assert_eq!(
+            launch.env_value(source),
+            Some(sqlite.to_string_lossy().as_ref())
+        );
+
+        let launch =
+            release_spell_env(&project, CommandSpec::new("meld"), |name| name == source).unwrap();
+        assert_eq!(
+            launch.env_value(compiler),
+            Some(release.importer_bin().to_string_lossy().as_ref())
+        );
+        assert_eq!(launch.env_value(source), None);
+
+        // A fetch report whose database is gone leaves spells out and still starts the editor.
+        std::fs::remove_file(&sqlite).unwrap();
+        let launch = release_spell_env(&project, CommandSpec::new("meld"), |_| false).unwrap();
+        assert_eq!(launch.env_value(source), None);
     }
 
     #[test]
@@ -461,7 +696,11 @@ mod tests {
         let rendered = fixture.stack.rendered();
         let work: Vec<&String> = rendered
             .iter()
-            .filter(|command| !command.contains("version") && !command.starts_with("pkg-config "))
+            .filter(|command| {
+                !command.contains("version")
+                    && !command.starts_with("pkg-config ")
+                    && !command.starts_with("ldd ")
+            })
             .collect();
         assert_eq!(
             work,
@@ -499,11 +738,15 @@ mod tests {
 
         assert_eq!(
             fixture.stack.rendered(),
-            vec![fixture
-                .install()
-                .join(MELD_BINARY)
-                .to_string_lossy()
-                .into_owned()]
+            [
+                #[cfg(target_os = "linux")]
+                format!("ldd {}", fixture.install().join(MELD_BINARY).display()),
+                fixture
+                    .install()
+                    .join(MELD_BINARY)
+                    .to_string_lossy()
+                    .into_owned(),
+            ]
         );
     }
 

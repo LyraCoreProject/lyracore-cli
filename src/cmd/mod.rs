@@ -409,10 +409,11 @@ fn parse_build(args: &[&str]) -> Result<Command> {
         let slot = match *flag {
             "--version" => &mut options.version,
             "--out" => &mut options.out,
+            "--editor" => &mut options.editor,
             other => {
                 return Err(Error::Usage(format!(
                     "unknown `build` option '{other}'; usage: lyracore build [--version VERSION] \
-                     [--out DIR]"
+                     [--out DIR] [--editor DIR]"
                 )))
             }
         };
@@ -461,6 +462,7 @@ impl Command {
             | Command::ImportWorld(_)
             | Command::ImportCheck { .. }
             | Command::ImportVmaps { .. }
+            | Command::Editor
             | Command::ConfigShow
             | Command::ConfigSetClientData { .. }
             | Command::PackagesAdd { .. }
@@ -475,7 +477,6 @@ impl Command {
             | Command::PackagesConfig(_) => Place::Either,
             Command::Doctor
             | Command::Preflight
-            | Command::Editor
             | Command::Bindings { .. }
             | Command::Publish { .. }
             | Command::DevUp { .. }
@@ -504,9 +505,6 @@ impl Command {
                     "`lyracore {name}` is for a Source Checkout. In a project folder, use \
                      `lyracore start`, `stop`, `status` and `logs`."
                 ),
-                Command::Editor => "The World Editor needs a LyraCore Source Checkout for now. \
-                     To start the Realm in this Release Project Folder, use `lyracore start`."
-                    .to_string(),
                 Command::Build(_) => "`lyracore build` makes a Release from a Source Checkout; \
                      clone LyraCore to build one."
                     .to_string(),
@@ -1129,17 +1127,6 @@ mod tests {
             .check_place(&project, "dev up")
             .unwrap_err();
         assert!(error.to_string().contains("`lyracore start`"), "{error}");
-        let error = command(&["editor"])
-            .check_place(&project, "editor")
-            .unwrap_err();
-        assert_eq!(error.exit_code(), crate::error::EXIT_USAGE);
-        let message = error.to_string();
-        assert!(
-            message.contains("World Editor needs a LyraCore Source Checkout for now"),
-            "{message}"
-        );
-        assert!(message.contains("`lyracore start`"), "{message}");
-        assert!(!message.contains("dev up"), "{message}");
         for args in [
             &["build"][..],
             &["publish"],
@@ -1156,6 +1143,7 @@ mod tests {
             &["logs"],
             &["import", "--accept"],
             &["account", "create", "ALICE"],
+            &["editor"],
             &["packages", "apply"],
         ] {
             command(args).check_place(&project, args[0]).unwrap();
@@ -1182,12 +1170,21 @@ mod tests {
     }
 
     #[test]
-    fn build_takes_a_version_and_an_output_folder_once_each() {
+    fn build_takes_a_version_output_folder_and_editor_folder_once_each() {
         assert_eq!(
-            command(&["build", "--out", "dist", "--version", "0.1.0-alpha.1"]),
+            command(&[
+                "build",
+                "--out",
+                "dist",
+                "--version",
+                "0.1.0-alpha.1",
+                "--editor",
+                "meld"
+            ]),
             Command::Build(build::BuildOptions {
                 version: Some("0.1.0-alpha.1".into()),
                 out: Some("dist".into()),
+                editor: Some("meld".into()),
             })
         );
         let args = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
@@ -1195,6 +1192,8 @@ mod tests {
             &["build", "--version"][..],
             &["build", "--version", "1", "--version", "2"],
             &["build", "--target", "x"],
+            &["build", "--editor"],
+            &["build", "--editor", "one", "--editor", "two"],
         ] {
             assert!(Command::parse(&args(bad)).is_err(), "{bad:?}");
         }
