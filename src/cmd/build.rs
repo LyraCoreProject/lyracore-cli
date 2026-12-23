@@ -795,6 +795,24 @@ mod tests {
     }
 
     #[test]
+    fn release_build_reads_the_commit_from_the_verified_packages_checkout() {
+        let tmp = TempDir::new().unwrap();
+        let checkout = Path::new("official-packages");
+        let dir = tmp.path().join(checkout);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let stack =
+            FakeStack::new().with_stdout("git rev-parse --verify HEAD", &format!("{COMMIT}\n"));
+
+        let commit = official_packages_commit(tmp.path(), &stack.runner(), checkout).unwrap();
+
+        assert_eq!(commit, COMMIT);
+        assert!(matches!(
+            stack.calls().as_slice(),
+            [Call::Wait(spec)] if spec.cwd_value() == Some(dir.as_path())
+        ));
+    }
+
+    #[test]
     fn a_build_lays_out_a_release_with_its_manifest_and_archive() {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
