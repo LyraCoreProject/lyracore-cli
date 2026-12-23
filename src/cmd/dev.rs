@@ -191,6 +191,14 @@ impl DevManager {
         http: &dyn HttpClient,
         bind: ClientBind,
     ) -> Result<()> {
+        // A second start must not rotate the log while the first is launching its Host.
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.project.state_dir.join("start.lock"))?;
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .map_err(|error| Error::Process(format!("could not lock Realm startup: {error}")))?;
         let mut spawned = None;
         let result = self.up_native_tracking_spawn(
             runner,
@@ -740,6 +748,9 @@ impl DevManager {
             component.as_str(),
             path.display()
         );
+        if self.project.release().is_some() {
+            message.push_str(". Run `lyracore logs` for Host tracing.");
+        }
         let mut log = Vec::new();
         if crate::cmd::logs::show(&path, false, &mut log).is_ok() {
             let text = String::from_utf8_lossy(&log);
@@ -1025,6 +1036,23 @@ impl DevManager {
                     );
                 }
                 Err(e) => return Err(e.into()),
+            }
+        }
+        if self.project.release().is_some() {
+            let directory = self.project.logs_dir.join(native::RELEASE_LOG_SUBDIR);
+            let files = super::logs::rolling_files(&directory)?;
+            let from = if all {
+                0
+            } else {
+                files.len().saturating_sub(1)
+            };
+            for path in &files[from..] {
+                println!("=== Native Host — {} ===", path.display());
+                match super::logs::show(path, all, &mut std::io::stdout().lock()) {
+                    // The oldest file may have expired between listing and opening it.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    result => result?,
+                }
             }
         }
         Ok(())

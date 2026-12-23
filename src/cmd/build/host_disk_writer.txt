@@ -1,0 +1,17 @@
+    let disk_dir = release_logs
+        .as_deref()
+        .or_else(|| opts.disk_logging.as_ref().map(AsRef::as_ref));
+    let file_fmt_layer = if let Some(logs_dir) = disk_dir {
+        let builder = if release_logs.is_some() {
+            rolling::Builder::new()
+                .rotation(rolling::Rotation::DAILY)
+                .max_log_files(7)
+        } else {
+            rolling::Builder::new()
+        };
+        let roller = builder
+            .filename_prefix(if release_logs.is_some() {
+                "host".to_owned()
+            } else {
+                LogsDir::filename_prefix(&opts.edition)
+            })

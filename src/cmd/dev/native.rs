@@ -62,7 +62,7 @@ fn native_jwt_keys(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Resul
                 .arg("-pkeyopt")
                 .arg("ec_param_enc:named_curve"),
         )?);
-        persist_native_key(&directory, &private, private_pem.as_bytes())?;
+        persist_new_private_file(&directory, &private, private_pem.as_bytes())?;
     }
     jwt_openssl(
         runner,
@@ -82,7 +82,7 @@ fn native_jwt_keys(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Resul
             .arg("-pubout"),
     )?;
     if !exists[1] {
-        persist_native_key(&directory, &public, derived.as_bytes())?;
+        persist_new_private_file(&directory, &public, derived.as_bytes())?;
     }
     let retained = jwt_openssl(
         runner,
@@ -107,13 +107,74 @@ fn jwt_openssl(runner: &dyn ProcessRunner, command: &CommandSpec) -> Result<Stri
     })
 }
 
-fn persist_native_key(directory: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+fn persist_new_private_file(directory: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
     temporary.write_all(bytes)?;
     match temporary.persist_noclobber(path) {
         Ok(_) => Ok(()),
         Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(error.error.into()),
+    }
+}
+
+pub(crate) const RELEASE_LOG_DIR: &str = "LYRACORE_RELEASE_LOG_DIR";
+pub(super) const RELEASE_LOG_SUBDIR: &str = "realm";
+
+const INFO_LOGS: &str = "[logs]\nlevel = \"info\"\n";
+
+// The upstream standalone template has no level and supplies these seven directives.
+const STOCK_LOG_DIRECTIVES: &[&str] = &[
+    "directives = [",
+    r#""spacetimedb=debug","#,
+    r#""spacetimedb_client_api=debug","#,
+    r#""spacetimedb_lib=debug","#,
+    r#""spacetimedb_standalone=debug","#,
+    r#""spacetimedb_commitlog=info","#,
+    r#""spacetimedb_durability=info","#,
+    r#""axum::rejection=trace","#,
+    "]",
+];
+
+fn release_log_config(config: &str) -> Option<String> {
+    let (start, header) = config
+        .match_indices("[logs]\n")
+        .find(|&(at, _)| at == 0 || config.as_bytes()[at - 1] == b'\n')?;
+    let settings = &config[start + header.len()..];
+    let end = settings.find("\n[").map_or(settings.len(), |at| at + 1);
+    let directives = settings[..end]
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'));
+    directives
+        .eq(STOCK_LOG_DIRECTIVES.iter().copied())
+        .then(|| format!("{}{INFO_LOGS}{}", &config[..start], &settings[end..]))
+}
+
+fn prepare_release_host_logs(data_dir: &Path, log: &Path) -> Result<()> {
+    let config_file = data_dir.join("config.toml");
+    match fs::read_to_string(&config_file) {
+        Ok(config) => {
+            if let Some(updated) = release_log_config(&config) {
+                let mut temporary = tempfile::NamedTempFile::new_in(data_dir)?;
+                temporary.write_all(updated.as_bytes())?;
+                temporary
+                    .persist(&config_file)
+                    .map_err(|error| error.error)?;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            persist_new_private_file(data_dir, &config_file, INFO_LOGS.as_bytes())?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+
+    match fs::rename(log, log.with_extension("log.1")) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::Process(format!(
+            "could not keep the previous Host log {}: {error}",
+            log.display()
+        ))),
     }
 }
 
@@ -311,9 +372,10 @@ impl DevManager {
                 }
             };
             let data_dir = self.project.state_dir.join("native-data");
-            // On other platforms, leave directory creation to the Host.
-            #[cfg(unix)]
-            crate::project::create_private_dir(&data_dir)?;
+            // On non-Unix development checkouts, leave directory creation to the Host.
+            if cfg!(unix) || self.project.release().is_some() {
+                crate::project::create_private_dir(&data_dir)?;
+            }
             let mut command = CommandSpec::new(host_bin.to_string_lossy())
                 .own_process_group()
                 .arg("start")
@@ -346,6 +408,16 @@ impl DevManager {
                 command = command.env_remove("LYRACORE_NATIVE_DEV");
             }
             let log = self.project.log_file(Component::Spacetime);
+            if self.project.release().is_some() {
+                prepare_release_host_logs(&data_dir, &log)?;
+                command = command.env(
+                    RELEASE_LOG_DIR,
+                    self.project
+                        .logs_dir
+                        .join(RELEASE_LOG_SUBDIR)
+                        .to_string_lossy(),
+                );
+            }
             self.state.native_log_start = match fs::metadata(log) {
                 Ok(metadata) => Some(metadata.len()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(0),
@@ -891,6 +963,7 @@ mod tests {
         assert_eq!(spawned.len(), 1);
         assert!(spawned[0].program().ends_with("/spacetimedb-standalone"));
         assert_eq!(spawned[0].env_value("LYRACORE_NATIVE_DEV"), None);
+        assert_eq!(spawned[0].env_value(RELEASE_LOG_DIR), None);
         assert!(spawned[0].removes_env("LYRACORE_NATIVE_DEV"));
         assert_eq!(
             spawned[0].env_value("LYRACORE_NATIVE_DATABASE"),
@@ -1079,6 +1152,68 @@ mod tests {
         let release = release(&tmp.path().join("release"), &manifest());
         let folder = crate::cmd::init::run(&tmp.path().join("realm"), Some(&release)).unwrap();
         ProjectLayout::from_project_folder(&folder, release).unwrap()
+    }
+
+    #[test]
+    fn release_start_uses_info_and_keeps_one_previous_host_log() {
+        let tmp = TempDir::new().unwrap();
+        let project = release_project(&tmp);
+        project.ensure_dirs().unwrap();
+        let log = project.log_file(Component::Spacetime);
+        let previous = log.with_extension("log.1");
+        fs::write(&log, "previous run").unwrap();
+        fs::write(&previous, "older run").unwrap();
+        let config = project.state_dir.join("native-data/config.toml");
+        let mut dev = DevManager::new(project).unwrap();
+        let stack = FakeStack::new();
+        let mut start = || {
+            dev.up(
+                &stack.runner(),
+                &stack.inspector(),
+                &FakeHttp::new(),
+                ClientBind::Loopback,
+                Topology::Single,
+            )
+            .unwrap();
+        };
+
+        start();
+        assert_eq!(fs::read_to_string(config).unwrap(), INFO_LOGS);
+        assert_eq!(fs::read_to_string(&previous).unwrap(), "previous run");
+        assert!(!log.exists());
+        let calls = stack.calls();
+        let host = calls
+            .iter()
+            .find_map(|call| match call {
+                Call::Spawn { spec, .. } => Some(spec),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            host.env_value(RELEASE_LOG_DIR),
+            log.parent().unwrap().join(RELEASE_LOG_SUBDIR).to_str()
+        );
+
+        fs::write(&log, "current run").unwrap();
+        start();
+        assert_eq!(fs::read_to_string(log).unwrap(), "current run");
+        assert_eq!(fs::read_to_string(previous).unwrap(), "previous run");
+    }
+
+    #[test]
+    fn only_the_generated_log_directives_are_replaced_on_upgrade() {
+        let other_settings = "[websocket]\nidle-timeout = \"30s\"\n";
+        let old_logs = format!(
+            "[logs]\n# Host defaults\n{}\n",
+            STOCK_LOG_DIRECTIVES.join("\n")
+        );
+        assert_eq!(
+            release_log_config(&format!("{old_logs}{other_settings}")),
+            Some(format!("{INFO_LOGS}{other_settings}"))
+        );
+        assert_eq!(release_log_config("[logs]\nlevel = \"debug\"\n"), None);
+        let custom = old_logs.replace("axum::rejection=trace", "axum::rejection=warn");
+        assert_eq!(release_log_config(&custom), None);
     }
 
     #[test]
