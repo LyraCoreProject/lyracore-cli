@@ -73,6 +73,10 @@ fn run_with_notices(
         .cwd(cwd)
         .env("MELD_LYRACORE_URL", project.stdb_uri())
         .env("MELD_LYRACORE_DATABASE", ProjectLayout::DATABASE)
+        .env(
+            "MELD_LYRACORE_PROJECT",
+            project.editor_project()?.to_string_lossy(),
+        )
         .env("MELD_LYRACORE_TOKEN_FILE", token_file.to_string_lossy());
     if let Some(wow_path) = wow_path {
         launch = launch.env("MELD_WOW_PATH", wow_path.to_string_lossy());
@@ -426,6 +430,15 @@ mod tests {
         (project, release)
     }
 
+    fn assert_editor_project(launch: &CommandSpec, path: &Path) {
+        assert!(path.is_absolute());
+        assert_eq!(
+            launch.env_value("MELD_LYRACORE_PROJECT"),
+            Some(path.to_string_lossy().as_ref())
+        );
+        assert!(!path.exists(), "only Meld should create the editor project");
+    }
+
     #[test]
     fn a_release_uses_its_bundled_editor_and_the_project_folders_port_and_client_data() {
         let tmp = TempDir::new().unwrap();
@@ -454,6 +467,7 @@ mod tests {
         };
         assert_eq!(launch.program(), binary.to_string_lossy());
         assert_eq!(launch.cwd_value(), Some(project.root.as_path()));
+        assert_editor_project(launch, &project.root.join("editor"));
         assert_eq!(
             launch.env_value("MELD_LYRACORE_URL"),
             Some("http://127.0.0.1:13001")
@@ -476,6 +490,23 @@ mod tests {
         }));
         assert!(!project.editor_pin().exists());
         assert!(!project.state_dir.join("editor").exists());
+    }
+
+    #[test]
+    fn a_release_editor_gets_the_project_even_without_client_data() {
+        let tmp = TempDir::new().unwrap();
+        let (project, release) = release_project(&tmp);
+        std::fs::write(release.dir.join(Release::EDITOR), "").unwrap();
+        let stack = running_host(&project);
+
+        run(&project, &stack.runner(), &stack.inspector()).unwrap();
+
+        let calls = stack.calls();
+        let Some(Call::Stream(launch)) = calls.last() else {
+            panic!("Meld was not launched");
+        };
+        assert_eq!(launch.env_value("MELD_WOW_PATH"), None);
+        assert_editor_project(launch, &project.root.join("editor"));
     }
 
     #[test]
@@ -852,6 +883,10 @@ mod tests {
         fixture.run().unwrap();
 
         let launch = fixture.launch();
+        assert_editor_project(
+            &launch,
+            &fixture.project.root.join(".lyracore/editor-project"),
+        );
         let token_file = std::fs::canonicalize(fixture.project.token_file()).unwrap();
         let wow = std::fs::canonicalize(fixture.tmp.path().join("wow")).unwrap();
         assert_eq!(
@@ -889,6 +924,11 @@ mod tests {
             if line.contains("No client folder is set for this Realm")
                 && line.contains("Meld will use the one it already knows")
                 && line.contains("`lyracore config set client-data PATH`")));
-        assert_eq!(fixture.launch().env_value("MELD_WOW_PATH"), None);
+        let launch = fixture.launch();
+        assert_eq!(launch.env_value("MELD_WOW_PATH"), None);
+        assert_editor_project(
+            &launch,
+            &fixture.project.root.join(".lyracore/editor-project"),
+        );
     }
 }
