@@ -369,6 +369,11 @@ pub fn run(
             &stage.join("share/importer").join(file),
         )?;
     }
+    use super::packages::official::{PACKAGE_API_DOC, RELEASE_PACKAGE_API_DOC};
+    copy(
+        &project.root.join(PACKAGE_API_DOC),
+        &stage.join(RELEASE_PACKAGE_API_DOC),
+    )?;
     for file in ["LICENSE-MIT", "LICENSE-APACHE"] {
         copy(&project.root.join(file), &stage.join("licenses").join(file))?;
     }
@@ -680,6 +685,10 @@ mod tests {
         ] {
             write(&root.join("importer/scripts").join(file), file);
         }
+        write(
+            &root.join("docs/package-api.md"),
+            "# Package API, version 5\n",
+        );
         for file in ["LICENSE-MIT", "LICENSE-APACHE"] {
             write(&root.join(file), file);
         }
@@ -797,6 +806,7 @@ mod tests {
             "libexec/lyracore-importer",
             "libexec/lyracore-delta-check",
             "libexec/bun",
+            "share/docs/package-api.md",
             "share/module.wasm",
             "share/importer/pull-vmangos.py",
             "share/importer/vmangos.lock",

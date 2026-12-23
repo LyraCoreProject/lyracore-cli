@@ -40,16 +40,20 @@ fn collection_source() -> GitSource {
 }
 
 /// Where a checkout states its Package API version, on the first line.
-const PACKAGE_API_DOC: &str = "docs/package-api.md";
+pub(crate) const PACKAGE_API_DOC: &str = "docs/package-api.md";
+pub(crate) const RELEASE_PACKAGE_API_DOC: &str = "share/docs/package-api.md";
 const PACKAGE_API_HEADING: &str = "# Package API, version ";
 
-/// The collection tag for this checkout's Package API version: `api-v<N>`.
+/// The collection tag for this project's Package API version: `api-v<N>`.
 pub(crate) fn pinned_tag(project: &ProjectLayout) -> Result<String> {
-    let doc = project.root.join(PACKAGE_API_DOC);
+    let doc = project.release().map_or_else(
+        || project.root.join(PACKAGE_API_DOC),
+        |release| release.dir.join(RELEASE_PACKAGE_API_DOC),
+    );
     let text = std::fs::read_to_string(&doc).map_err(|error| {
         Error::State(format!(
             "cannot read {}: {error}. The Official Package Collection is tagged per Package API \
-             version, and this file names the version this checkout builds. Nothing was changed.",
+             version, and this file names the version this project uses. Nothing was changed.",
             doc.display()
         ))
     })?;
@@ -66,7 +70,7 @@ pub(crate) fn pinned_tag(project: &ProjectLayout) -> Result<String> {
     match version {
         Some(version) => Ok(format!("api-v{version}")),
         None => Err(Error::State(format!(
-            "{} does not open with `{PACKAGE_API_HEADING}<N>`, so this checkout's Package API \
+            "{} does not open with `{PACKAGE_API_HEADING}<N>`, so this project's Package API \
              version is unknown and no Official Package Collection tag can be chosen. Nothing \
              was changed.",
             doc.display()
@@ -74,7 +78,7 @@ pub(crate) fn pinned_tag(project: &ProjectLayout) -> Result<String> {
     }
 }
 
-/// Clone the collection at the tag for this checkout's Package API version.
+/// Clone the collection at the tag for this project's Package API version.
 pub(crate) fn fetch(
     project: &ProjectLayout,
     runner: &dyn ProcessRunner,
@@ -83,7 +87,7 @@ pub(crate) fn fetch(
     RepositoryClone::fetch(project, runner, &collection_source(), Some(&tag)).map_err(|error| {
         Error::Process(format!(
             "cannot fetch the Official Package Collection ({COLLECTION_URL}) at `{tag}`, the tag \
-             for this checkout's Package API version ({PACKAGE_API_DOC}). If git reports a missing \
+             for this project's Package API version. If git reports a missing \
              remote ref, the collection has no Packages for this Package API version \
              yet. Nothing was changed.\n  ({error})"
         ))
@@ -228,6 +232,36 @@ mod tests {
             stamp::content_identity(&installed).unwrap(),
             "the stamp must record the identity of what was actually copied"
         );
+    }
+
+    #[test]
+    fn a_release_project_installs_a_data_package_using_the_bundled_api_version() {
+        use crate::release::tests::{manifest, release};
+
+        let tmp = TempDir::new().unwrap();
+        let release = release(&tmp.path().join("release"), &manifest());
+        let doc = release.dir.join(RELEASE_PACKAGE_API_DOC);
+        std::fs::create_dir_all(doc.parent().unwrap()).unwrap();
+        std::fs::write(doc, "# Package API, version 5\n").unwrap();
+        let folder = crate::cmd::init::run(&tmp.path().join("realm"), Some(&release)).unwrap();
+        let project = ProjectLayout::from_project_folder(&folder, release).unwrap();
+
+        let source = tmp.path().join("collection");
+        let data = source.join("greeter/data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("sample.json"), "{}").unwrap();
+        let stack = repository(&source, FIRST);
+        super::super::add(&project, &stack.runner(), &Answer("yes"), "greeter", true).unwrap();
+
+        assert!(!project.root.join(PACKAGE_API_DOC).exists());
+        assert!(project
+            .packages_dir()
+            .join("greeter/data/sample.json")
+            .is_file());
+        assert!(stack
+            .rendered()
+            .iter()
+            .any(|call| call.ends_with("refs/tags/api-v5")));
     }
 
     #[test]
