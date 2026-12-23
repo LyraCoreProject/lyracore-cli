@@ -1593,6 +1593,12 @@ process. Each recorded PID is stored with the process start time and command nam
 else it **refuses and kills nothing**, telling you to run `dev down --forget`, which drops the
 record without signalling.
 
+When the Native Host is already gone, `stop` and native `dev down` report that the Realm
+already stopped cleanly and return 0 if the latest run logged a planned stop and the Host
+removed `.lyracore/native-data/unsaved`. If that file exists or the clean stop cannot be
+confirmed, the command returns 1 and tells you to read `.lyracore/logs/spacetime.log`. A Host
+started by a CLI that did not record where its log begins can have an unconfirmed stop.
+
 ## Passwords
 
 `account create` reads the password from a hidden terminal prompt, or from one bounded stdin line

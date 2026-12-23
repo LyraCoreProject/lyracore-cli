@@ -953,10 +953,28 @@ impl DevManager {
     ) -> Result<()> {
         // Gateway first: it holds connections to the database.
         let mut failure = None;
+        let mut native_already_stopped = false;
         for component in [Component::Gateway, Component::Spacetime] {
             let record = self.state.record(component);
             let live = record.and_then(|r| inspector.identity(r.pid));
-            match stop_action(record, live.as_deref()) {
+            let action = stop_action(record, live.as_deref());
+            if component == Component::Spacetime
+                && (self.state.native_runtime || self.project.release().is_some())
+                && matches!(
+                    action,
+                    StopAction::NothingRecorded | StopAction::AlreadyGone(_)
+                )
+            {
+                self.state.set(component, None);
+                match self.previous_native_stop() {
+                    Ok(()) => native_already_stopped = true,
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
+                continue;
+            }
+            match action {
                 StopAction::NothingRecorded => {}
                 StopAction::AlreadyGone(pid) => {
                     println!(
@@ -1039,7 +1057,11 @@ impl DevManager {
         match failure {
             Some(error) => Err(error),
             None => {
-                println!("✓ the Realm stopped.");
+                if native_already_stopped {
+                    println!("The Realm already stopped cleanly.");
+                } else {
+                    println!("✓ the Realm stopped.");
+                }
                 Ok(())
             }
         }
