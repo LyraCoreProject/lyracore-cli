@@ -23,6 +23,9 @@ pub struct RuntimeState {
     pub native_runtime: bool,
     #[serde(default)]
     pub native_hot_reload: bool,
+    /// Where this Native Host's output begins in the append-only process log.
+    #[serde(default)]
+    pub native_log_start: Option<u64>,
     #[serde(default)]
     pub spacetime: Option<ProcessRecord>,
     #[serde(default)]
