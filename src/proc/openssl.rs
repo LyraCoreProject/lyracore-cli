@@ -24,7 +24,7 @@ fn is_supported_version(version: &str) -> bool {
 }
 
 pub(crate) fn require_openssl(runner: &dyn ProcessRunner) -> Result<String> {
-    let guidance = "Install OpenSSL 3 or newer and put its bin directory on PATH; see docs/quickstart.md#1-prerequisites in this Core checkout";
+    let guidance = "Install OpenSSL 3 or newer and put its bin directory on PATH; see https://github.com/LyraCoreProject/LyraCore/blob/release/0.1/docs/requirements.md";
     let banner = runner
         .run_and_wait(&CommandSpec::new("openssl").arg("version"))
         .map_err(|error| {
