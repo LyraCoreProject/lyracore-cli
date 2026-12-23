@@ -447,7 +447,7 @@ mod tests {
                 .stack
                 .rendered()
                 .iter()
-                .any(|cmd| cmd.starts_with("git ")));
+                .any(|cmd| cmd.starts_with("git fetch")));
         }
     }
 
