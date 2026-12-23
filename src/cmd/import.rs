@@ -976,27 +976,35 @@ pub fn run_vmaps(
 //  locating and validating the client data
 // =============================================================================================
 
-/// The flag if there is one, otherwise the persisted config, otherwise ask — and save a freshly
-/// prompted-for answer so the NEXT run does not have to ask again.
-///
-/// The chain, in order: `--client-data` wins outright (a typo in it is a usage mistake the caller
-/// already refused before anything was spent); the `config.json` value is used if it still
-/// validates, and reported-then-abandoned if it does not (a stale config must not turn into a
-/// silent prompt-less failure); the interactive prompt is the fallback of last resort, and its
-/// answer is written back to `config.json` once it validates.
+/// Use `--client-data` first, then the configured path if it still validates, then ask.
+/// A validated flag initializes an unset client path. A different configured path stays in place
+/// for later commands such as `client sync`. A validated prompt answer saves or repairs config.
 pub(crate) fn resolve_client_data(
     project: &ProjectLayout,
     prompt: &dyn Prompt,
     flag: Option<&str>,
 ) -> Result<PathBuf> {
+    let config_path = project.config_file();
     if let Some(raw) = flag {
         let path = Path::new(raw);
         validate_client_data(path)?;
-        // Canonicalize AFTER validating, so the diagnostics above quote what the operator typed.
-        return Ok(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+        let canonical = std::fs::canonicalize(path)?;
+        let mut config = crate::config::Config::load(&config_path)?;
+        if let Some(configured) = &config.client_data {
+            // Stored relative paths are relative to the project, even from a subdirectory.
+            let configured_path = project.root.join(configured);
+            let resolved = std::fs::canonicalize(&configured_path).unwrap_or(configured_path);
+            if resolved != canonical {
+                println!(
+                    "   {configured} stays configured. To change it, run `lyracore config set client-data PATH`."
+                );
+            }
+        } else {
+            save_client_data(&mut config, &config_path, &canonical)?;
+        }
+        return Ok(canonical);
     }
 
-    let config_path = project.config_file();
     let mut config = crate::config::Config::load(&config_path)?;
     if let Some(raw) = config.client_data.clone() {
         let path = Path::new(&raw);
@@ -1028,10 +1036,19 @@ pub(crate) fn resolve_client_data(
     let path = Path::new(&answer);
     validate_client_data(path)?;
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    config.client_data = Some(canonical.to_string_lossy().to_string());
-    config.save(&config_path)?;
-    println!("   saved to {} — won't ask again.", config_path.display());
+    save_client_data(&mut config, &config_path, &canonical)?;
     Ok(canonical)
+}
+
+fn save_client_data(
+    config: &mut crate::config::Config,
+    config_path: &Path,
+    data: &Path,
+) -> Result<()> {
+    config.client_data = Some(data.to_string_lossy().to_string());
+    config.save(config_path)?;
+    println!("   saved to {} — won't ask again.", config_path.display());
+    Ok(())
 }
 
 fn windows_path_hint(raw: &str) -> Option<String> {
@@ -4471,6 +4488,28 @@ pub(crate) mod tests {
     // ---- the config fallback chain ----
 
     #[test]
+    fn a_valid_client_data_flag_saves_the_canonical_path_when_unset() {
+        let tmp = TempDir::new().unwrap();
+        let project = checkout(&tmp);
+        let data = client_data(&tmp);
+        let flagged = data.parent().unwrap().join("./Data");
+        let stack = healthy();
+
+        run_world(
+            &project,
+            &stack.runner(),
+            &FakeHttp::new(),
+            &ScriptedPrompt::new(&[]),
+            &accepted(&flagged),
+        )
+        .unwrap();
+
+        let canonical = data.canonicalize().unwrap();
+        let config = crate::config::Config::load(&project.config_file()).unwrap();
+        assert_eq!(config.client_data.as_deref(), canonical.to_str());
+    }
+
+    #[test]
     fn a_client_data_flag_wins_over_a_configured_path_and_leaves_it_untouched() {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
@@ -4492,7 +4531,6 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        // A flag never even reads config.json, let alone overwrites it.
         let config = crate::config::Config::load(&project.config_file()).unwrap();
         assert_eq!(
             config.client_data.as_deref(),
