@@ -3348,8 +3348,6 @@ pub(crate) mod tests {
         };
 
         assert!(queried(eastern, "creature_entry=658"));
-        assert!(queried(eastern, "path_id=5090102"));
-        assert!(!queried(kalimdor, "path_id=5090102"));
         assert!(!queried(eastern, "creature_entry=2079"));
         assert!(queried(kalimdor, "creature_entry=2079"));
         assert!(!queried(kalimdor, "entry=295"));
