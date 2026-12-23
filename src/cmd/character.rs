@@ -225,8 +225,11 @@ mod tests {
         let error = gm(&project, &FakeStack::new().runner(), &http, "Ginger", true)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("DIFFERENT identity"), "{error}");
-        assert!(error.contains("dev up"), "{error}");
+        assert!(error.contains("different Operator identity"), "{error}");
+        assert!(
+            error.contains("Restore the original Operator credential"),
+            "{error}"
+        );
         assert_eq!(http.requests().len(), 1);
     }
 

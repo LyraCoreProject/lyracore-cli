@@ -540,15 +540,7 @@ impl DevManager {
                 Some(credential.token()),
                 "[]",
             )
-            .map_err(|e| {
-                Error::Process(format!(
-                    "{e}\n  `claim_operator` was called on {database} with the server-issued \
-                     identity in {}. A refusal there almost always means this database was claimed \
-                     by a DIFFERENT identity (an earlier `spacetime login`, or another checkout): \
-                     delete that file and re-run `lyracore dev up` to fall back to that login.",
-                    self.project.token_file().display()
-                ))
-            })?;
+            .map_err(|error| operator_call_failure(&self.project, database, error))?;
         }
         Ok(())
     }
@@ -1283,13 +1275,12 @@ pub(crate) fn operator_call_failure(
              mints and claims one automatically).",
             project.start_command()
         ))
-    } else if message.contains("operator only") {
+    } else if message.contains("operator only") || message.contains("operator already claimed") {
         Error::Process(format!(
-            "{error}\n  {database} is claimed by a DIFFERENT identity than the one in {} — delete \
-             that file and re-run `{}` to fall back to the identity that IS the operator \
-             there.",
+            "{error}\n  {database} already has a different Operator identity. Keep the token file \
+             at {}. Restore the original Operator credential from a backup before retrying. \
+             A newly issued token does not recover access to an existing Realm.",
             project.token_file().display(),
-            project.start_command()
         ))
     } else {
         Error::Process(format!(
@@ -3031,7 +3022,7 @@ mod tests {
     }
 
     #[test]
-    fn a_database_claimed_by_another_identity_says_which_file_to_delete() {
+    fn a_database_claimed_by_another_identity_points_to_the_original_credential() {
         let tmp = TempDir::new().unwrap();
         let mut dev = DevManager::new(project(&tmp)).unwrap();
         let stack = FakeStack::new().fail_on("login show", "You are not logged in");
@@ -3071,6 +3062,12 @@ mod tests {
         assert!(
             error.to_string().contains("coordinator-token"),
             "and the way out must be named: {error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("Restore the original Operator credential"),
+            "{error}"
         );
         // A node failure wrapped in a node failure would print "process error: process error: …",
         // which is the only thing anyone would notice about the message.
