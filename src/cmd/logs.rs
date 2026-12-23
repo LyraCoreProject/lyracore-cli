@@ -5,6 +5,28 @@ use std::path::Path;
 const MAX_BYTES: u64 = 64 * 1024;
 const MAX_LINES: usize = 100;
 
+pub(super) fn rolling_files(directory: &Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|name| name.starts_with("host.") && name.ends_with(".log"))
+            && entry.file_type()?.is_file()
+        {
+            paths.push(entry.path());
+        }
+    }
+    paths.sort_unstable();
+    Ok(paths)
+}
+
 pub(super) fn show(path: &Path, all: bool, out: &mut impl Write) -> std::io::Result<()> {
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
@@ -47,6 +69,18 @@ pub(super) fn show(path: &Path, all: bool, out: &mut impl Write) -> std::io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rolling_files_lists_only_host_logs_oldest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let days = ["host.2026-12-22.log", "host.2026-12-23.log"];
+        for file in [days[1], "publish.log", days[0]] {
+            std::fs::write(root.join(file), "contents").unwrap();
+        }
+        std::fs::create_dir(root.join("host.2026-12-24.log")).unwrap();
+        assert_eq!(rolling_files(root).unwrap(), days.map(|day| root.join(day)));
+    }
 
     #[test]
     fn default_bounds_bytes_and_lines_while_all_preserves_the_file() {

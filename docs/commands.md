@@ -1583,6 +1583,22 @@ to something that no longer validates, is a `⚠` naming the problem and the `co
 fix — never a failure, because a client is only needed for `lyracore import`, not for `dev up`, and
 `doctor` gates the latter.
 
+## Release Host logs
+
+`lyracore logs` shows the current console log and the newest Host tracing log. Use
+`lyracore logs --all` to print the complete current console log and all retained tracing logs.
+Tracing rolls daily (UTC) in `.lyracore/logs/realm/host.YYYY-MM-DD.log` and keeps up to seven
+files. That is a file-count limit. The current day's file has no byte limit.
+Starting a new Host replaces `.lyracore/logs/spacetime.log.1` with the previous console log
+and opens a fresh `spacetime.log`. Console output can still grow during a run. Older duplicate
+files under `.lyracore/native-data/logs/` can still be present. Startup replaces
+`.lyracore/logs/publish.log` when it publishes again.
+
+The Host logs at INFO by default. To collect more detail, stop the Realm, set
+`level = "debug"` in the `[logs]` section of `.lyracore/native-data/config.toml`, and start it
+again. Restore `level = "info"` for normal operation. Existing custom log directives continue to
+apply. Source Checkouts keep their existing logging settings.
+
 ## Stopping things safely
 
 A bare PID is not an identity — PIDs get reused, and signalling a recycled one kills a stranger's
