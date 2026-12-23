@@ -28,6 +28,7 @@ USAGE:
                            provision an Account with your chosen password
   lyracore import          import world content from public game data and
                            your own 1.12.1 client before play
+  lyracore editor          run the World Editor if included in this Release
   lyracore packages add NAME
                            install a script or data Package
   lyracore status          report the Realm's processes and Shard
@@ -53,7 +54,7 @@ macro_rules! commands {
 }
 commands! {
     "doctor", "doctor", "Check prerequisites for dev up.";
-    "build", "build [--version VERSION] [--out DIR]", "Make a Release for this machine from a Source Checkout: the Native Host, the Module with debug_reducers and the enabled Packages' Rust, the importer, Bun and a private SpacetimeDB CLI. Writes a .tar.gz under target/lyracore-release/ unless --out names another folder.";
+    "build", "build [--version VERSION] [--out DIR] [--editor DIR]", "Make a Release for this machine from a Source Checkout: the Native Host, the Module with debug_reducers and the enabled Packages' Rust, the importer, Bun and a private SpacetimeDB CLI. Writes a .tar.gz under target/lyracore-release/ unless --out names another folder. --editor DIR includes a prebuilt Meld binary and its licences.";
     "init", "init FOLDER [--http-port PORT]", "Make a project folder for this Release. HTTP listens on loopback only (default port 3000). Run the Release commands inside it.";
     "start", "start [--lan IP]", "Start a Release's Realm from its project folder, with the Release's prebuilt Native Host and Module. --lan serves game clients on a private address.";
     "stop", "stop [--forget]", "Stop the Realm that start started. --forget drops the process records without signalling them.";
@@ -72,7 +73,7 @@ commands! {
     "account create", "account create USER [--password-stdin]", "Provision an Account using a hidden password prompt or one stdin line; never a password argument.";
     "character gm", "character gm NAME true|false", "Grant or revoke GM commands on the world shard holding the Character.";
     "sql", "sql QUERY", "Run SQL on the local Realm's database as its publisher. Reads private tables and changes rows in the live database.";
-    "editor", "editor", "Run the Meld World Editor against the local Native Host. The World Editor needs a LyraCore Source Checkout for now. First use builds the commit pinned in .lyracore-editor-rev with git, make, Go and Bun. Linux also needs a C compiler, pkg-config, GTK 3 and WebKitGTK 4.1 development files.";
+    "editor", "editor", "Run the Meld World Editor against the local Native Host. An Official Release ships Meld. A Custom Release can include it with build --editor. A Source Checkout builds the pinned Meld commit on first use with git, make, Go and Bun. Linux source builds also need a C compiler, pkg-config, GTK 3 and WebKitGTK 4.1 development files.";
     "import", "import [--accept] [--client-data PATH] [--world-profile NAME] [--pinned] [--no-vmap-approval] [--profile-shard PROFILE=SHARD ...]", "Import full-world on one Shard. Use --world-profile alliance-single for a quick look. Downloads db_latest by default. --pinned tries the older snapshot while available. --no-vmap-approval leaves collision off on a new Release Realm.";
     "import world", "import world [--accept] [--client-data PATH] [--world-profile NAME] [--pinned] [--no-vmap-approval] [--profile-shard PROFILE=SHARD ...]", "One Shard defaults to full-world, including Eastern Kingdoms and Kalimdor. --world-profile alliance-single selects the Alliance early game. Downloads db_latest by default. --pinned tries the older snapshot while available. --no-vmap-approval leaves collision off on a new Release Realm. --accept answers consent. Explicit profiles require a complete assignment; otherwise use the development topology.";
     "import check", "import check [--profile-shard PROFILE=SHARD ...]", "Check content readiness at the import destinations without changing their content.";

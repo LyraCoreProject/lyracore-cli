@@ -49,6 +49,7 @@ impl Release {
     pub const MANIFEST: &'static str = "release.json";
     pub const TOOLS_DIR: &'static str = "libexec";
     pub const LAUNCHER: &'static str = "bin/lyracore";
+    pub const EDITOR: &'static str = "libexec/meld";
 
     pub fn load(dir: &Path) -> Result<Self> {
         let path = dir.join(Self::MANIFEST);
