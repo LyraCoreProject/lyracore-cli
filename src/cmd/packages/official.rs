@@ -50,13 +50,22 @@ pub(crate) fn pinned_tag(project: &ProjectLayout) -> Result<String> {
         || project.root.join(PACKAGE_API_DOC),
         |release| release.dir.join(RELEASE_PACKAGE_API_DOC),
     );
-    let text = std::fs::read_to_string(&doc).map_err(|error| {
-        Error::State(format!(
+    let text = match std::fs::read_to_string(&doc) {
+        Ok(text) => text,
+        Err(error)
+            if project.release().is_some() && error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            // The early 0.1 archives used API 5 and did not ship this document.
+            return Ok("api-v5".into());
+        }
+        Err(error) => {
+            return Err(Error::State(format!(
             "cannot read {}: {error}. The Official Package Collection is tagged per Package API \
              version, and this file names the version this project uses. Nothing was changed.",
             doc.display()
-        ))
-    })?;
+        )))
+        }
+    };
     let version = text
         .lines()
         .next()
@@ -78,13 +87,40 @@ pub(crate) fn pinned_tag(project: &ProjectLayout) -> Result<String> {
     }
 }
 
-/// Clone the collection at the tag for this project's Package API version.
+/// Clone the verified Release commit or the tag for the project's Package API.
 pub(crate) fn fetch(
     project: &ProjectLayout,
     runner: &dyn ProcessRunner,
 ) -> Result<RepositoryClone> {
+    if let Some(commit) = project
+        .release()
+        .and_then(|release| release.manifest.official_packages_commit.as_deref())
+    {
+        if !crate::release::is_git_commit(commit) {
+            return Err(Error::State(
+                "release.json has an invalid Official Packages commit".into(),
+            ));
+        }
+        let clone = RepositoryClone::fetch(project, runner, &collection_source(), Some(commit))
+            .map_err(|error| Error::Process(format!(
+                "cannot fetch the Official Package Collection ({COLLECTION_URL}) at Release commit {commit}. Nothing was changed.\n  ({error})"
+            )))?;
+        if !clone.revision().eq_ignore_ascii_case(commit) {
+            return Err(Error::State(format!(
+                "the Official Package Collection resolved to {}, expected {commit}. Nothing was changed.",
+                clone.revision()
+            )));
+        }
+        return Ok(clone);
+    }
     let tag = pinned_tag(project)?;
-    RepositoryClone::fetch(project, runner, &collection_source(), Some(&tag)).map_err(|error| {
+    RepositoryClone::fetch(
+        project,
+        runner,
+        &collection_source(),
+        Some(&format!("refs/tags/{tag}")),
+    )
+    .map_err(|error| {
         Error::Process(format!(
             "cannot fetch the Official Package Collection ({COLLECTION_URL}) at `{tag}`, the tag \
              for this project's Package API version. If git reports a missing \
@@ -262,6 +298,43 @@ mod tests {
             .rendered()
             .iter()
             .any(|call| call.ends_with("refs/tags/api-v5")));
+    }
+
+    #[test]
+    fn release_named_install_fetches_the_manifest_commit_or_legacy_tag() {
+        use crate::release::tests::{manifest, release};
+
+        for commit in [Some(FIRST), None] {
+            let tmp = TempDir::new().unwrap();
+            let release = release(
+                &tmp.path().join("release"),
+                &crate::release::Manifest {
+                    official_packages_commit: commit.map(str::to_owned),
+                    ..manifest()
+                },
+            );
+            let folder = crate::cmd::init::run(&tmp.path().join("realm"), Some(&release)).unwrap();
+            let project = ProjectLayout::from_project_folder(&folder, release).unwrap();
+            let source = tmp.path().join("collection");
+            let data = source.join("greeter/data");
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(data.join("sample.json"), "{}").unwrap();
+            let stack = repository(&source, FIRST);
+
+            super::super::add(&project, &stack.runner(), &Answer("yes"), "greeter", true).unwrap();
+
+            let reference = commit.unwrap_or("refs/tags/api-v5");
+            let fetches: Vec<_> = stack
+                .rendered()
+                .into_iter()
+                .filter(|call| call.starts_with("git fetch"))
+                .collect();
+            assert_eq!(fetches.len(), 1, "{fetches:?}");
+            assert!(
+                fetches[0].ends_with(&format!(" {reference}")),
+                "{fetches:?}"
+            );
+        }
     }
 
     #[test]
