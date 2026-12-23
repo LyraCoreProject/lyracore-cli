@@ -279,6 +279,12 @@ impl DevManager {
                     "LYRACORE_NATIVE_LOGON_ADDR",
                     ProjectLayout::logon_bind(&self.bind),
                 )
+                // The Host writes the Operator's token to this file at its first start. Only its
+                // owner may create a database.
+                .env(
+                    "LYRACORE_NATIVE_OPERATOR_TOKEN",
+                    self.project.token_file().to_string_lossy(),
+                )
                 .cwd(&self.project.root);
             if mode == NativeMode::HotReload {
                 command = command.env("LYRACORE_NATIVE_DEV", "1");
@@ -292,6 +298,7 @@ impl DevManager {
         let started = Instant::now();
         self.wait_for_port(Component::Spacetime, inspector)?;
         self.state.save(&self.project.state_file())?;
+        // The Host has written the token by now. Only an older Host needs the other sources.
         let credential = match self.project.release() {
             Some(_) => crate::token::retained_or_mint(
                 http,
@@ -833,6 +840,10 @@ mod tests {
         assert_eq!(
             spawned[0].env_value("LYRACORE_NATIVE_WORLD_ADDR"),
             Some("127.0.0.1:8085")
+        );
+        assert_eq!(
+            spawned[0].env_value("LYRACORE_NATIVE_OPERATOR_TOKEN"),
+            Some(&*dev.project.token_file().to_string_lossy())
         );
         assert!(!stack
             .rendered()

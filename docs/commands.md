@@ -103,9 +103,9 @@ A checkout's own CLI refuses a project folder, and a Release's CLI refuses a che
 `start` runs the Release's Native Host and publishes `share/module.wasm` with the Release's
 `spacetime`; it builds and preflights nothing. Then it claims the operator, runs
 `debug_repair_after_publish`, provisions the Realm and checks that the world listener answers
-with an authentication challenge, as `dev up` does. It mints the publisher identity from the
-local node and never reads your own `spacetime login`. It prints one line saying the Module runs
-with `debug_reducers`. Like `dev up`, it needs `openssl` to make the Native Host's signing keys.
+with an authentication challenge, as `dev up` does. It uses the Operator's token that the Host
+writes at its first start, and never your own `spacetime login`. It prints one line saying the
+Module runs with `debug_reducers`. Like `dev up`, it needs `openssl` to make the Native Host's signing keys.
 
 `account create`, `character gm`, `sql`, `config` and the `import` and `packages` commands work in a
 project folder too. Every other command needs a Source Checkout, and `dev …` names its
@@ -1083,11 +1083,12 @@ the Host. If the Host process exits, they fail at once and show the end of its l
 10 seconds for that. If it did not, the command fails and says so: at the next start a Character can
 be back at its last save. They also fail if the Host still runs after 15 seconds.
 
-Publishing and Operator calls use the same retained identity.
-The CLI reuses the retained native credential first, then a SpacetimeDB login if available, or
-mints a local identity. It writes the credential
-and publisher configuration to `.lyracore/native-owner-token` and `.lyracore/native-cli.toml`,
-both with mode `0600`. Native publishes target the explicit loopback URI.
+Publishing and Operator calls use the same retained identity. The CLI names
+`.lyracore/native-owner-token` to the Host in `LYRACORE_NATIVE_OPERATOR_TOKEN`. The Host writes a
+token to that file at its first start, and lets only the owner of that token create a database. The
+CLI copies the token to its publisher configuration, `.lyracore/native-cli.toml`. Both files have
+mode `0600`. If you delete the token, the Host makes another at its next start, and that one does not
+own the Realm that you have. Native publishes target the explicit loopback URI.
 
 Native startup requires OpenSSL 3 or newer on PATH. Before starting the Host, the CLI creates a
 persistent P-256 JWT key pair in `.lyracore/native-jwt`. The directory has mode `0700`, and both
