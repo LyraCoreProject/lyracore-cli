@@ -93,7 +93,7 @@ commands! {
     "packages list", "packages list", "List enabled and disabled Packages, origins and source drift.";
     "packages new", "packages new NAME [--from RUNG]", "Scaffold a compatible Reference Package. Defaults to example-script; --from selects a different reference.";
     "production status", "production status --server URI --gateway-log PATH --realm-core DB DATABASE ...", "Read-only verification of the complete explicit topology and latest gateway startup. Include realm-core in DATABASE ...; gateway-log is a local file.";
-    "update", "update [--reset-mirror] [--prerelease]", "Check out the latest published Core Release. --prerelease includes prereleases when a full Release exists. --reset-mirror saves the old revision before switching from a verified mirror revision. This does not restart the Realm.";
+    "update", "update [--reset-mirror] [--prerelease]", "Check out the latest published Core Release. --prerelease includes prereleases when a full Release exists. --reset-mirror saves the old revision on a recovery branch before switching. This does not restart the Realm.";
 }
 
 pub fn topic(topic: &str) -> Result<String> {
