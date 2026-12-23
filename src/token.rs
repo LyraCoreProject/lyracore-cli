@@ -117,8 +117,8 @@ pub fn operator(
         })
         .ok_or_else(|| {
             Error::PrerequisiteMissing(format!(
-                "no operator credential at {}. Run `lyracore start` first: it mints one from the \
-                 local node and claims the operator with it.",
+                "no usable Operator credential at {}. For an existing Realm, restore its original \
+                 credential before starting. Use `lyracore start` to create a credential for a new Realm.",
                 project.token_file().display()
             ))
         })
@@ -203,7 +203,12 @@ pub(crate) fn retain_native_owner(
 
 pub(crate) fn native_owner(project: &crate::project::ProjectLayout) -> Result<Credential> {
     let token = read_store(&project.token_file()).ok_or_else(|| {
-        Error::Usage("no retained Native Host owner token; run `lyracore dev up` first".into())
+        Error::Usage(format!(
+            "no usable Native Host owner token at {}. Restore the original token for an existing \
+             Realm. For a new Realm, run `{}` first.",
+            project.token_file().display(),
+            project.start_command(),
+        ))
     })?;
     let expected = format!("spacetimedb_token = {}", serde_json::to_string(&token)?);
     let config = std::fs::read_to_string(project.native_cli_config()).map_err(|_| {
