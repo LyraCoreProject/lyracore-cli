@@ -122,6 +122,7 @@ fn patch_release_host_logs(checkout: &Path) -> Result<()> {
 pub struct BuildOptions {
     pub version: Option<String>,
     pub out: Option<String>,
+    pub editor: Option<String>,
 }
 
 /// `datascripts/bun-downloads.json`: the Bun each platform's Release ships, pinned by digest.
@@ -180,12 +181,33 @@ fn official_packages_commit(
     Ok(commit.to_owned())
 }
 
+const EDITOR_FILES: [(&str, &str); 3] = [
+    ("Meld", Release::EDITOR),
+    ("LICENSE", "licenses/Meld-LICENSE"),
+    (
+        "THIRD_PARTY_NOTICES.md",
+        "licenses/Meld-THIRD_PARTY_NOTICES.md",
+    ),
+];
+
 /// Returns the archive it wrote.
 pub fn run(
     project: &ProjectLayout,
     runner: &dyn ProcessRunner,
     options: &BuildOptions,
 ) -> Result<PathBuf> {
+    let editor = options.editor.as_ref().map(|dir| project.root.join(dir));
+    if let Some(dir) = &editor {
+        for (file, _) in EDITOR_FILES {
+            let path = dir.join(file);
+            if !path.is_file() {
+                return Err(Error::Usage(format!(
+                    "`build --editor` requires the file {}",
+                    path.display()
+                )));
+            }
+        }
+    }
     let (os, arch, glibc) = host_platform(runner)?;
     let core_commit = runner
         .run_and_wait(
@@ -410,9 +432,16 @@ pub fn run(
     for file in ["LICENSE-MIT", "LICENSE-APACHE"] {
         copy(&project.root.join(file), &stage.join("licenses").join(file))?;
     }
+    if let Some(dir) = &editor {
+        for (file, destination) in EDITOR_FILES {
+            copy(&dir.join(file), &stage.join(destination))?;
+        }
+        // CI artifact transfers can discard the executable bit.
+        make_executable(&stage.join(Release::EDITOR))?;
+    }
     std::fs::write(
         stage.join("licenses/README.md"),
-        licence_notice(&bun.version),
+        licence_notice(&bun.version, editor.is_some()),
     )?;
 
     copy(&std::env::current_exe()?, &tools.join("lyracore"))?;
@@ -628,6 +657,10 @@ pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 
 fn write_executable(path: &Path, text: &str) -> Result<()> {
     std::fs::write(path, text)?;
+    make_executable(path)
+}
+
+fn make_executable(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -636,8 +669,8 @@ fn write_executable(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-fn licence_notice(bun_version: &str) -> String {
-    format!(
+fn licence_notice(bun_version: &str, has_editor: bool) -> String {
+    let mut notice = format!(
         "# Licences\n\n\
          - LyraCore (`libexec/lyracore`, `libexec/lyracore-importer`, \
          `libexec/lyracore-delta-check`, `share/module.wasm`, `share/datascripts/` outside \
@@ -649,7 +682,13 @@ fn licence_notice(bun_version: &str) -> String {
          - `libexec/bun` (Bun {bun_version}): MIT, with statically linked libraries under their \
          own licences. See Bun-LICENSE.md.\n\
          - `share/datascripts/node_modules/`: each package's own licence file.\n"
-    )
+    );
+    if has_editor {
+        notice.push_str(
+            "- `libexec/meld` (Meld): see Meld-LICENSE and Meld-THIRD_PARTY_NOTICES.md.\n",
+        );
+    }
+    notice
 }
 
 #[cfg(test)]
@@ -789,7 +828,7 @@ mod tests {
             &stack.runner(),
             &BuildOptions {
                 version: Some("0.1.0-alpha.1".into()),
-                out: None,
+                ..BuildOptions::default()
             },
         )
     }
@@ -873,6 +912,11 @@ mod tests {
         ] {
             assert!(release.dir.join(file).is_file(), "{file} is missing");
         }
+        for (_, file) in EDITOR_FILES {
+            assert!(!release.dir.join(file).exists(), "{file} was included");
+        }
+        let notice = std::fs::read_to_string(release.dir.join("licenses/README.md")).unwrap();
+        assert!(!notice.contains(Release::EDITOR));
         assert!(!release
             .dir
             .join("share/datascripts/node_modules/left-out.js")
@@ -891,6 +935,84 @@ mod tests {
             checksum.ends_with(&format!("  {name}.tar.gz\n")),
             "{checksum}"
         );
+    }
+
+    #[test]
+    fn the_release_archive_includes_the_supplied_meld_binary_and_licences() {
+        let tmp = TempDir::new().unwrap();
+        let project = checkout(&tmp);
+        let editor = project.root.join("editor-artifact");
+        for (file, _) in EDITOR_FILES {
+            write(&editor.join(file), file);
+        }
+        let stack = stack(&project);
+        let tarball = run(
+            &project,
+            &stack.runner(),
+            &BuildOptions {
+                version: Some("0.1.0-alpha.1".into()),
+                editor: Some("editor-artifact".into()),
+                ..BuildOptions::default()
+            },
+        )
+        .unwrap();
+
+        let name = format!("lyracore-0.1.0-alpha.1-{}", platform());
+        let release = Release::load(&tarball.parent().unwrap().join(&name)).unwrap();
+        for (contents, path) in EDITOR_FILES {
+            assert_eq!(
+                std::fs::read_to_string(release.dir.join(path)).unwrap(),
+                contents
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(release.dir.join(Release::EDITOR))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+        let notice = std::fs::read_to_string(release.dir.join("licenses/README.md")).unwrap();
+        for text in [
+            Release::EDITOR,
+            "Meld-LICENSE",
+            "Meld-THIRD_PARTY_NOTICES.md",
+        ] {
+            assert!(notice.contains(text), "{text} is missing from the notice");
+        }
+        assert!(stack
+            .rendered()
+            .iter()
+            .any(|cmd| cmd.starts_with("tar -czf ") && cmd.ends_with(&name)));
+    }
+
+    #[test]
+    fn a_missing_editor_artifact_file_is_refused_before_building() {
+        let tmp = TempDir::new().unwrap();
+        let project = checkout(&tmp);
+        let editor = project.root.join("editor-artifact");
+        let stack = stack(&project);
+        for (file, _) in EDITOR_FILES {
+            let error = run(
+                &project,
+                &stack.runner(),
+                &BuildOptions {
+                    editor: Some("editor-artifact".into()),
+                    ..BuildOptions::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("editor-artifact/{file}")),
+                "{error}"
+            );
+            write(&editor.join(file), file);
+        }
+        assert!(stack.calls().is_empty());
     }
 
     #[test]
@@ -967,7 +1089,7 @@ mod tests {
                 &stack.runner(),
                 &BuildOptions {
                     version: Some(version.into()),
-                    out: None,
+                    ..BuildOptions::default()
                 },
             )
             .unwrap_err();

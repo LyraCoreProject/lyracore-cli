@@ -40,12 +40,13 @@ was private, which meant a fresh clone's very first command failed for anyone bu
 
 A **Release** is a prebuilt LyraCore for one platform. An **Official Release** is the one Core CI
 builds on a tag; a **Custom Release** is the same thing made by `lyracore build` from a Source
-Checkout, with that checkout's enabled Packages' Rust compiled into the Module. They are identical
-at runtime. A Release user installs no Rust and no SpacetimeDB CLI.
+Checkout, with that checkout's enabled Packages' Rust compiled into the Module. An Official Release
+includes the prebuilt World Editor. A Custom Release can include it with `build --editor`.
+A Release user installs no Rust and no SpacetimeDB CLI.
 
 ### `build`
 
-`lyracore build [--version VERSION] [--out DIR]` runs in a Source Checkout and builds for the
+`lyracore build [--version VERSION] [--out DIR] [--editor DIR]` runs in a Source Checkout and builds for the
 machine it runs on: Linux builds Linux, macOS builds macOS, and the architecture follows the host.
 It writes `DIR/lyracore-VERSION-OS-ARCH/`, the same folder as a `.tar.gz`, and the archive's
 SHA-256 beside it. `DIR` defaults to `target/lyracore-release/`; `VERSION` defaults to
@@ -56,6 +57,11 @@ the Native Host and the SpacetimeDB CLI from the patched checkout `dev up` uses,
 Bun that `datascripts/package.json` pins and checks it against `datascripts/bun-downloads.json`.
 Downloads are cached under `.lyracore/downloads/`.
 
+`--editor DIR` stages a prebuilt Meld binary for the Release's platform. Supply `Meld`,
+`LICENSE` (Meld's `LICENSE-MIT` and `LICENSE-APACHE` combined), and `THIRD_PARTY_NOTICES.md`.
+Relative paths are resolved from the Source Checkout root. A missing file fails the build.
+A Custom Release build can omit the flag and needs no Go toolchain.
+
 | Path | Contents |
 | --- | --- |
 | `release.json` | The manifest below |
@@ -65,10 +71,11 @@ Downloads are cached under `.lyracore/downloads/`.
 | `libexec/spacetime` | The SpacetimeDB CLI, private to the Release |
 | `libexec/lyracore-importer`, `libexec/lyracore-delta-check` | Core's importer and Package checker |
 | `libexec/bun` | Bun |
+| `libexec/meld` | The World Editor when supplied with `--editor` |
 | `share/module.wasm` | The Module |
 | `share/importer/` | `pull-vmangos.py`, its `vmangos.lock`, the import floors, `import-class-spells.sh` and `vmangos-source.sh` |
 | `share/datascripts/` | The Datascript toolchain with its dependencies and Module typings |
-| `licenses/` | LyraCore, SpacetimeDB (Business Source License 1.1) and Bun |
+| `licenses/` | LyraCore, SpacetimeDB (Business Source License 1.1), Bun and, when included, Meld |
 
 `release.json` records `version`, `core_commit`, `os`, `arch`, `glibc` (the build machine's, which
 is the oldest the Release runs on; `null` on macOS), `module_features` and `packages`, the Packages
@@ -130,7 +137,7 @@ Package's client content: `client sync` needs a Source Checkout.
 ```text
 lyracore help [--all | COMMAND ...]
 lyracore doctor
-lyracore build [--version VERSION] [--out DIR]
+lyracore build [--version VERSION] [--out DIR] [--editor DIR]
 lyracore init FOLDER [--http-port PORT]
 lyracore start [--lan IP]
 lyracore stop [--forget]
@@ -1542,14 +1549,20 @@ SpacetimeDB reports a failure, for example a malformed query.
 ./lyracore editor
 ```
 
-The World Editor needs a LyraCore Source Checkout for now. In a Release Project Folder,
-use `lyracore start` to start the Realm.
-
 Starts [Meld](https://github.com/LyraCoreProject/Meld), a 1.12 world editor, connected to the local Native
 Host. Spawn edits go live through the Module's operator reducers. The command runs Meld in the
 foreground; close the window or press Ctrl+C to stop it.
 
-`.lyracore-editor-rev` in this checkout holds the Meld commit to run, one 40-character lowercase hex
+In an Official Release Project Folder, use `lyracore start` to start the Realm and
+`lyracore editor` to run the bundled binary on that folder's HTTP port. A Custom Release
+includes the World Editor when supplied with `lyracore build --editor DIR`.
+
+**Linux runtime packages.** If the CLI reports missing WebKitGTK libraries, install
+`libwebkit2gtk-4.1-0` on Debian or Ubuntu, `webkit2gtk-4.1` on Arch, or
+`webkit2gtk4.1` on Fedora.
+
+In a Source Checkout, start the Realm with `lyracore dev up`.
+`.lyracore-editor-rev` holds the Meld commit to run, one 40-character lowercase hex
 SHA. The first run for a commit fetches it over anonymous HTTPS and builds it with Meld's Makefile
 (`make build`, or `make build-darwin` on macOS) into `.lyracore/editor/<rev>/`. That build takes a
 few minutes and needs `git`, `make`, `go` and `bun`. On Linux, the first build also
@@ -1565,18 +1578,22 @@ checks for these dependencies before downloading Meld:
 Later runs reuse the installed build. If the build fails after checkout, a retry reuses
 the pinned checkout.
 
-The Native Host must be running, so start it with `lyracore dev up` first. Meld reads four
-variables:
+The CLI sets these variables for Meld.
 
 | Variable | Value |
 |---|---|
-| `MELD_LYRACORE_URL` | `http://127.0.0.1:3000` |
+| `MELD_LYRACORE_URL` | The Realm's loopback HTTP address, using its configured port |
 | `MELD_LYRACORE_DATABASE` | `lyracore` |
-| `MELD_LYRACORE_TOKEN_FILE` | the absolute path of `.lyracore/native-owner-token`, the owner token `dev up` keeps |
+| `MELD_LYRACORE_TOKEN_FILE` | the absolute path of `.lyracore/native-owner-token`, the retained Owner Token |
 | `MELD_WOW_PATH` | the client folder holding the configured client-data `Data/` folder |
 
 The token stays in its file. The CLI passes the file's path, never the token itself.
-`MELD_WOW_PATH` is unset when no client-data path is configured.
+The CLI sets `MELD_WOW_PATH` when client data is configured.
+
+For a Release, the Spell Editor defaults to the bundled importer
+(`MELD_LYRACORE_SPELL_COMPILER`) and the absolute SQLite path from the latest fetch
+report at `.import/vmangos/current.json` (`MELD_LYRACORE_WORLD_SOURCE`), when the report
+exists. Either variable can be overridden in the environment.
 
 ## What `dev status` verifies
 
