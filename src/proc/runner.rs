@@ -5,6 +5,57 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::Stdio;
 
+pub enum LoggedChild {
+    Real(std::process::Child),
+    #[cfg(test)]
+    Fake(u32, super::fake::FakeProcessRunner),
+}
+
+impl LoggedChild {
+    pub fn id(&self) -> u32 {
+        match self {
+            Self::Real(child) => child.id(),
+            #[cfg(test)]
+            Self::Fake(pid, _) => *pid,
+        }
+    }
+
+    /// During startup we can still prove ownership without ps. An unreaped child holds its PID
+    /// until we wait for it. Never signal after a startup probe has reaped it.
+    pub(crate) fn stop(self, timeout: std::time::Duration) -> Result<()> {
+        match self {
+            Self::Real(mut child) => stop_child(&mut child, timeout),
+            #[cfg(test)]
+            Self::Fake(pid, runner) => runner.terminate(pid),
+        }
+    }
+}
+
+fn stop_child(child: &mut std::process::Child, timeout: std::time::Duration) -> Result<()> {
+    use rustix::process::{kill_process, Pid, Signal};
+    match child.try_wait() {
+        Ok(Some(_)) => return Ok(()),
+        Err(error) if error.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error()) => {
+            return Ok(())
+        }
+        Err(error) => return Err(error.into()),
+        Ok(None) => {}
+    }
+    // Give the Host its normal opportunity to save before forcing a failed start to end.
+    if kill_process(Pid::from_child(child), Signal::TERM).is_ok() {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if child.try_wait()?.is_some() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    child.kill()?;
+    child.wait()?;
+    Ok(())
+}
+
 pub trait ProcessRunner {
     /// Run to completion, returning stdout.
     fn run_and_wait(&self, cmd: &CommandSpec) -> Result<String>;
@@ -35,8 +86,8 @@ pub trait ProcessRunner {
         self.run_streaming(cmd)
     }
 
-    /// Start a background process with stdout+stderr appended to `log`, returning its PID.
-    fn spawn_logged(&self, cmd: &CommandSpec, log: &Path) -> Result<u32>;
+    /// Start a background process with stdout+stderr appended to `log`, retaining ownership during startup.
+    fn spawn_logged(&self, cmd: &CommandSpec, log: &Path) -> Result<LoggedChild>;
 
     /// Ask a process to stop (SIGTERM). Callers MUST validate process identity first.
     fn terminate(&self, pid: u32) -> Result<()>;
@@ -147,7 +198,7 @@ impl ProcessRunner for RealProcessRunner {
         Self::stream_status(cmd, status)
     }
 
-    fn spawn_logged(&self, cmd: &CommandSpec, log: &Path) -> Result<u32> {
+    fn spawn_logged(&self, cmd: &CommandSpec, log: &Path) -> Result<LoggedChild> {
         if let Some(parent) = log.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -166,7 +217,7 @@ impl ProcessRunner for RealProcessRunner {
             .stdout(Stdio::from(file))
             .stderr(Stdio::from(errors))
             .spawn()?;
-        Ok(child.id())
+        Ok(LoggedChild::Real(child))
     }
 
     fn terminate(&self, pid: u32) -> Result<()> {
@@ -176,7 +227,8 @@ impl ProcessRunner for RealProcessRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()?;
+            .status()
+            .map_err(|_| super::inspect::tool_error("kill"))?;
         if status.success() {
             Ok(())
         } else {

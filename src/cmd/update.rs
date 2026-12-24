@@ -256,7 +256,7 @@ fn refuse_if_dirty(porcelain: &str) -> Result<()> {
     )))
 }
 
-fn read_pin(project: &ProjectLayout) -> Option<String> {
+pub(crate) fn read_pin(project: &ProjectLayout) -> Option<String> {
     std::fs::read_to_string(project.root.join(LYRACORE_CLI_PIN))
         .ok()
         .map(|s| s.trim().to_string())
