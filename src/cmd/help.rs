@@ -5,10 +5,10 @@ pub const USAGE: &str = "\
 lyracore: run a local LyraCore vanilla WoW Realm
 
 USAGE:
+  lyracore version         show the CLI version and commit (--version)
   lyracore doctor          check the prerequisites for `dev up`
   lyracore dev up          publish and start the local Realm for setup
-  lyracore account create USER
-                           provision an Account with your chosen password
+  lyracore account create USER   create an Account with your chosen password
   lyracore import          import world content from public game data and
                            your own 1.12.1 client before play
   lyracore dev check       check imported content on every playable Shard
@@ -22,6 +22,7 @@ pub const RELEASE_USAGE: &str = "\
 lyracore: run a LyraCore vanilla WoW Realm from this Release
 
 USAGE:
+  lyracore version         show the Release version and Core commit (--version)
   lyracore init FOLDER     make a project folder, then run the rest inside it
   lyracore start           start the Realm
   lyracore account create USER
@@ -48,11 +49,12 @@ macro_rules! commands {
         pub const USAGE_ALL: &str = concat!(
             "lyracore: local Realm development\n\nUSAGE:\n",
             $("  lyracore ", $usage, "\n    ", $summary, "\n\n",)*
-            "Use `lyracore COMMAND --help` for focused help.\nHost administration: lyracore-ops service reconcile.\nFull reference: https://github.com/LyraCoreProject/lyracore-cli/blob/release/0.1/docs/commands.md"
+            "Use `lyracore COMMAND --help` for focused help.\nHost administration: lyracore-ops service reconcile.\nFull reference: https://github.com/LyraCoreProject/lyracore-cli/blob/release/0.1.0/docs/commands.md"
         );
     }
 }
 commands! {
+    "version", "version", "Show the Release version and Core commit, or the CLI version and its pinned commit in a Source Checkout. Also accepts --version.";
     "doctor", "doctor", "Check prerequisites for dev up.";
     "build", "build [--version VERSION] [--out DIR] [--editor DIR]", "Make a Release for this machine from a Source Checkout: the Native Host, the Module with debug_reducers and the enabled Packages' Rust, the importer, Bun and a private SpacetimeDB CLI. Writes a .tar.gz under target/lyracore-release/ unless --out names another folder. --editor DIR includes a prebuilt Meld binary and its licences.";
     "init", "init FOLDER [--http-port PORT]", "Make a project folder for this Release. HTTP listens on loopback only (default port 3000). Run the Release commands inside it.";

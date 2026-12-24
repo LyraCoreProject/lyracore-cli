@@ -36,6 +36,7 @@ struct Inner {
     next_pid: u32,
     missing_world_challenge: bool,
     ignores_signals: bool,
+    fail_identity_after: Option<usize>,
     failures: HashMap<String, String>,
     failure_cures: Vec<(String, String)>,
     /// Canned stdout, keyed by a substring of the rendered command. Overrides the defaults below.
@@ -178,6 +179,11 @@ impl FakeStack {
         self.fail_on(needle, message)
     }
 
+    pub fn fail_identity_after(self, reads: usize) -> Self {
+        self.0.lock().unwrap().fail_identity_after = Some(reads);
+        self
+    }
+
     pub fn runner(&self) -> FakeProcessRunner {
         FakeProcessRunner(self.0.clone())
     }
@@ -279,7 +285,7 @@ fn endpoint_for(cmd: &CommandSpec) -> Option<String> {
 /// Every one of those is silent in the real gateway's behaviour and visible only as a database
 /// missing from this list.
 ///
-/// `LYRACORE_REGION_SHARDS` is deliberately NOT read: the alpha topology reversal retired region
+/// `LYRACORE_REGION_SHARDS` is deliberately NOT read: the project retired region
 /// sharding and the gateway stopped reading it, so a fake that still connected the databases it
 /// names would model a gateway nobody runs.
 fn gateway_log(cmd: &CommandSpec) -> String {
@@ -485,7 +491,7 @@ impl ProcessRunner for FakeProcessRunner {
         Ok(String::new())
     }
 
-    fn spawn_logged(&self, cmd: &CommandSpec, log: &Path) -> Result<u32> {
+    fn spawn_logged(&self, cmd: &CommandSpec, log: &Path) -> Result<crate::proc::LoggedChild> {
         let render = cmd.render();
         self.record(
             Call::Spawn {
@@ -545,7 +551,10 @@ impl ProcessRunner for FakeProcessRunner {
                     .push(endpoint.into());
             }
         }
-        Ok(pid)
+        Ok(super::LoggedChild::Fake(
+            pid,
+            FakeProcessRunner(self.0.clone()),
+        ))
     }
 
     fn terminate(&self, pid: u32) -> Result<()> {
@@ -587,8 +596,14 @@ impl ProcessInspector for FakeProcessInspector {
         false
     }
 
-    fn identity(&self, pid: u32) -> Option<String> {
+    fn identity(&self, pid: u32) -> Result<Option<String>> {
         let mut inner = self.0.lock().unwrap();
+        if let Some(remaining) = &mut inner.fail_identity_after {
+            if *remaining == 0 {
+                return Err(super::inspect::tool_error("ps"));
+            }
+            *remaining -= 1;
+        }
         if let Some(reads) = inner.shim_reads.get_mut(&pid) {
             *reads += 1;
             let settled = *reads > 1;
@@ -597,15 +612,15 @@ impl ProcessInspector for FakeProcessInspector {
                 .clone()
                 .expect("a PID in shim_reads implies with_shim_exec was called");
             if !settled {
-                return Some(before);
+                return Ok(Some(before));
             }
             if let Some(endpoint) = inner.shim_pending_endpoint.remove(&pid) {
                 inner.listeners.insert(pid, vec![endpoint.clone()]);
                 inner.endpoints.insert(endpoint);
             }
-            return Some(after);
+            return Ok(Some(after));
         }
-        inner.processes.get(&pid).cloned()
+        Ok(inner.processes.get(&pid).cloned())
     }
 
     fn world_ready(&self, host: &str, port: u16) -> bool {

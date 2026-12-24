@@ -28,6 +28,7 @@ pub use help::{RELEASE_USAGE, USAGE, USAGE_ALL};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
+    Version,
     Doctor,
     Preflight,
     Sql {
@@ -169,6 +170,7 @@ impl Command {
                 Ok(Command::HelpTopic(topic))
             },
 
+            ["version"] | ["--version"] => Ok(Command::Version),
             ["doctor"] => Ok(Command::Doctor),
             ["build", rest @ ..] => parse_build(rest),
             ["init", folder] if !folder.starts_with('-') => Ok(Command::Init {
@@ -455,7 +457,8 @@ pub enum Place {
 impl Command {
     pub fn place(&self) -> Place {
         match self {
-            Command::Help
+            Command::Version
+            | Command::Help
             | Command::HelpAll
             | Command::HelpTopic(_)
             | Command::Init { .. }
@@ -1360,11 +1363,11 @@ mod tests {
             }
         );
         for line in [
-            "dev up --lan",         // no address
-            "dev up --lan 8.8.8.8", // public
-            "dev up --lan 0.0.0.0", // every interface
-            "dev up --public",      // not a flag this CLI has
-            "dev up --sharded",     // sharded is the default, not a flag
+            "dev up --lan",             // no address
+            "dev up --lan 203.0.113.7", // outside private ranges
+            "dev up --lan 0.0.0.0",     // every interface
+            "dev up --public",          // not a flag this CLI has
+            "dev up --sharded",         // sharded is the default, not a flag
             "dev up --lan 10.0.0.1 extra",
             "dev up --lan --single", // an option is not an address
         ] {
