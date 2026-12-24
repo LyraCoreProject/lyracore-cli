@@ -439,17 +439,21 @@ pub fn run(
         // CI artifact transfers can discard the executable bit.
         make_executable(&stage.join(Release::EDITOR))?;
     }
-    runner.run_streaming(
-        &CommandSpec::new("python3")
-            .arg("packaging/notices/release.py")
-            .arg("generate")
-            .arg(stage.canonicalize()?.to_string_lossy())
-            .arg(checkout.to_string_lossy())
-            .arg(MODULE_FEATURES.join(","))
-            .arg(&bun.version)
-            .arg(&manifest.version)
-            .cwd(&project.root),
-    )?;
+    let notices = |action: &str, dir: &Path| -> Result<()> {
+        runner.run_streaming(
+            &CommandSpec::new("python3")
+                .arg("packaging/notices/release.py")
+                .arg(action)
+                .arg(std::path::absolute(dir)?.to_string_lossy())
+                .arg(checkout.to_string_lossy())
+                .arg(MODULE_FEATURES.join(","))
+                .arg(&bun.version)
+                .arg(&manifest.version)
+                .cwd(&project.root),
+        )?;
+        Ok(())
+    };
+    notices("generate", &stage)?;
     let licenses = stage.join("licenses");
     std::fs::write(
         licenses.join("README.md"),
@@ -482,6 +486,19 @@ pub fn run(
             .arg(out.to_string_lossy())
             .arg(&name),
     )?;
+    if editor.is_some() {
+        let unpacked = tempfile::tempdir_in(&out)?;
+        runner.run_and_wait(
+            &CommandSpec::new("tar")
+                .arg("-xzf")
+                .arg(tarball.to_string_lossy())
+                .arg("-C")
+                .arg(unpacked.path().to_string_lossy())
+                .arg(format!("{name}/licenses"))
+                .arg(format!("{name}/share/datascripts/node_modules")),
+        )?;
+        notices("verify", &unpacked.path().join(&name))?;
+    }
     std::fs::write(
         out.join(format!("{name}.tar.gz.sha256")),
         format!("{}  {name}.tar.gz\n", sha256(&tarball)?),
@@ -717,6 +734,14 @@ fn licence_notice(licenses: &Path, bun_version: &str, has_editor: bool) -> Resul
             "LICENSE-MIT" | "LICENSE-APACHE" => "LyraCore licence option",
             "SpacetimeDB-LICENSE.txt" => "Native Host and spacetime CLI",
             "Bun-LICENSE.md" => "Bun and embedded libraries",
+            "Bun-Rust.txt" => "Bun runtime crates",
+            "Apache-2.0-LLVM.txt" => "Wasmtime and Cranelift terms with the LLVM exception",
+            "LGPL-2.0.txt" => "WebKit in Bun",
+            "LGPL-2.1.txt" => "TinyCC in Bun",
+            "MPL-2.0.txt" => "MPL crates in spacetime and Bun",
+            "CDDL-1.0.txt" => "inferno in the Native Host",
+            "Rust.txt" => "Rust standard library",
+            "SQLite.txt" => "Importer database engine",
             "Meld-LICENSE" => "World Editor",
             "Meld-THIRD_PARTY_NOTICES.md" => "World Editor dependencies",
             "THIRD_PARTY_NOTICES.md" => "Rust programs and Module, by crate and version",
@@ -1046,6 +1071,15 @@ mod tests {
         ] {
             assert!(notice.contains(text), "{text} is missing from the notice");
         }
+        let commands = stack.rendered();
+        let unpack = commands
+            .iter()
+            .position(|cmd| cmd.starts_with("tar -xzf "))
+            .unwrap();
+        assert!(commands[unpack].ends_with(&format!(
+            "{name}/licenses {name}/share/datascripts/node_modules"
+        )));
+        assert!(commands[unpack + 1].contains("packaging/notices/release.py verify"));
         assert!(stack
             .rendered()
             .iter()
