@@ -439,9 +439,25 @@ pub fn run(
         // CI artifact transfers can discard the executable bit.
         make_executable(&stage.join(Release::EDITOR))?;
     }
+    let notices = |action: &str, dir: &Path| -> Result<()> {
+        runner.run_streaming(
+            &CommandSpec::new("python3")
+                .arg("packaging/notices/release.py")
+                .arg(action)
+                .arg(std::path::absolute(dir)?.to_string_lossy())
+                .arg(checkout.to_string_lossy())
+                .arg(MODULE_FEATURES.join(","))
+                .arg(&bun.version)
+                .arg(&manifest.version)
+                .cwd(&project.root),
+        )?;
+        Ok(())
+    };
+    notices("generate", &stage)?;
+    let licenses = stage.join("licenses");
     std::fs::write(
-        stage.join("licenses/README.md"),
-        licence_notice(&bun.version, editor.is_some()),
+        licenses.join("README.md"),
+        licence_notice(&licenses, &bun.version, editor.is_some())?,
     )?;
 
     copy(&std::env::current_exe()?, &tools.join("lyracore"))?;
@@ -470,6 +486,19 @@ pub fn run(
             .arg(out.to_string_lossy())
             .arg(&name),
     )?;
+    if editor.is_some() {
+        let unpacked = tempfile::tempdir_in(&out)?;
+        runner.run_and_wait(
+            &CommandSpec::new("tar")
+                .arg("-xzf")
+                .arg(tarball.to_string_lossy())
+                .arg("-C")
+                .arg(unpacked.path().to_string_lossy())
+                .arg(format!("{name}/licenses"))
+                .arg(format!("{name}/share/datascripts/node_modules")),
+        )?;
+        notices("verify", &unpacked.path().join(&name))?;
+    }
     std::fs::write(
         out.join(format!("{name}.tar.gz.sha256")),
         format!("{}  {name}.tar.gz\n", sha256(&tarball)?),
@@ -669,31 +698,66 @@ fn make_executable(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn licence_notice(bun_version: &str, has_editor: bool) -> String {
+fn licence_notice(licenses: &Path, bun_version: &str, has_editor: bool) -> Result<String> {
+    use std::fmt::Write;
+
+    let terms = std::fs::read_to_string(licenses.join("SpacetimeDB-LICENSE.txt"))?;
+    let grant = terms
+        .split_once("Additional Use Grant:")
+        .and_then(|(_, rest)| rest.split_once("Change Date:"))
+        .map(|(grant, _)| grant.trim_end())
+        .filter(|grant| !grant.is_empty())
+        .ok_or_else(|| Error::Process("missing SpacetimeDB Additional Use Grant".into()))?;
     let mut notice = format!(
-        "# Licences\n\n\
-         - LyraCore (`libexec/lyracore`, `libexec/lyracore-importer`, \
-         `libexec/lyracore-delta-check`, `share/module.wasm`, `share/datascripts/` outside \
-         `node_modules/`, `share/importer/`): MIT or Apache 2.0, at your option. See LICENSE-MIT \
-         and LICENSE-APACHE.\n\
-         - `libexec/spacetimedb-standalone` (the Native Host, SpacetimeDB with LyraCore's \
-         patches) and `libexec/spacetime` (the SpacetimeDB CLI): Business Source License 1.1. See \
-         SpacetimeDB-LICENSE.txt.\n\
-         - `libexec/bun` (Bun {bun_version}): MIT, with statically linked libraries under their \
-         own licences. See Bun-LICENSE.md.\n\
-         - `share/datascripts/node_modules/`: each package's own licence file.\n"
+        "# Release licences\n\n\
+         LyraCore offers only its own programs, scripts and Module under MIT or Apache 2.0, \
+         at your option. Third-party components retain their own terms.\n\n\
+         **`libexec/spacetimedb-standalone` and `libexec/spacetime` are both modified \
+         SpacetimeDB 2.14.0 by Clockwork Laboratories, Inc., under the Business Source License 1.1.** \
+         See `licenses/SpacetimeDB-LICENSE.txt` for the full terms.\n\n\
+         ```text\nAdditional Use Grant:{grant}\n```\n\n\
+         `libexec/bun` is Bun {bun_version} (MIT), with statically linked components including \
+         WebKit (LGPL 2.0) and TinyCC (LGPL 2.1). See `SOURCE-ACCESS.md`.\n"
     );
     if has_editor {
-        notice.push_str(
-            "- `libexec/meld` (Meld): see Meld-LICENSE and Meld-THIRD_PARTY_NOTICES.md.\n",
-        );
+        notice
+            .push_str("\n`libexec/meld` is Meld, with its own licences and third-party notices.\n");
+    }
+    notice.push_str("\n## Files in `licenses/`\n\n");
+    let mut files = std::fs::read_dir(licenses)?
+        .map(|entry| entry.map(|file| file.file_name()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    files.sort();
+    for file in files {
+        let file = file.to_string_lossy();
+        let description = match file.as_ref() {
+            "LICENSE-MIT" | "LICENSE-APACHE" => "LyraCore licence option",
+            "SpacetimeDB-LICENSE.txt" => "Native Host and spacetime CLI",
+            "Bun-LICENSE.md" => "Bun and embedded libraries",
+            "Bun-Rust.txt" => "Bun runtime crates",
+            "Apache-2.0-LLVM.txt" => "Wasmtime and Cranelift terms with the LLVM exception",
+            "LGPL-2.0.txt" => "WebKit in Bun",
+            "LGPL-2.1.txt" => "TinyCC in Bun",
+            "MPL-2.0.txt" => "MPL crates in spacetime and Bun",
+            "CDDL-1.0.txt" => "inferno in the Native Host",
+            "Rust.txt" => "Rust standard library",
+            "SQLite.txt" => "Importer database engine",
+            "Meld-LICENSE" => "World Editor",
+            "Meld-THIRD_PARTY_NOTICES.md" => "World Editor dependencies",
+            "THIRD_PARTY_NOTICES.md" => "Rust programs and Module, by crate and version",
+            "npm-NOTICES.md" => "Packages in share/datascripts/node_modules",
+            "SOURCE-ACCESS.md" => "Source archives, modifications and rebuild instructions",
+            name if name.starts_with("SpacetimeDB-npm-") => "Datascript SDK, see npm-NOTICES.md",
+            _ => "Component licence and notices",
+        };
+        writeln!(notice, "- [`{file}`]({file}) — {description}").unwrap();
     }
     notice.push_str(
         "\nLyraCore is not affiliated with, endorsed by or sponsored by Blizzard Entertainment, Inc. \
          World of Warcraft is a trademark of Blizzard Entertainment, Inc. LyraCore ships no game \
          client and no game files: you need your own 1.12.1 client.\n",
     );
-    notice
+    Ok(notice)
 }
 
 #[cfg(test)]
@@ -782,7 +846,7 @@ mod tests {
         for binary in ["spacetimedb-standalone", "spacetimedb-cli"] {
             write(&host.join("target/release").join(binary), binary);
         }
-        write(&host.join("LICENSE.txt"), "Business Source License 1.1");
+        write(&host.join("LICENSE.txt"), "Business Source License 1.1\nAdditional Use Grant: exact\n  wording\n\nChange Date: later");
         write(
             &host.join(HOST_LOG_SOURCE),
             &format!("{HOST_DISK_WRITER}\n{HOST_CONSOLE_WRITER}\n"),
@@ -926,6 +990,21 @@ mod tests {
         let notice = std::fs::read_to_string(release.dir.join("licenses/README.md")).unwrap();
         assert!(notice.ends_with(DISCLAIMER));
         assert!(!notice.contains(Release::EDITOR));
+        assert!(notice.contains("Additional Use Grant: exact\n  wording\n```"));
+        assert!(notice.contains("both modified SpacetimeDB 2.14.0"));
+        for file in [
+            "Bun-LICENSE.md",
+            "LICENSE-APACHE",
+            "LICENSE-MIT",
+            "SpacetimeDB-LICENSE.txt",
+        ] {
+            assert!(notice.contains(&format!("]({file})")));
+        }
+        assert!(stack
+            .rendered()
+            .iter()
+            .any(|cmd| cmd.contains("packaging/notices/release.py generate")
+                && cmd.ends_with("debug_reducers 1.4.3 0.1.0-alpha.1")));
         assert!(!release
             .dir
             .join("share/datascripts/node_modules/left-out.js")
@@ -992,6 +1071,15 @@ mod tests {
         ] {
             assert!(notice.contains(text), "{text} is missing from the notice");
         }
+        let commands = stack.rendered();
+        let unpack = commands
+            .iter()
+            .position(|cmd| cmd.starts_with("tar -xzf "))
+            .unwrap();
+        assert!(commands[unpack].ends_with(&format!(
+            "{name}/licenses {name}/share/datascripts/node_modules"
+        )));
+        assert!(commands[unpack + 1].contains("packaging/notices/release.py verify"));
         assert!(stack
             .rendered()
             .iter()
