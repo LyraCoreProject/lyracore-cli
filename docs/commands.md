@@ -1409,11 +1409,12 @@ profile floors, and dependency checks pass. A failed import stays unavailable fo
 ./lyracore dev up --lan 192.168.1.50     # one of YOUR machine's private addresses
 ```
 
-This binds the two **client-facing** listeners — logon 3724 and world 8085 — to that address, and
-makes the realm list advertise it (`LYRACORE_REALM_ADDRESS`, read by `gateway/src/config.rs`). Both
-The CLI provisions `game_realm` with the address of the client listener.
+In an Official Release, use `lyracore start --lan 192.168.1.50`. Both commands bind the logon
+(3724) and world (8085) listeners to the chosen address. The CLI provisions `game_realm` with
+that address. Older Gateways read it from `LYRACORE_REALM_ADDRESS` in `gateway/src/config.rs`.
+Other devices on this network can reach the Realm. Keep LyraCore 0.1 off the internet.
 
-**SpacetimeDB does not move.** It stays on `127.0.0.1:3000` in every mode. The address must be
+**SpacetimeDB stays on loopback.** Its default address is `127.0.0.1:3000`. The LAN address must be
 private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`); a public address or `0.0.0.0` is a usage
 error, not a wildcard bind. A running gateway cannot be rebound — switching modes is refused, with
 the `dev down` to run first, rather than reported as "already up".
@@ -1624,11 +1625,10 @@ Three things that fail independently:
   it presents as an unrelated mid-session hang rather than a loud failure
   (`docs/danger-zones.md` §3).
 
-`doctor` covers the prerequisites for getting there: the project layout, `rustc` against the
-version this checkout declares, Cargo, SpacetimeDB 2.7.1, the WASM target, the three ports, and
-OpenSSL 3 or newer for a native checkout. It asks for a **minimum** version; `preflight` asks for
-an **exact** match against the pins, because one is "can you build this at all" and the other is
-"is it safe to deploy this".
+`doctor` checks a Source Checkout. An Official Release needs no build tools.
+In a checkout, `doctor` checks the project layout, `rustc` and SpacetimeDB against the checkout's
+versions, Cargo, the WASM target, the three ports, and OpenSSL 3 or newer for a native checkout.
+`doctor` checks **minimum** versions. `preflight` requires an **exact** match against the pins.
 
 `doctor` also reports the **client data** path from `config.json` (§"`config`" above): unset, or set
 to something that no longer validates, is a `⚠` naming the problem and the `config set client-data`
@@ -1728,7 +1728,7 @@ Neither form follows future output.
 | `1` | Operational failure: missing prerequisite, failed subprocess, or a refused foreign PID |
 | `2` | Invalid invocation, or not inside a checkout |
 
-`doctor` exits nonzero only for launch-blocking failures. A busy port is a warning, not a failure —
-it is usually your own running stack.
+In a Source Checkout, `doctor` exits nonzero only for launch-blocking failures. A busy port
+usually belongs to your own running stack and triggers a warning.
 
 A separate `import vmaps` clears content readiness on each changed Shard. Complete a full world import with the same profile assignments, then run `import check` before playing.
