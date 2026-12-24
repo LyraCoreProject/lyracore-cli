@@ -7,7 +7,7 @@ world data, manage Packages, prepare client content, and provision Accounts.
 
 ## Run from a Core checkout
 
-Follow the [LyraCore quickstart](https://github.com/LyraCoreProject/LyraCore/blob/main/docs/quickstart.md)
+Follow the [source quickstart](https://github.com/LyraCoreProject/LyraCore/blob/main/docs/quickstart-source.md)
 to install the prerequisites and clone Core. Its `./lyracore` launcher builds and runs the CLI
 commit pinned in `.lyracore-cli-rev`. You do not need to clone this CLI repository to use it.
 

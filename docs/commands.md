@@ -1425,26 +1425,10 @@ It performs no fixture restoration or automatic Account provisioning.
 override each time. Smoke requires running local processes and uses the recorded client
 address, including LAN mode.
 
-### Sharded out of the box, on purpose
+### Sharding in older Core checkouts
 
-**This reverses a documented decision** (#327). This section used to read "One database, on purpose",
-and the fixture used to *unset* the topology variables so a contributor could not end up with a
-gateway pointed at databases the CLI never published. That was the right call for "get a client
-connected" and the wrong call for "show what this project is": a visitor who followed the quickstart
-never met the sharded topology at all, and sharding is the thing that makes LyraCore different.
-
-> **The fixture shrank on 2026-08-08 (#471):** the region tier — and with it the `lyracore-elwynn`
-> region shard and the Northshire Valley | rest-of-Elwynn seam the quickstart used to walk — was
-> removed from the codebase. The fixture keeps the broad splits: the continental shard map and
-> realm-core.
-
-> **The instance pool joined on 2026-08-11 (#108):** for the reason the region shard left. It is a
-> production tier a fresh clone could not exercise at all, so instance routing was the one split
-> nobody developed against.
-
-`dev up` brings up a **four-database** fixture, one per production tier in
-[`architecture.md`](https://github.com/LyraCoreProject/LyraCore/blob/main/docs/architecture.md) §3.1, all of it published and health-checked by the CLI
-itself:
+A [Native Host](#native-host-startup) runs a single Shard. In older Core checkouts,
+`dev up` publishes and health-checks four databases by default:
 
 | Database | Role |
 | --- | --- |
@@ -1453,7 +1437,7 @@ itself:
 | `lyracore-instances` | the instance pool — every dungeon run (map 36, the Deadmines), reached by a second rule of the same shape |
 | `lyracore-realm` | realm-core — accounts and sessions, the character→shard index, load samples |
 
-So a fresh clone has two live splits: the **Eastern Kingdoms | Kalimdor** continental divide,
+The fixture has two live splits: the **Eastern Kingdoms | Kalimdor** continental divide,
 crossed by the escrowed cross-database transfer rather than by walking, and the **open world |
 instance** one, crossed at a dungeon portal.
 
@@ -1487,13 +1471,11 @@ The CLI still *owns* the topology rather than inheriting it: the variables above
 fixture's own values for the child gateway, so a contributor with the production recipe exported in
 their shell gets the fixture, not a four-database gateway pointed at production database names. And
 `dev status` / `doctor` report **every** fixture database, not just the default — a partial publish
-presents as an unrelated mid-session hang (`docs/danger-zones.md` §3), which is a brutal first
-experience to debug.
+can cause a session to hang.
 
 > ⚠ **A schema change now means republishing every fixture database, not one.** `./lyracore publish`
-> covers the set; the same rule the production realm has always had (`docs/danger-zones.md` §1.2)
-> now applies locally, because the local realm is now genuinely sharded. Republishing only
-> `lyracore` after a migration leaves the other three on the old schema.
+> covers the set. Republishing only `lyracore` after a migration leaves the other three on the
+> old schema.
 
 **`dev up --single` is the escape hatch.** It publishes and runs `lyracore` alone, with
 `LYRACORE_SHARD_MAP`, `LYRACORE_SHARD_MAP_FILE` and `LYRACORE_REALM_CORE`
@@ -1598,7 +1580,11 @@ the editor still opens and tells you to run `lyracore import` before editing spe
 
 ## What `dev status` verifies
 
-Three things that fail independently:
+On a Native Host, the command reports the recorded host process and HTTP address, whether
+development reload is enabled, the logon and world listeners, and the health of the
+`lyracore` Shard.
+
+For older Core checkouts, three checks can fail independently:
 
 - **process identity** — the recorded PID is still the process this CLI started (start time +
   command name, not just "a PID exists");
@@ -1609,8 +1595,7 @@ Three things that fail independently:
   `lyracore` under `--single`. A stack whose PIDs and ports are both perfect is still broken if
   nothing was ever published to the node it is pointed at, and that is the one state the other two
   checks cannot see. Checking only the default would miss the *partial* publish, which is worse:
-  it presents as an unrelated mid-session hang rather than a loud failure
-  (`docs/danger-zones.md` §3).
+  it can cause a session to hang.
 
 `doctor` covers the prerequisites for getting there: the project layout, `rustc` against the
 version this checkout declares, Cargo, SpacetimeDB 2.7.1, the WASM target, the three ports, and
