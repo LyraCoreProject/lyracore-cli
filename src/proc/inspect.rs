@@ -4,9 +4,10 @@
 //! process. We pair the PID with the kernel's start time plus the command name, both read through
 //! POSIX `ps` — no `/proc` (absent on macOS), no `grep -P`, no GNU-only flags.
 
+use crate::{Error, Result};
 use std::io::Read;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::time::Duration;
 
 /// The portion of an `identity()` string that survives an `exec` in the same process.
@@ -25,7 +26,7 @@ pub fn start_signature(identity: &str) -> &str {
 
 pub trait ProcessInspector {
     /// A stable identity for a live PID, or `None` if no such process exists.
-    fn identity(&self, pid: u32) -> Option<String>;
+    fn identity(&self, pid: u32) -> Result<Option<String>>;
 
     /// Reap a child that exited while this CLI was waiting for it to start.
     fn reap_exited(&self, pid: u32) -> bool;
@@ -39,22 +40,64 @@ pub trait ProcessInspector {
 
 pub struct RealProcessInspector;
 
-impl ProcessInspector for RealProcessInspector {
-    fn identity(&self, pid: u32) -> Option<String> {
-        // `lstart` is the absolute start time; `comm` the executable name. Both are present on
-        // Linux and macOS. An exited PID makes `ps` print nothing and exit nonzero.
-        let output = Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "lstart=,comm="])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
+pub(super) fn tool_error(tool: &str) -> Error {
+    Error::PrerequisiteMissing(format!(
+        "cannot use `{tool}`. Install procps on Debian or Ubuntu, or procps-ng on Fedora."
+    ))
+}
+
+fn ps(pid: u32) -> Command {
+    let mut command = Command::new("ps");
+    command.args(["-p", &pid.to_string(), "-o", "lstart=,comm="]);
+    command
+}
+
+pub fn require_process_tools() -> Result<()> {
+    check_tools(Command::output)
+}
+
+fn check_tools(run: impl Fn(&mut Command) -> std::io::Result<Output>) -> Result<()> {
+    // Probe a known live PID with the exact fields we need. Signal zero sends no signal.
+    let pid = std::process::id();
+    read_identity(pid, run(&mut ps(pid)))?.ok_or_else(|| tool_error("ps"))?;
+    if !run(Command::new("kill").args(["-0", &pid.to_string()]))
+        .is_ok_and(|output| output.status.success())
+    {
+        return Err(tool_error("kill"));
+    }
+    Ok(())
+}
+
+fn read_identity(pid: u32, output: std::io::Result<Output>) -> Result<Option<String>> {
+    use rustix::process::{test_kill_process, Pid};
+    let output = output.map_err(|_| tool_error("ps"))?;
+    let identity = String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    // ps also returns 1 for some errors. Only the kernel can confirm a missing PID.
+    if identity.is_empty()
+        && output.stderr.is_empty()
+        && matches!(output.status.code(), Some(0 | 1))
+    {
+        if let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
+            if test_kill_process(pid) == Err(rustix::io::Errno::SRCH) {
+                return Ok(None);
+            }
         }
-        let identity = String::from_utf8_lossy(&output.stdout)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        (!identity.is_empty()).then_some(identity)
+    }
+    if !output.status.success() || !identity.contains(' ') {
+        return Err(tool_error("ps"));
+    }
+    Ok(Some(identity))
+}
+
+impl ProcessInspector for RealProcessInspector {
+    fn identity(&self, pid: u32) -> Result<Option<String>> {
+        if pid == 0 {
+            return Ok(None);
+        }
+        read_identity(pid, ps(pid).output())
     }
 
     fn reap_exited(&self, pid: u32) -> bool {
@@ -106,23 +149,56 @@ impl ProcessInspector for RealProcessInspector {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn preflight_requires_both_working_tools() {
+        use std::os::unix::process::ExitStatusExt;
+        for tool in ["ps", "kill"] {
+            for missing in [true, false] {
+                let error = check_tools(|command| {
+                    let failed = command.get_program() == tool;
+                    if failed && missing {
+                        return Err(std::io::ErrorKind::NotFound.into());
+                    }
+                    Ok(Output {
+                        status: std::process::ExitStatus::from_raw(if failed { 256 } else { 0 }),
+                        stdout: if failed {
+                            vec![]
+                        } else {
+                            b"Thu Aug 7 10:23:45 2026 lyracore".to_vec()
+                        },
+                        stderr: vec![],
+                    })
+                })
+                .unwrap_err()
+                .to_string();
+                for expected in [tool, "procps", "Debian", "Ubuntu", "procps-ng", "Fedora"] {
+                    assert!(error.contains(expected), "{error}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn our_own_pid_has_an_identity_and_a_bogus_one_does_not() {
         let inspector = RealProcessInspector;
         let ours = std::process::id();
         assert!(
-            inspector.identity(ours).is_some(),
+            inspector.identity(ours).unwrap().is_some(),
             "the running test process must be visible to ps"
         );
         // PID 0 is never a real user process to `ps -p`.
-        assert_eq!(inspector.identity(0), None);
+        assert_eq!(inspector.identity(0).unwrap(), None);
     }
 
     #[test]
     fn identity_is_stable_across_reads() {
         let inspector = RealProcessInspector;
         let ours = std::process::id();
-        assert_eq!(inspector.identity(ours), inspector.identity(ours));
+        assert_eq!(
+            inspector.identity(ours).unwrap(),
+            inspector.identity(ours).unwrap()
+        );
     }
 
     #[test]

@@ -271,12 +271,12 @@ impl DevManager {
         http: &dyn HttpClient,
         bind: ClientBind,
         mode: NativeMode,
-        spawned: &mut Option<u32>,
+        spawned: &mut Option<LoggedChild>,
     ) -> Result<Option<Credential>> {
         self.project.ensure_dirs()?;
         for component in Component::ALL {
             if let Some(record) = self.state.record(component) {
-                if inspector.identity(record.pid).is_none() {
+                if inspector.identity(record.pid)?.is_none() {
                     self.state.set(component, None);
                     continue;
                 }
@@ -287,7 +287,7 @@ impl DevManager {
                 }
             }
         }
-        let current = self.status_for(Component::Spacetime, inspector);
+        let current = self.status_for(Component::Spacetime, inspector)?;
         if let ComponentStatus::Unhealthy(why) = &current {
             return Err(Error::Process(format!(
                 "the Native Host needs its own local process: {why}"
@@ -324,7 +324,8 @@ impl DevManager {
             && inspector.serving(&self.bind.host(), ProjectLayout::LOGON_PORT)
         {
             println!("Native Realm is already running.");
-            self.print_native_status(runner, inspector);
+            self.print_native_status(runner, inspector)?;
+            self.warn_lan();
             return Ok(None);
         }
         self.bind = bind;
@@ -425,8 +426,9 @@ impl DevManager {
             };
             // Persist the boundary even if the Host exits before we can record its identity.
             self.state.save(&self.project.state_file())?;
-            let record = self.spawn_recorded(Component::Spacetime, &command, runner, inspector)?;
-            *spawned = Some(record.pid);
+            let (record, child) =
+                self.spawn_recorded(Component::Spacetime, &command, runner, inspector)?;
+            *spawned = Some(child);
             self.state.spacetime = Some(record);
             self.state.save(&self.project.state_file())?;
         }
@@ -541,11 +543,12 @@ impl DevManager {
             self.bind.host(),
             self.project.state_dir.join("native-data").display()
         );
+        self.warn_lan();
         let imported = import::world_was_imported(&self.project);
         match self.project.release() {
             Some(release) => {
                 println!(
-                    "The Module runs with debug reducers on ({}), as in every alpha Release.",
+                    "Debug commands are compiled into this Release ({}). Only you, the Operator, can call them.",
                     release.manifest.module_features.join(", ")
                 );
                 if !imported {
@@ -558,12 +561,19 @@ impl DevManager {
         Ok(())
     }
 
+    fn warn_lan(&self) {
+        if matches!(self.bind, ClientBind::Lan(_)) {
+            println!("Other devices on this network can now reach the Realm.");
+            println!("LyraCore 0.1 must not be reachable from the internet. See the LAN play page in the documentation.");
+        }
+    }
+
     pub(super) fn print_native_status(
         &self,
         runner: &dyn ProcessRunner,
         inspector: &dyn ProcessInspector,
-    ) {
-        let host = self.status_for(Component::Spacetime, inspector);
+    ) -> Result<()> {
+        let host = self.status_for(Component::Spacetime, inspector)?;
         println!(
             "Native Host: {host:?} (HTTP {})",
             self.project.stdb_listen()
@@ -590,6 +600,7 @@ impl DevManager {
             ProjectLayout::DATABASE,
             self.database_health(runner, &host, ProjectLayout::DATABASE, None)
         );
+        Ok(())
     }
 }
 
@@ -1213,6 +1224,65 @@ mod tests {
         assert_eq!(release_log_config("[logs]\nlevel = \"debug\"\n"), None);
         let custom = old_logs.replace("axum::rejection=trace", "axum::rejection=warn");
         assert_eq!(release_log_config(&custom), None);
+    }
+
+    #[test]
+    fn ps_failure_during_start_stops_only_the_new_child() {
+        for reads in [0, 1] {
+            let tmp = TempDir::new().unwrap();
+            let mut dev = DevManager::new(release_project(&tmp)).unwrap();
+            let stack = FakeStack::new().fail_identity_after(reads);
+            let error = dev
+                .up(
+                    &stack.runner(),
+                    &stack.inspector(),
+                    &FakeHttp::new(),
+                    ClientBind::Loopback,
+                    Topology::Single,
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("procps") && !error.contains("exited"),
+                "{error}"
+            );
+            assert_eq!(stack.terminated(), [4001]);
+            assert!(RuntimeState::load(&dev.project.state_file())
+                .unwrap()
+                .spacetime
+                .is_none());
+            assert!(!stack
+                .inspector()
+                .serving("127.0.0.1", ProjectLayout::STDB_PORT));
+        }
+    }
+
+    #[test]
+    fn failed_inspection_neither_forgets_nor_signals_a_recorded_host() {
+        let tmp = TempDir::new().unwrap();
+        let mut dev = DevManager::new(release_project(&tmp)).unwrap();
+        let stack = FakeStack::new().fail_identity_after(0);
+        let host = ProcessRecord {
+            pid: 42,
+            identity: "native-host".into(),
+        };
+        dev.state.spacetime = Some(host.clone());
+        dev.state.native_runtime = true;
+        for result in [
+            dev.status(&stack.runner(), &stack.inspector()),
+            dev.down(&stack.runner(), &stack.inspector(), false),
+            dev.up(
+                &stack.runner(),
+                &stack.inspector(),
+                &FakeHttp::new(),
+                ClientBind::Loopback,
+                Topology::Single,
+            ),
+        ] {
+            assert!(result.unwrap_err().to_string().contains("procps"));
+        }
+        assert_eq!(dev.state.spacetime, Some(host));
+        assert!(stack.calls().is_empty());
     }
 
     #[test]
