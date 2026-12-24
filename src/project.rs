@@ -38,7 +38,7 @@ impl ClientBind {
 
     /// Parse `--lan <IP>`.
     ///
-    /// Only RFC1918 addresses are accepted. A public address would put an alpha game server with
+    /// Only RFC1918 addresses are accepted. A public address would put a game server with
     /// no rate limiting and a 2004 password hash on the internet from a `dev` command; `0.0.0.0`
     /// would do the same by accident, on every interface at once. Neither is a private LAN, and
     /// neither is something this fixture should be able to do by typo.
@@ -334,8 +334,8 @@ impl ProjectLayout {
     /// constant and one as four inline `env_remove` calls, and that is exactly how they drifted:
     /// the gateway's fixture was hermetic and the provisioning child's was not.
     ///
-    /// `LYRACORE_REGION_SHARDS` is still on the list although nothing sets it any more: the alpha
-    /// topology reversal retired region sharding, but a variable this CLI stopped writing is
+    /// `LYRACORE_REGION_SHARDS` is still on the list although nothing sets it any more: the project
+    /// retired region sharding, but a variable this CLI stopped writing is
     /// exactly the one an old exported recipe can still smuggle in, so it stays something we
     /// actively unset rather than something we merely no longer mention.
     pub const TOPOLOGY_VARS: [&'static str; 4] = [
@@ -880,16 +880,16 @@ mod tests {
                 "{ok} is a private address"
             );
         }
-        // A public address, the wildcard, loopback, a link-local, a hostname and an IPv6 literal.
+        // Non-private addresses, the wildcard, loopback, a link-local, a hostname and an IPv6 literal.
         // `--lan 0.0.0.0` in particular is the one-character typo that would expose the fixture on
         // every interface, so it must be a usage error rather than a "well, it binds".
         for refused in [
-            "8.8.8.8",
+            "203.0.113.7",
             "0.0.0.0",
             "127.0.0.1",
             "169.254.1.1",
-            "172.32.0.1",
-            "my-desktop.local",
+            "198.51.100.9",
+            "desktop.example.com",
             "::1",
             "",
         ] {
@@ -933,7 +933,7 @@ mod tests {
     fn a_recorded_host_round_trips_and_junk_falls_back_to_loopback() {
         let lan = ClientBind::parse_lan("10.1.2.3").unwrap();
         assert_eq!(ClientBind::from_recorded(&lan.host()), lan);
-        for junk in ["", "127.0.0.1", "8.8.8.8", "not-an-address"] {
+        for junk in ["", "127.0.0.1", "203.0.113.7", "not-an-address"] {
             assert_eq!(ClientBind::from_recorded(junk), ClientBind::Loopback);
         }
     }
@@ -1011,7 +1011,7 @@ mod tests {
     fn map_zero_is_never_named_by_a_shard_map_rule() {
         // Eastern Kingdoms stays whole on the default database. A `0:*=` rule would hand a second
         // database every map-0 location there is, which is the one thing the fixture's geography
-        // cannot survive — and after the alpha topology reversal there is no second map-0 database
+        // cannot survive — and since region sharding was retired there is no second map-0 database
         // for it to name anyway.
         let rules = Topology::Sharded.shard_map().unwrap();
         assert_eq!(
