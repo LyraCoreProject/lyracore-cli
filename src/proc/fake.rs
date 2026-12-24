@@ -285,7 +285,7 @@ fn endpoint_for(cmd: &CommandSpec) -> Option<String> {
 /// Every one of those is silent in the real gateway's behaviour and visible only as a database
 /// missing from this list.
 ///
-/// `LYRACORE_REGION_SHARDS` is deliberately NOT read: the alpha topology reversal retired region
+/// `LYRACORE_REGION_SHARDS` is deliberately NOT read: the project retired region
 /// sharding and the gateway stopped reading it, so a fake that still connected the databases it
 /// names would model a gateway nobody runs.
 fn gateway_log(cmd: &CommandSpec) -> String {

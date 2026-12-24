@@ -1363,11 +1363,11 @@ mod tests {
             }
         );
         for line in [
-            "dev up --lan",         // no address
-            "dev up --lan 8.8.8.8", // public
-            "dev up --lan 0.0.0.0", // every interface
-            "dev up --public",      // not a flag this CLI has
-            "dev up --sharded",     // sharded is the default, not a flag
+            "dev up --lan",             // no address
+            "dev up --lan 203.0.113.7", // outside private ranges
+            "dev up --lan 0.0.0.0",     // every interface
+            "dev up --public",          // not a flag this CLI has
+            "dev up --sharded",         // sharded is the default, not a flag
             "dev up --lan 10.0.0.1 extra",
             "dev up --lan --single", // an option is not an address
         ] {
