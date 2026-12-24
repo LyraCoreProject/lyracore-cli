@@ -193,9 +193,12 @@ pub(crate) fn require_native_host(
             .ok_or_else(|| Error::Usage("invalid native publish address".into()))?;
         if address.port() == project.http_port {
             let state = RuntimeState::load(&project.state_file())?;
-            let live = state.spacetime.as_ref().is_some_and(|record| {
-                inspector.identity(record.pid).as_deref() == Some(record.identity.as_str())
-            });
+            let live = match &state.spacetime {
+                Some(record) => {
+                    inspector.identity(record.pid)?.as_deref() == Some(record.identity.as_str())
+                }
+                None => false,
+            };
             if !live || !inspector.serving(&address.ip().to_string(), address.port()) {
                 return Err(Error::Usage(format!("native publishing on port {} requires the recorded Native Host to be running; run `{}` first", project.http_port,project.start_command())));
             }

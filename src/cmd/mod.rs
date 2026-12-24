@@ -28,6 +28,7 @@ pub use help::{RELEASE_USAGE, USAGE, USAGE_ALL};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
+    Version,
     Doctor,
     Preflight,
     Sql {
@@ -169,6 +170,7 @@ impl Command {
                 Ok(Command::HelpTopic(topic))
             },
 
+            ["version"] | ["--version"] => Ok(Command::Version),
             ["doctor"] => Ok(Command::Doctor),
             ["build", rest @ ..] => parse_build(rest),
             ["init", folder] if !folder.starts_with('-') => Ok(Command::Init {
@@ -455,7 +457,8 @@ pub enum Place {
 impl Command {
     pub fn place(&self) -> Place {
         match self {
-            Command::Help
+            Command::Version
+            | Command::Help
             | Command::HelpAll
             | Command::HelpTopic(_)
             | Command::Init { .. }

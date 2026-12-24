@@ -11,7 +11,7 @@ use crate::cmd::{
 };
 use crate::harness::{self, Harness};
 use crate::http::HttpClient;
-use crate::proc::{start_signature, CommandSpec, ProcessInspector, ProcessRunner};
+use crate::proc::{start_signature, CommandSpec, LoggedChild, ProcessInspector, ProcessRunner};
 use crate::project::{ClientBind, Component, ProjectLayout, Topology};
 use crate::state::{ProcessRecord, RuntimeState};
 use crate::token::Credential;
@@ -190,18 +190,21 @@ impl DevManager {
         &self,
         component: Component,
         inspector: &dyn ProcessInspector,
-    ) -> ComponentStatus {
+    ) -> Result<ComponentStatus> {
         let record = self.state.record(if self.state.native_runtime {
             Component::Spacetime
         } else {
             component
         });
-        let live = record.and_then(|r| inspector.identity(r.pid));
+        let live = record
+            .map(|r| inspector.identity(r.pid))
+            .transpose()?
+            .flatten();
         let serving = inspector.serving(
             &component.health_host(&self.bind),
             component.health_port(&self.project),
         );
-        classify(&self.project, record, live.as_deref(), serving)
+        Ok(classify(&self.project, record, live.as_deref(), serving))
     }
 
     // ---- up ----
@@ -227,24 +230,25 @@ impl DevManager {
         let Err(error) = result else {
             return Ok(());
         };
-        let Some(pid) = spawned else {
+        let Some(child) = spawned else {
             return Err(error);
         };
-        if inspector.reap_exited(pid) || inspector.identity(pid).is_none() {
-            self.state.spacetime = None;
-            if let Err(cleanup) = self.state.save(&self.project.state_file()) {
-                return Err(Error::Process(format!("{error}\nThe Native Host exited, but its process record could not be cleared: {cleanup}")));
-            }
-            eprintln!("Startup failed. The Native Host launched by this start has already exited.");
-            return Err(error);
-        }
         eprintln!("Startup failed. Stopping the Native Host launched by this start.");
-        match self.down(runner, inspector, false) {
-            Ok(()) => Err(error),
-            Err(cleanup) => Err(Error::Process(format!(
+        if let Err(cleanup) = child.stop(self.shutdown_timeout) {
+            return Err(Error::Process(format!(
                 "{error}\nNative Host cleanup: {cleanup}"
-            ))),
+            )));
         }
+        self.state.spacetime = None;
+        if let Err(cleanup) = self.state.save(&self.project.state_file()) {
+            return Err(Error::Process(format!("{error}\nThe Native Host exited, but its process record could not be cleared: {cleanup}")));
+        }
+        if let Err(cleanup) = self.check_native_save() {
+            return Err(Error::Process(format!(
+                "{error}\nNative Host cleanup: {cleanup}"
+            )));
+        }
+        Err(error)
     }
 
     pub fn up(
@@ -266,11 +270,11 @@ impl DevManager {
         self.project.ensure_dirs()?;
         self.state.database = ProjectLayout::DATABASE.to_string();
 
-        let spacetime = self.status_for(Component::Spacetime, inspector);
+        let spacetime = self.status_for(Component::Spacetime, inspector)?;
         // Under the RECORDED bind and the RECORDED topology — "is a gateway of ours running,
         // wherever it was put and however many databases it was given?". Neither can be changed
         // under a live process, and both are read from the environment exactly once at startup.
-        let running = self.status_for(Component::Gateway, inspector);
+        let running = self.status_for(Component::Gateway, inspector)?;
         self.check_bind_change(&running, &bind)?;
         self.check_topology_change(&running, topology)?;
         self.bind = bind;
@@ -278,7 +282,7 @@ impl DevManager {
         self.state.client_host = self.bind.host();
         self.state.topology = self.topology.as_str().to_string();
         // ...and now under the requested bind, which is where anything we start must answer.
-        let gateway = self.status_for(Component::Gateway, inspector);
+        let gateway = self.status_for(Component::Gateway, inspector)?;
 
         if matches!(
             spacetime,
@@ -286,8 +290,7 @@ impl DevManager {
         ) && gateway == ComponentStatus::Healthy
         {
             println!("the Realm is already up — nothing to do.");
-            self.print_status(runner, inspector);
-            return Ok(());
+            return self.status(runner, inspector);
         }
 
         self.ensure_spacetime(runner, inspector, &spacetime)?;
@@ -334,8 +337,7 @@ impl DevManager {
                  127.0.0.1 — only the logon and world ports are reachable from the LAN."
             );
         }
-        self.print_status(runner, inspector);
-        Ok(())
+        self.status(runner, inspector)
     }
 
     /// A running gateway cannot change its topology either — the shard set is read from the
@@ -419,7 +421,7 @@ impl DevManager {
             .arg("start")
             .arg("--listen-addr")
             .arg(self.project.stdb_listen());
-        let record = self.spawn_recorded(Component::Spacetime, &cmd, runner, inspector)?;
+        let (record, _) = self.spawn_recorded(Component::Spacetime, &cmd, runner, inspector)?;
         self.state.set(Component::Spacetime, Some(record));
         self.wait_for_port(Component::Spacetime, inspector)?;
         Ok(())
@@ -727,7 +729,7 @@ impl DevManager {
             .map(|m| m.len())
             .unwrap_or(0);
         let command = gateway_command(&self.project, &self.bind, credential.token(), self.topology);
-        let record = self.spawn_recorded(Component::Gateway, &command, runner, inspector)?;
+        let (record, _) = self.spawn_recorded(Component::Gateway, &command, runner, inspector)?;
         self.state.set(Component::Gateway, Some(record));
         self.wait_for_port(Component::Gateway, inspector)?;
         Ok(())
@@ -739,14 +741,21 @@ impl DevManager {
         cmd: &CommandSpec,
         runner: &dyn ProcessRunner,
         inspector: &dyn ProcessInspector,
-    ) -> Result<ProcessRecord> {
-        let log = self.project.log_file(component);
-        let pid = runner.spawn_logged(cmd, &log)?;
-        let identity = inspector.identity(pid).ok_or_else(|| {
-            inspector.reap_exited(pid);
-            self.startup_exit(component, pid)
-        })?;
-        Ok(ProcessRecord { pid, identity })
+    ) -> Result<(ProcessRecord, LoggedChild)> {
+        let child = runner.spawn_logged(cmd, &self.project.log_file(component))?;
+        let pid = child.id();
+        match inspector.identity(pid) {
+            Ok(Some(identity)) => Ok((ProcessRecord { pid, identity }, child)),
+            result => {
+                let error = result
+                    .err()
+                    .unwrap_or_else(|| self.startup_exit(component, pid));
+                if let Err(cleanup) = child.stop(self.shutdown_timeout) {
+                    return Err(Error::Process(format!("{error}\nChild cleanup: {cleanup}")));
+                }
+                Err(error)
+            }
+        }
     }
 
     fn startup_exit(&self, component: Component, pid: u32) -> Error {
@@ -782,7 +791,7 @@ impl DevManager {
         // ps still returns the original identity for an unreaped zombie.
         let alive = !inspector.reap_exited(record.pid)
             && inspector
-                .identity(record.pid)
+                .identity(record.pid)?
                 .is_some_and(|live| start_signature(&live) == start_signature(&record.identity));
         if alive {
             Ok(())
@@ -815,7 +824,7 @@ impl DevManager {
                 // against the process that is actually running rather than a shim that no longer
                 // exists (#431).
                 if let Some(record) = self.state.record(component) {
-                    if let Some(settled) = inspector.identity(record.pid) {
+                    if let Some(settled) = inspector.identity(record.pid)? {
                         if settled != record.identity {
                             let pid = record.pid;
                             self.state.set(
@@ -850,20 +859,14 @@ impl DevManager {
         runner: &dyn ProcessRunner,
         inspector: &dyn ProcessInspector,
     ) -> Result<()> {
-        self.print_status(runner, inspector);
-        Ok(())
-    }
-
-    fn print_status(&self, runner: &dyn ProcessRunner, inspector: &dyn ProcessInspector) {
         if self.state.native_runtime
             || (self.project.has_native_host()
                 && self.state.spacetime.is_none()
                 && self.state.gateway.is_none())
         {
-            self.print_native_status(runner, inspector);
-            return;
+            return self.print_native_status(runner, inspector);
         }
-        let spacetime = self.status_for(Component::Spacetime, inspector);
+        let spacetime = self.status_for(Component::Spacetime, inspector)?;
         for component in Component::ALL {
             let record = self.state.record(component);
             let pid = record.map(|r| r.pid);
@@ -872,7 +875,7 @@ impl DevManager {
                 component.health_host(&self.bind),
                 component.health_port(&self.project)
             );
-            let line = match self.status_for(component, inspector) {
+            let line = match self.status_for(component, inspector)? {
                 ComponentStatus::Stopped => "stopped".to_string(),
                 ComponentStatus::Starting => format!(
                     "starting  (PID {}, not yet answering on {endpoint})",
@@ -913,6 +916,7 @@ impl DevManager {
                 self.database_health(runner, &spacetime, database, connected.as_deref())
             );
         }
+        Ok(())
     }
 
     /// Ask the node about ONE database, and the gateway's own log about whether it reached it.
@@ -974,7 +978,7 @@ impl DevManager {
         password: impl FnOnce() -> Result<zeroize::Zeroizing<Vec<u8>>>,
     ) -> Result<()> {
         for component in Component::ALL {
-            match self.status_for(component, inspector) {
+            match self.status_for(component, inspector)? {
                 ComponentStatus::Healthy | ComponentStatus::External => {}
                 other => {
                     return Err(Error::Process(format!(
@@ -1068,6 +1072,21 @@ impl DevManager {
 
     // ---- down ----
 
+    fn check_native_save(&self) -> Result<()> {
+        // The Native Host has this file while it runs, and removes it once every
+        // Character is saved. One from before the file leaves none.
+        if self.project.state_dir.join("native-data/unsaved").exists() {
+            return Err(Error::Process(format!(
+                "the Realm stopped, but the Native Host did not confirm that it saved \
+                 every Character. At the next start a Character can be back at its last \
+                 save, up to a minute and a half earlier: its position, health and \
+                 power. Items, money and quests are kept. The reason can be in {}",
+                self.project.log_file(Component::Spacetime).display()
+            )));
+        }
+        Ok(())
+    }
+
     pub fn down(
         &mut self,
         runner: &dyn ProcessRunner,
@@ -1079,7 +1098,10 @@ impl DevManager {
         let mut native_already_stopped = false;
         for component in [Component::Gateway, Component::Spacetime] {
             let record = self.state.record(component);
-            let live = record.and_then(|r| inspector.identity(r.pid));
+            let live = record
+                .map(|r| inspector.identity(r.pid))
+                .transpose()?
+                .flatten();
             let action = stop_action(record, live.as_deref());
             if component == Component::Spacetime
                 && (self.state.native_runtime || self.project.release().is_some())
@@ -1116,15 +1138,16 @@ impl DevManager {
                     // (core #542). "Stopped" must mean gone, not signalled.
                     let host = component.health_host(&self.bind);
                     let deadline = Instant::now() + self.shutdown_timeout;
-                    let running =
-                        || !inspector.reap_exited(pid) && inspector.identity(pid).is_some();
-                    while (running()
+                    let running = || -> Result<bool> {
+                        Ok(!inspector.reap_exited(pid) && inspector.identity(pid)?.is_some())
+                    };
+                    while (running()?
                         || inspector.serving(&host, component.health_port(&self.project)))
                         && Instant::now() < deadline
                     {
                         sleep(Duration::from_millis(100));
                     }
-                    if running() {
+                    if running()? {
                         failure.get_or_insert(Error::Process(format!(
                             "{} (PID {pid}) still runs {} s after the signal to stop. Run `{}` \
                              again to wait for it.",
@@ -1135,18 +1158,10 @@ impl DevManager {
                         continue;
                     }
                     self.state.set(component, None);
-                    // The Native Host has this file while it runs, and removes it once every
-                    // Character is saved. One from before the file leaves none.
-                    if self.state.native_runtime
-                        && self.project.state_dir.join("native-data/unsaved").exists()
-                    {
-                        failure.get_or_insert(Error::Process(format!(
-                            "the Realm stopped, but the Native Host did not confirm that it saved \
-                             every Character. At the next start a Character can be back at its last \
-                             save, up to a minute and a half earlier: its position, health and \
-                             power. Items, money and quests are kept. The reason can be in {}",
-                            self.project.log_file(component).display()
-                        )));
+                    if self.state.native_runtime {
+                        if let Err(error) = self.check_native_save() {
+                            failure.get_or_insert(error);
+                        }
                     }
                 }
                 StopAction::Refuse {
@@ -1568,9 +1583,10 @@ mod tests {
             .arg("echo 'failed to bind HTTP' >&2; exit 1");
         let pid = RealProcessRunner
             .spawn_logged(&command, &dev.project.log_file(component))
-            .unwrap();
+            .unwrap()
+            .id();
         // Keep the child unreaped until wait_for_port sees it, even if it already exited.
-        let identity = RealProcessInspector.identity(pid).unwrap();
+        let identity = RealProcessInspector.identity(pid).unwrap().unwrap();
         dev.state.spacetime = Some(ProcessRecord { pid, identity });
         let error = dev
             .wait_for_port(component, &RealProcessInspector)
@@ -1578,7 +1594,7 @@ mod tests {
             .to_string();
         assert!(error.contains("exited during startup"), "{error}");
         assert!(error.contains("failed to bind HTTP"), "{error}");
-        assert!(RealProcessInspector.identity(pid).is_none());
+        assert!(RealProcessInspector.identity(pid).unwrap().is_none());
     }
 
     #[test]
@@ -1609,7 +1625,8 @@ mod tests {
         // otherwise a LATER `dev status`/`dev down`, which reads `comm` long after the exec has
         // happened, would see today's `comm` and wrongly conclude the PID had been reused.
         assert_eq!(
-            dev.status_for(Component::Spacetime, &stack.inspector()),
+            dev.status_for(Component::Spacetime, &stack.inspector())
+                .unwrap(),
             ComponentStatus::Healthy
         );
     }
@@ -1719,7 +1736,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            dev.status_for(Component::Gateway, &stack.inspector()),
+            dev.status_for(Component::Gateway, &stack.inspector())
+                .unwrap(),
             ComponentStatus::Healthy
         );
         assert!(
@@ -1750,7 +1768,8 @@ mod tests {
         let dev = DevManager::new(ProjectLayout::from_root(&layout_root).unwrap()).unwrap();
         assert_eq!(dev.bind, lan());
         assert_eq!(
-            dev.status_for(Component::Gateway, &stack.inspector()),
+            dev.status_for(Component::Gateway, &stack.inspector())
+                .unwrap(),
             ComponentStatus::Healthy
         );
     }

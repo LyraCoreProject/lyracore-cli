@@ -688,6 +688,11 @@ fn licence_notice(bun_version: &str, has_editor: bool) -> String {
             "- `libexec/meld` (Meld): see Meld-LICENSE and Meld-THIRD_PARTY_NOTICES.md.\n",
         );
     }
+    notice.push_str(
+        "\nLyraCore is not affiliated with, endorsed by or sponsored by Blizzard Entertainment, Inc. \
+         World of Warcraft is a trademark of Blizzard Entertainment, Inc. LyraCore ships no game \
+         client and no game files: you need your own 1.12.1 client.\n",
+    );
     notice
 }
 
@@ -696,6 +701,8 @@ mod tests {
     use super::*;
     use crate::proc::fake::{Call, FakeStack, FAKE_RUST_VERSION};
     use tempfile::TempDir;
+
+    const DISCLAIMER: &str = "\n\nLyraCore is not affiliated with, endorsed by or sponsored by Blizzard Entertainment, Inc. World of Warcraft is a trademark of Blizzard Entertainment, Inc. LyraCore ships no game client and no game files: you need your own 1.12.1 client.\n";
 
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -908,6 +915,7 @@ mod tests {
             "licenses/SpacetimeDB-LICENSE.txt",
             "licenses/Bun-LICENSE.md",
             "licenses/LICENSE-MIT",
+            "licenses/LICENSE-APACHE",
             "licenses/README.md",
         ] {
             assert!(release.dir.join(file).is_file(), "{file} is missing");
@@ -916,6 +924,7 @@ mod tests {
             assert!(!release.dir.join(file).exists(), "{file} was included");
         }
         let notice = std::fs::read_to_string(release.dir.join("licenses/README.md")).unwrap();
+        assert!(notice.ends_with(DISCLAIMER));
         assert!(!notice.contains(Release::EDITOR));
         assert!(!release
             .dir
@@ -975,6 +984,7 @@ mod tests {
             assert_eq!(mode & 0o777, 0o755);
         }
         let notice = std::fs::read_to_string(release.dir.join("licenses/README.md")).unwrap();
+        assert!(notice.ends_with(DISCLAIMER));
         for text in [
             Release::EDITOR,
             "Meld-LICENSE",

@@ -29,6 +29,34 @@ pub(crate) fn is_git_commit(commit: &str) -> bool {
     commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// The Source Checkout launcher installs the CLI under .lyracore/cli/<commit>/bin.
+pub fn version_line(release: Option<&Release>) -> String {
+    if let Some(release) = release {
+        return format!(
+            "LyraCore {} ({})",
+            release.manifest.version, release.manifest.core_commit
+        );
+    }
+    let version = env!("CARGO_PKG_VERSION");
+    let commit = std::env::current_exe()
+        .ok()
+        .and_then(|exe| {
+            let dir = exe.parent()?.parent()?;
+            if !dir.parent()?.ends_with(".lyracore/cli") {
+                return None;
+            }
+            Some(dir.file_name()?.to_str()?.to_owned())
+        })
+        .or_else(|| {
+            let project = crate::project::ProjectLayout::discover().ok()?;
+            crate::cmd::update::read_pin(&project)
+        });
+    match commit.filter(|commit| is_git_commit(commit)) {
+        Some(commit) => format!("lyracore-cli {version} ({commit})"),
+        None => format!("lyracore-cli {version}"),
+    }
+}
+
 impl Manifest {
     pub fn platform(&self) -> String {
         format!("{}-{}", self.os, self.arch)

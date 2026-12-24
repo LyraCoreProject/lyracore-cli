@@ -34,6 +34,10 @@ The install fetches the CLI over anonymous **HTTPS** — no SSH key, no credenti
 configure. (It used an `ssh://` remote with `CARGO_NET_GIT_FETCH_WITH_CLI=true` while that repository
 was private, which meant a fresh clone's very first command failed for anyone but a maintainer.)
 
+`lyracore version` and `lyracore --version` print one line without contacting the network.
+A Release reports `version` and `core_commit` from `release.json`. A Source Checkout reports
+the CLI version and its pinned commit when available.
+
 **To bump the CLI:** put the new commit SHA in `.lyracore-cli-rev` and commit it.
 
 ## Releases
@@ -90,11 +94,14 @@ which the Native Host also links; every glibc distribution from the same era shi
 `import` runs. That is exactly what a Source Checkout git-ignores, so a project folder can later be
 copied into a checkout. Keys, the publisher identity and the Realm's data live in `.lyracore/`;
 `.lyracore/project.json` names the Release that made the folder. A project folder runs only with
-that Release. The alpha has no update command: a new Release means a new project folder and a new
-import.
+that Release. This early release has no update command. A new Release means a new project folder
+and a new import.
 
 The project file also stores the HTTP port. It defaults to 3000. Use
 `lyracore init my-realm --http-port 13001` to choose another port. HTTP always listens on loopback.
+`start`, `stop` and `status` need working `ps` and `kill` commands. Install `procps` on Debian or
+Ubuntu, or `procps-ng` on Fedora.
+
 On startup, the CLI allows up to five minutes for HTTP before publish and another five minutes
 for the world authentication challenge after publish.
 
@@ -136,6 +143,7 @@ Package's client content: `client sync` needs a Source Checkout.
 <!-- command-reference:start -->
 ```text
 lyracore help [--all | COMMAND ...]
+lyracore version
 lyracore doctor
 lyracore build [--version VERSION] [--out DIR] [--editor DIR]
 lyracore init FOLDER [--http-port PORT]
