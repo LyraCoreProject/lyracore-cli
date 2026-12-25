@@ -2,6 +2,9 @@
 //! Ordinary updates must be fast-forwards. Rewritten mirror history requires an explicit reset,
 //! which first retains HEAD on a recovery branch. Restarting the realm remains a separate action.
 
+mod backup;
+pub mod project;
+
 use crate::proc::{CommandSpec, ProcessRunner};
 use crate::project::ProjectLayout;
 use crate::{Error, Result};

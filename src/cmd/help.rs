@@ -34,6 +34,7 @@ USAGE:
                            install a script or data Package
   lyracore status          report the Realm's processes and Shard
   lyracore stop            stop the Realm
+  lyracore update          move a Realm from an earlier Release to this one
 
 Run `lyracore help --all` to see every command.";
 
@@ -96,7 +97,7 @@ commands! {
     "packages list", "packages list", "List enabled and disabled Packages, origins and source drift.";
     "packages new", "packages new NAME [--from RUNG]", "Scaffold a compatible Reference Package. Defaults to example-script; --from selects a different reference.";
     "production status", "production status --server URI --gateway-log PATH --realm-core DB DATABASE ...", "Read-only verification of the complete explicit topology and latest gateway startup. Include realm-core in DATABASE ...; gateway-log is a local file.";
-    "update", "update [--reset-mirror] [--prerelease]", "Check out the latest published Core Release. --prerelease includes prereleases when a full Release exists. --reset-mirror saves the old revision on a recovery branch before switching. This does not restart the Realm.";
+    "update", "update [--check] [--reset-mirror] [--prerelease]", "In a project folder: move the Realm to this Release and keep its Accounts, Characters and world. A failed update puts the data back. --check prints the steps and changes nothing. In a Source Checkout: check out the latest published Core Release. --prerelease includes prereleases when a full Release exists. --reset-mirror saves the old revision on a recovery branch before switching. This does not restart the Realm.";
 }
 
 pub fn topic(topic: &str) -> Result<String> {

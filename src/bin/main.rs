@@ -78,8 +78,9 @@ fn check_place(command: &Command, args: &[String], release: Option<&Release>) ->
     if let Some(release) = release {
         if !matches!(
             command,
-            Command::Stop { .. } | Command::Status | Command::Logs { .. }
+            Command::Stop { .. } | Command::Status | Command::Logs { .. } | Command::Update { .. }
         ) {
+            cmd::update::project::require_finished(&project)?;
             cmd::init::require_made_by(&project, release)?;
         }
     }
@@ -105,7 +106,8 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
             | Command::DevDown { .. }
             | Command::DevStatus
             | Command::DevWatch { .. }
-    ) {
+    ) || (release.is_some() && matches!(command, Command::Update { .. }))
+    {
         lyracore_cli::proc::require_process_tools()?;
     }
 
@@ -358,12 +360,31 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
         Command::Update {
             reset_mirror,
             prerelease,
-        } => cmd::update::run(
-            &ProjectLayout::discover()?,
-            &runner,
-            reset_mirror,
-            prerelease,
-        )
-        .map(|_| EXIT_OK),
+            check,
+        } => {
+            let project = ProjectLayout::discover()?;
+            match &release {
+                Some(_) if reset_mirror || prerelease => Err(lyracore_cli::Error::Usage(
+                    "`lyracore update` in a project folder accepts only --check.".into(),
+                )),
+                Some(release) => cmd::update::project::run(
+                    &project,
+                    release,
+                    &cmd::update::project::Tools {
+                        runner: &runner,
+                        inspector: &inspector,
+                        http: &http,
+                        prompt: &cmd::import::TtyPrompt::packages_apply(),
+                        machine: &cmd::update::project::RealMachine,
+                    },
+                    check,
+                ),
+                None if check => Err(lyracore_cli::Error::Usage(
+                    "`lyracore update --check` is for a project folder.".into(),
+                )),
+                None => cmd::update::run(&project, &runner, reset_mirror, prerelease),
+            }
+            .map(|_| EXIT_OK)
+        }
     }
 }
