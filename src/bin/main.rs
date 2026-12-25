@@ -117,7 +117,18 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
         Command::Build(options) => {
             cmd::build::run(&ProjectLayout::discover()?, &runner, &options).map(|_| EXIT_OK)
         }
-        Command::Start { bind } => {
+        Command::Start {
+            bind,
+            foreground: true,
+        } => {
+            let mut dev = cmd::dev::DevManager::new(ProjectLayout::discover()?)?;
+            dev.run_in_foreground(&runner, &inspector, &http, bind)
+                .map(|_| EXIT_OK)
+        }
+        Command::Start {
+            bind,
+            foreground: false,
+        } => {
             let mut dev = cmd::dev::DevManager::new(ProjectLayout::discover()?)?;
             dev.up(
                 &runner,

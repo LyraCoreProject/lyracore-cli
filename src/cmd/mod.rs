@@ -140,6 +140,7 @@ pub enum Command {
     },
     Start {
         bind: ClientBind,
+        foreground: bool,
     },
     Stop {
         forget: bool,
@@ -185,13 +186,7 @@ impl Command {
                 })?)?,
             }),
             ["init", ..] => Err(Error::Usage("usage: lyracore init FOLDER [--http-port PORT]".into())),
-            ["start"] => Ok(Command::Start {
-                bind: ClientBind::Loopback,
-            }),
-            ["start", "--lan", ip] => Ok(Command::Start {
-                bind: ClientBind::parse_lan(ip)?,
-            }),
-            ["start", ..] => Err(Error::Usage("usage: lyracore start [--lan IP]".into())),
+            ["start", rest @ ..] => parse_start(rest),
             ["stop"] => Ok(Command::Stop { forget: false }),
             ["stop", "--forget"] => Ok(Command::Stop { forget: true }),
             ["stop", ..] => Err(Error::Usage("usage: lyracore stop [--forget]".into())),
@@ -966,6 +961,30 @@ fn parse_import_check(args: &[&str]) -> Result<Command> {
 /// The two options are orthogonal — `--single` chooses how many databases, `--lan` chooses who can
 /// reach the two client-facing ports — so refusing to combine them would only mean a contributor
 /// debugging a sharded realm from a LAN client had to go back to hand-rolling the launch.
+fn parse_start(args: &[&str]) -> Result<Command> {
+    let mut bind = ClientBind::Loopback;
+    let mut foreground = false;
+    let mut rest = args;
+    loop {
+        rest = match rest {
+            [] => return Ok(Command::Start { bind, foreground }),
+            ["--foreground", tail @ ..] => {
+                foreground = true;
+                tail
+            }
+            ["--lan", ip, tail @ ..] => {
+                bind = ClientBind::parse_lan(ip)?;
+                tail
+            }
+            _ => {
+                return Err(Error::Usage(
+                    "usage: lyracore start [--lan IP] [--foreground]".into(),
+                ))
+            }
+        };
+    }
+}
+
 fn parse_dev_up(args: &[&str]) -> Result<Command> {
     let mut bind = ClientBind::Loopback;
     let mut topology = Topology::Sharded;
@@ -1357,6 +1376,27 @@ mod tests {
             }
         );
         assert!(parse("dev logs realm-core").is_err());
+    }
+
+    #[test]
+    fn start_takes_lan_and_foreground_in_any_order() {
+        let lan = || ClientBind::parse_lan("192.168.1.50").unwrap();
+        for (line, bind, foreground) in [
+            ("start", ClientBind::Loopback, false),
+            ("start --foreground", ClientBind::Loopback, true),
+            ("start --lan 192.168.1.50", lan(), false),
+            ("start --lan 192.168.1.50 --foreground", lan(), true),
+            ("start --foreground --lan 192.168.1.50", lan(), true),
+        ] {
+            assert_eq!(
+                parse(line).unwrap(),
+                Command::Start { bind, foreground },
+                "{line}"
+            );
+        }
+        for line in ["start --lan", "start --lan 8.8.8.8", "start now"] {
+            assert!(parse(line).is_err(), "{line}");
+        }
     }
 
     #[test]

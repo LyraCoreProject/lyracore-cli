@@ -58,7 +58,7 @@ commands! {
     "doctor", "doctor", "Check prerequisites for dev up.";
     "build", "build [--version VERSION] [--out DIR] [--editor DIR]", "Make a Release for this machine from a Source Checkout: the Native Host, the Module with debug_reducers and the enabled Packages' Rust, the importer, Bun and a private SpacetimeDB CLI. Writes a .tar.gz under target/lyracore-release/ unless --out names another folder. --editor DIR includes a prebuilt Meld binary and its licences.";
     "init", "init FOLDER [--http-port PORT]", "Make a project folder for this Release. HTTP listens on loopback only (default port 3000). Run the Release commands inside it.";
-    "start", "start [--lan IP]", "Start a Release's Realm from its project folder, with the Release's prebuilt Native Host and Module. --lan serves game clients on a private address.";
+    "start", "start [--lan IP] [--foreground]", "Start a Release's Realm from its project folder, with the Release's prebuilt Native Host and Module. --lan serves game clients on a private address. --foreground stays until the Native Host ends, for a service.";
     "stop", "stop [--forget]", "Stop the Realm that start started. --forget drops the process records without signalling them.";
     "status", "status", "Report the Realm's Native Host, listeners and Shard.";
     "logs", "logs [--all]", "Show the last 100 lines (up to 64 KiB) of the Native Host log. --all streams the complete file.";
