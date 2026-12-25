@@ -13,7 +13,7 @@ use crate::harness::{self, Harness};
 use crate::http::HttpClient;
 use crate::proc::{start_signature, CommandSpec, LoggedChild, ProcessInspector, ProcessRunner};
 use crate::project::{ClientBind, Component, ProjectLayout, Topology};
-use crate::state::{ProcessRecord, RuntimeState};
+use crate::state::{ProcessRecord, RecordedProcess, RuntimeState};
 use crate::token::Credential;
 use crate::{Error, Result};
 use std::thread::sleep;
@@ -60,7 +60,7 @@ pub enum StopAction {
     Stop(u32),
     /// The PID is gone; just drop the record.
     AlreadyGone(u32),
-    /// The PID exists but is somebody else's now. Never signal it.
+    /// The PID exists but is not provably ours. Never signal it.
     Refuse {
         pid: u32,
         expected: String,
@@ -69,15 +69,15 @@ pub enum StopAction {
 }
 
 /// Decide what `down` should do, given the record and who actually owns that PID now.
-pub fn stop_action(record: Option<&ProcessRecord>, live_identity: Option<&str>) -> StopAction {
-    match (record, live_identity) {
-        (None, _) => StopAction::NothingRecorded,
-        (Some(record), None) => StopAction::AlreadyGone(record.pid),
-        (Some(record), Some(found)) if found == record.identity => StopAction::Stop(record.pid),
-        (Some(record), Some(found)) => StopAction::Refuse {
+pub fn stop_action(recorded: Option<(&ProcessRecord, RecordedProcess)>) -> StopAction {
+    match recorded {
+        None => StopAction::NothingRecorded,
+        Some((record, RecordedProcess::Gone)) => StopAction::AlreadyGone(record.pid),
+        Some((record, RecordedProcess::Ours)) => StopAction::Stop(record.pid),
+        Some((record, RecordedProcess::Foreign(found))) => StopAction::Refuse {
             pid: record.pid,
             expected: record.identity.clone(),
-            found: found.to_string(),
+            found,
         },
     }
 }
@@ -186,25 +186,35 @@ impl DevManager {
         }
     }
 
+    fn recorded(
+        &self,
+        component: Component,
+        inspector: &dyn ProcessInspector,
+    ) -> Result<Option<(&ProcessRecord, RecordedProcess)>> {
+        self.state
+            .record(component)
+            .map(|record| Ok((record, record.find(inspector)?)))
+            .transpose()
+    }
+
     fn status_for(
         &self,
         component: Component,
         inspector: &dyn ProcessInspector,
     ) -> Result<ComponentStatus> {
-        let record = self.state.record(if self.state.native_runtime {
-            Component::Spacetime
-        } else {
-            component
-        });
-        let live = record
-            .map(|r| inspector.identity(r.pid))
-            .transpose()?
-            .flatten();
+        let recorded = self.recorded(
+            if self.state.native_runtime {
+                Component::Spacetime
+            } else {
+                component
+            },
+            inspector,
+        )?;
         let serving = inspector.serving(
             &component.health_host(&self.bind),
             component.health_port(&self.project),
         );
-        Ok(classify(&self.project, record, live.as_deref(), serving))
+        Ok(classify(&self.project, recorded, serving))
     }
 
     // ---- up ----
@@ -788,7 +798,7 @@ impl DevManager {
         let Some(record) = self.state.record(component) else {
             return Ok(());
         };
-        // ps still returns the original identity for an unreaped zombie.
+        // Reap first: where `ps` gives the identity, an ended child still has one.
         let alive = !inspector.reap_exited(record.pid)
             && inspector
                 .identity(record.pid)?
@@ -1097,12 +1107,7 @@ impl DevManager {
         let mut failure = None;
         let mut native_already_stopped = false;
         for component in [Component::Gateway, Component::Spacetime] {
-            let record = self.state.record(component);
-            let live = record
-                .map(|r| inspector.identity(r.pid))
-                .transpose()?
-                .flatten();
-            let action = stop_action(record, live.as_deref());
+            let action = stop_action(self.recorded(component, inspector)?);
             if component == Component::Spacetime
                 && (self.state.native_runtime || self.project.release().is_some())
                 && matches!(
@@ -1139,7 +1144,10 @@ impl DevManager {
                     let host = component.health_host(&self.bind);
                     let deadline = Instant::now() + self.shutdown_timeout;
                     let running = || -> Result<bool> {
-                        Ok(!inspector.reap_exited(pid) && inspector.identity(pid)?.is_some())
+                        Ok(!inspector.reap_exited(pid)
+                            && self
+                                .recorded(component, inspector)?
+                                .is_some_and(|(_, process)| process == RecordedProcess::Ours))
                     };
                     while (running()?
                         || inspector.serving(&host, component.health_port(&self.project)))
@@ -1179,8 +1187,7 @@ impl DevManager {
                         failure.get_or_insert(Error::ForeignProcess {
                             component: component.as_str(),
                             pid,
-                            expected,
-                            found,
+                            explanation: foreign_process(&self.project, pid, &expected, &found),
                         });
                     }
                 }
@@ -1388,30 +1395,36 @@ fn smoke_command(
         .arg(bind.host())
 }
 
+/// What a PID that is not provably ours can be, and the safe way out of each case.
+fn foreign_process(project: &ProjectLayout, pid: u32, recorded: &str, found: &str) -> String {
+    let stop = project.stop_command();
+    format!(
+        "PID {pid} was recorded as `{recorded}` and is now `{found}`. The same process can show \
+         another start time in another time zone or language, or after a clock correction. If it \
+         is that process, run `kill {pid}`, wait until it ends, then run `{stop}`. If it is \
+         another program, run `{stop} --forget`"
+    )
+}
+
 fn classify(
     project: &ProjectLayout,
-    record: Option<&ProcessRecord>,
-    live_identity: Option<&str>,
+    recorded: Option<(&ProcessRecord, RecordedProcess)>,
     port_serving: bool,
 ) -> ComponentStatus {
-    match (record, live_identity) {
-        (None, _) if port_serving => ComponentStatus::External,
-        (None, _) => ComponentStatus::Stopped,
-        (Some(record), None) => ComponentStatus::Unhealthy(format!(
+    match recorded {
+        None if port_serving => ComponentStatus::External,
+        None => ComponentStatus::Stopped,
+        Some((record, RecordedProcess::Gone)) => ComponentStatus::Unhealthy(format!(
             "recorded PID {} is gone; run `{}` then `{}`",
             record.pid,
             project.stop_command(),
             project.start_command()
         )),
-        (Some(record), Some(found)) if found != record.identity => {
-            ComponentStatus::Unhealthy(format!(
-                "PID {} has been reused by another process; run `{} --forget`",
-                record.pid,
-                project.stop_command()
-            ))
-        }
-        (Some(_), Some(_)) if port_serving => ComponentStatus::Healthy,
-        (Some(_), Some(_)) => ComponentStatus::Starting,
+        Some((record, RecordedProcess::Foreign(found))) => ComponentStatus::Unhealthy(
+            foreign_process(project, record.pid, &record.identity, &found),
+        ),
+        Some((_, RecordedProcess::Ours)) if port_serving => ComponentStatus::Healthy,
+        Some((_, RecordedProcess::Ours)) => ComponentStatus::Starting,
     }
 }
 
@@ -1482,17 +1495,14 @@ mod tests {
 
     #[test]
     fn an_unrecorded_component_is_never_signalled() {
-        assert_eq!(
-            stop_action(None, Some("anything")),
-            StopAction::NothingRecorded
-        );
+        assert_eq!(stop_action(None), StopAction::NothingRecorded);
     }
 
     #[test]
     fn a_matching_identity_is_stopped() {
         let ours = record(42, "Mon Aug 4 10:00 2026 spacetime");
         assert_eq!(
-            stop_action(Some(&ours), Some("Mon Aug 4 10:00 2026 spacetime")),
+            stop_action(Some((&ours, RecordedProcess::Ours))),
             StopAction::Stop(42)
         );
     }
@@ -1500,7 +1510,10 @@ mod tests {
     #[test]
     fn a_dead_pid_is_cleared_not_signalled() {
         let ours = record(42, "Mon Aug 4 10:00 2026 spacetime");
-        assert_eq!(stop_action(Some(&ours), None), StopAction::AlreadyGone(42));
+        assert_eq!(
+            stop_action(Some((&ours, RecordedProcess::Gone))),
+            StopAction::AlreadyGone(42)
+        );
     }
 
     #[test]
@@ -1508,7 +1521,10 @@ mod tests {
         // The whole reason identity exists: PID 42 is now somebody's editor.
         let ours = record(42, "Mon Aug 4 10:00 2026 spacetime");
         assert_eq!(
-            stop_action(Some(&ours), Some("Tue Aug 5 09:00 2026 vim")),
+            stop_action(Some((
+                &ours,
+                RecordedProcess::Foreign("Tue Aug 5 09:00 2026 vim".into())
+            ))),
             StopAction::Refuse {
                 pid: 42,
                 expected: "Mon Aug 4 10:00 2026 spacetime".to_string(),
@@ -1529,6 +1545,16 @@ mod tests {
             .down(&stack.runner(), &stack.inspector(), false)
             .unwrap_err();
         assert!(matches!(error, Error::ForeignProcess { pid: 42, .. }));
+        let error = error.to_string();
+        for expected in [
+            "`ours`",
+            "`somebody-elses-vim`",
+            "time zone",
+            "`kill 42`",
+            "--forget",
+        ] {
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
         assert!(
             stack.terminated().is_empty(),
             "a foreign PID must never be signalled"
@@ -1585,8 +1611,11 @@ mod tests {
             .spawn_logged(&command, &dev.project.log_file(component))
             .unwrap()
             .id();
-        // Keep the child unreaped until wait_for_port sees it, even if it already exited.
-        let identity = RealProcessInspector.identity(pid).unwrap().unwrap();
+        // The child can end before this reads it, so a missing identity is as good as any.
+        let identity = RealProcessInspector
+            .identity(pid)
+            .unwrap()
+            .unwrap_or_else(|| "ended".into());
         dev.state.spacetime = Some(ProcessRecord { pid, identity });
         let error = dev
             .wait_for_port(component, &RealProcessInspector)
@@ -1594,7 +1623,10 @@ mod tests {
             .to_string();
         assert!(error.contains("exited during startup"), "{error}");
         assert!(error.contains("failed to bind HTTP"), "{error}");
-        assert!(RealProcessInspector.identity(pid).unwrap().is_none());
+        assert!(
+            !RealProcessInspector.reap_exited(pid),
+            "the wait must have reaped it"
+        );
     }
 
     #[test]
@@ -2269,30 +2301,28 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let layout = project(&tmp);
         let ours = record(7, "ours");
+        assert_eq!(classify(&layout, None, false), ComponentStatus::Stopped);
         assert_eq!(
-            classify(&layout, None, None, false),
-            ComponentStatus::Stopped
-        );
-        assert_eq!(
-            classify(&layout, Some(&ours), Some("ours"), false),
+            classify(&layout, Some((&ours, RecordedProcess::Ours)), false),
             ComponentStatus::Starting
         );
         assert_eq!(
-            classify(&layout, Some(&ours), Some("ours"), true),
+            classify(&layout, Some((&ours, RecordedProcess::Ours)), true),
             ComponentStatus::Healthy
         );
         assert!(matches!(
-            classify(&layout, Some(&ours), None, false),
+            classify(&layout, Some((&ours, RecordedProcess::Gone)), false),
             ComponentStatus::Unhealthy(_)
         ));
         assert!(matches!(
-            classify(&layout, Some(&ours), Some("theirs"), true),
+            classify(
+                &layout,
+                Some((&ours, RecordedProcess::Foreign("theirs".into()))),
+                true
+            ),
             ComponentStatus::Unhealthy(_)
         ));
-        assert_eq!(
-            classify(&layout, None, None, true),
-            ComponentStatus::External
-        );
+        assert_eq!(classify(&layout, None, true), ComponentStatus::External);
     }
 
     #[test]
@@ -2300,7 +2330,9 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let layout = project(&tmp);
         let ours = record(7, "ours");
-        let ComponentStatus::Unhealthy(why) = classify(&layout, Some(&ours), None, false) else {
+        let ComponentStatus::Unhealthy(why) =
+            classify(&layout, Some((&ours, RecordedProcess::Gone)), false)
+        else {
             panic!("expected unhealthy");
         };
         assert!(

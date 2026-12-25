@@ -194,9 +194,7 @@ pub(crate) fn require_native_host(
         if address.port() == project.http_port {
             let state = RuntimeState::load(&project.state_file())?;
             let live = match &state.spacetime {
-                Some(record) => {
-                    inspector.identity(record.pid)?.as_deref() == Some(record.identity.as_str())
-                }
+                Some(record) => record.find(inspector)? == crate::state::RecordedProcess::Ours,
                 None => false,
             };
             if !live || !inspector.serving(&address.ip().to_string(), address.port()) {
