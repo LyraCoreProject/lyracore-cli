@@ -2265,7 +2265,7 @@ mod tests {
         fn run_with_secret_stdin(&self, cmd: &CommandSpec, secret: &[u8]) -> Result<String> {
             self.stack.runner().run_with_secret_stdin(cmd, secret)
         }
-        fn spawn_logged(&self, cmd: &CommandSpec, log: &Path) -> Result<u32> {
+        fn spawn_logged(&self, cmd: &CommandSpec, log: &Path) -> Result<crate::proc::LoggedChild> {
             self.stack.runner().spawn_logged(cmd, log)
         }
         fn terminate(&self, pid: u32) -> Result<()> {

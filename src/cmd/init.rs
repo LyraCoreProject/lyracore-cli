@@ -95,7 +95,7 @@ fn next_steps(folder: &Path) -> String {
     )
 }
 
-/// Refuse a project folder another Release made. The alpha has no update command: a new Release
+/// Refuse a project folder another Release made. This early release has no update command: a new Release
 /// starts a new project folder and imports again.
 pub fn require_made_by(project: &ProjectLayout, release: &Release) -> Result<()> {
     let record = ProjectRecord::read(&project.root)?;
@@ -104,7 +104,7 @@ pub fn require_made_by(project: &ProjectLayout, release: &Release) -> Result<()>
     }
     Err(Error::ProjectLayout(format!(
         "this project folder was made by LyraCore {}, and this is LyraCore {}. A project folder \
-         runs only with the Release that made it, and the alpha cannot move one to another \
+         runs only with the Release that made it, and it cannot be moved to another \
          Release: stop it with the old Release's `lyracore stop`, make a new folder with \
          `lyracore init`, and import again.",
         record.release, release.manifest.version
@@ -188,7 +188,7 @@ mod tests {
     }
 
     #[test]
-    fn another_release_is_refused_with_the_alpha_rule() {
+    fn another_release_cannot_move_a_project_folder() {
         let tmp = TempDir::new().unwrap();
         let old = release(&tmp.path().join("old"), &manifest());
         let folder = run(&tmp.path().join("realm"), Some(&old)).unwrap();
@@ -209,6 +209,10 @@ mod tests {
         );
         assert!(
             message.contains("this is LyraCore 0.1.0-alpha.2"),
+            "{message}"
+        );
+        assert!(
+            message.contains("it cannot be moved to another Release"),
             "{message}"
         );
         assert!(message.contains("lyracore init"), "{message}");

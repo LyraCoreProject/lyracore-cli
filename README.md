@@ -2,13 +2,16 @@
 
 # lyracore-cli
 
-The CLI for [LyraCore](https://github.com/LyraCoreProject/LyraCore). Start a local realm, import
+For 0.1, follow the [source quickstart](https://lyracoreproject.github.io/docs/quickstart-source/), or [run the Official Release](https://lyracoreproject.github.io/docs/quickstart-release/). LyraCore selects the matching CLI automatically.
+
+[Website](https://lyracoreproject.github.io/) · [Docs](https://lyracoreproject.github.io/docs/) · [Discord](https://discord.gg/Gakp3XF3D4)
+
+Use the [LyraCore](https://github.com/LyraCoreProject/LyraCore) CLI to start a local Realm, import
 world data, manage Packages, prepare client content, and provision Accounts.
 
 ## Run from a Core checkout
 
-Follow the [LyraCore quickstart](https://github.com/LyraCoreProject/LyraCore/blob/main/docs/quickstart.md)
-to install the prerequisites and clone Core. Its `./lyracore` launcher builds and runs the CLI
+The `./lyracore` launcher in a Source Checkout builds and runs the CLI
 commit pinned in `.lyracore-cli-rev`. You do not need to clone this CLI repository to use it.
 
 ```bash
@@ -21,9 +24,9 @@ commit pinned in `.lyracore-cli-rev`. You do not need to clone this CLI reposito
 ```
 
 Core's installer also supplies a global `lyracore` launcher that works from checkout subdirectories.
-Core checkouts with `native-host/prepare-host.py` run one Native Host and one Shard. Older Core
-checkouts retain the four-Shard runtime, with `dev up --single` selecting one. Import your world
-content before play. Stop the processes owned by the CLI with `lyracore dev down`.
+Checkouts with `native-host/prepare-host.py` run one Native Host and one Shard. Import your world
+content before play. Use `lyracore dev status` to check the Host, game listeners and Shard.
+Stop the processes owned by the CLI with `lyracore dev down`.
 
 A new import removes World Editor edits to spawns, patrols, gameobjects and
 imported creatures, items and spells. Items, creatures and spells created
@@ -41,9 +44,6 @@ lyracore help packages apply  # one operation
 The [command reference](docs/commands.md) holds the detailed behavior and safety contracts.
 Full and focused help share one catalogue; a test keeps its documented command list synchronized.
 
-Before a direct Gateway Cargo build or editor check, run `lyracore bindings` to prepare generated
-bindings. `dev up` prepares them automatically. See the [bindings contract](docs/commands.md#bindings).
-
 `packages apply` prepares and activates installed source. Authors can separately use
 `packages build` to produce artifacts and `packages check` to verify existing ones.
 `client sync` installs client content; `client pack --out DIR` builds a distributable artifact.
@@ -52,7 +52,11 @@ bindings. `dev up` prepares them automatically. See the [bindings contract](docs
 history requires `--reset-mirror`, which saves a recovery branch first. Neither form restarts
 anything. See the [update contract](docs/commands.md#update--update-core-and-print-restart-instructions).
 
-## Host administration
+## Older checkouts and host administration
+
+Older Core checkouts use a Gateway and four Shards by default. Use `dev up --single` for one Shard.
+Run `lyracore bindings` before a direct editor check. `dev up` prepares bindings automatically.
+See the [bindings contract](docs/commands.md#bindings).
 
 `lyracore production status` inspects an explicitly named production topology without changing it.
 Root-only systemd reconciliation lives in the separate `lyracore-ops` binary and uses the selected
@@ -82,3 +86,5 @@ remaining artifact-format and import-verification duplication without losing che
 ## License
 
 Licensed under either [Apache License 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT), at your option.
+
+LyraCore is not affiliated with, endorsed by or sponsored by Blizzard Entertainment, Inc. World of Warcraft is a trademark of Blizzard Entertainment, Inc. LyraCore ships no game client and no game files: you need your own 1.12.1 client.
