@@ -12,6 +12,7 @@ use crate::project::{ClientBind, Component, ProjectLayout, Topology};
 use crate::release::{Release, Version};
 use crate::state::RuntimeState;
 use crate::{Error, Result};
+use rustix::fs::FlockOperation;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -60,7 +61,7 @@ pub struct Tools<'a> {
 }
 
 /// `.lyracore/update.json`. It exists from the moment the copy is complete until the folder runs one
-/// Release again. `project.json` and the copy show the rest of how far the update came.
+/// Release again. `project.json` and the copy show how far the update came.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Journal {
     from: ProjectRecord,
@@ -69,28 +70,35 @@ struct Journal {
     running: bool,
     client_host: String,
     copied: Vec<String>,
-    /// Whether the new Release opened the Realm: its Module is published and the data is repaired.
-    /// What players do from then on is worth more than the copy, if the update dies.
-    #[serde(default)]
-    opened: bool,
 }
 
 impl Journal {
-    /// What `project.json` says during the update. The CLI of 0.1.0 does not know this journal, but
-    /// it refuses a folder that names another Release, and it prints that name.
-    fn paused(&self) -> ProjectRecord {
+    fn reached(&self) -> ProjectRecord {
         ProjectRecord {
-            release: format!(
-                "{} (its update to {} did not finish: run `lyracore update` of {})",
-                self.from.release, self.to, self.to
-            ),
+            release: self.to.clone(),
             ..self.from.clone()
         }
     }
 }
 
+/// Ends the Release name in `project.json` while the new Release can change the data. The CLI of 0.1.0
+/// does not know the journal, but it refuses a folder that names another Release, and prints the name.
+const PAUSED: &str = " (its update did not finish: run `lyracore update`)";
+
 fn journal_file(project: &ProjectLayout) -> PathBuf {
     project.state_dir.join("update.json")
+}
+
+/// Keeps an update out while another command changes the folder, until the lock is dropped. `start`
+/// has its own lock, because an update runs it.
+pub fn use_folder(project: &ProjectLayout) -> Result<Lock> {
+    let lock = Lock::acquire(
+        &project.state_dir.join("update.lock"),
+        FlockOperation::NonBlockingLockShared,
+        "`lyracore update` runs in this folder. Wait until it ends.",
+    )?;
+    require_finished(project)?;
+    Ok(lock)
 }
 
 /// Refuses other commands while the folder is between two Releases.
@@ -122,17 +130,19 @@ pub fn run(
     }
     let _lock = Lock::acquire(
         &project.state_dir.join("update.lock"),
-        "another `lyracore update` runs in this folder.",
+        FlockOperation::NonBlockingLockExclusive,
+        "another `lyracore` command uses this folder. Wait until it ends.",
     )?;
     match read_journal(project)? {
-        Some(journal) => update.resume(&journal),
+        Some(journal) => update.resume(journal),
         None => update.begin(),
     }
 }
 
-/// The version that an unfinished update of this folder goes to.
-pub(super) fn unfinished(project: &ProjectLayout) -> Result<Option<String>> {
-    Ok(read_journal(project)?.map(|journal| journal.to))
+/// The folder as its unfinished update would leave it. Only that Release or a later one of its line can
+/// go on with the data. The commit in the record is still the old one.
+pub(super) fn unfinished(project: &ProjectLayout) -> Result<Option<ProjectRecord>> {
+    Ok(read_journal(project)?.map(|journal| journal.reached()))
 }
 
 fn read_journal(project: &ProjectLayout) -> Result<Option<Journal>> {
@@ -145,20 +155,19 @@ fn read_journal(project: &ProjectLayout) -> Result<Option<Journal>> {
         .map_err(|error| Error::State(format!("{} is unreadable: {error}", path.display())))
 }
 
-pub(super) struct Lock(std::fs::File);
+pub struct Lock(std::fs::File);
 
 impl Lock {
-    pub(super) fn acquire(file: &Path, held: &str) -> Result<Self> {
+    pub(super) fn acquire(file: &Path, operation: FlockOperation, held: &str) -> Result<Self> {
         let file = std::fs::File::create(file)?;
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-            .map_err(|_| Error::Process(held.into()))?;
+        rustix::fs::flock(&file, operation).map_err(|_| Error::Process(held.into()))?;
         Ok(Self(file))
     }
 }
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+        let _ = rustix::fs::flock(&self.0, FlockOperation::Unlock);
     }
 }
 
@@ -183,6 +192,9 @@ impl Update<'_> {
         }
         self.backup.require_spare_copy()?;
         self.backup.discard()?;
+        if let Some(failed) = self.failed()? {
+            println!("The data that failed updates left is in {failed}. No update deletes it.");
+        }
         if !self.backup.has_data()? {
             self.commit()?;
             println!("This Realm never started. The folder now runs LyraCore {to}.");
@@ -214,69 +226,73 @@ impl Update<'_> {
         let journal = match self.copy(clone, running, &client_host) {
             Ok(journal) => journal,
             Err(error) => {
-                // A journal says that the copy is complete, so the journal goes first.
-                let cleaned = self.remove_journal().and_then(|()| self.backup.discard());
-                let error = match cleaned {
+                let error = match self.drop_copy() {
                     Ok(()) => error,
                     Err(cleanup) => Error::Process(format!("{error}\nCleanup: {cleanup}")),
                 };
                 return Err(self.nothing_updated(&error, &from, running, &client_host));
             }
         };
-        self.forward(&journal)
+        self.forward(&journal, false)
     }
 
-    /// Ends an update that was interrupted after its copy was complete.
-    fn resume(&self, journal: &Journal) -> Result<()> {
+    /// Ends an update that was interrupted after its copy was complete. Only a restore that began goes
+    /// back: the Host outlives an update, so players can have used the new Release for days.
+    fn resume(&self, journal: Journal) -> Result<()> {
         println!(
             "The last update of this folder, from LyraCore {} to {}, did not finish.",
             journal.from.release, journal.to
         );
-        if self.committed(journal)? {
-            return self.finish(journal);
+        if self.backup.restore_begun()? {
+            let interrupted = Error::Process("the restore was interrupted".into());
+            return Err(self.undo(&journal, &interrupted));
         }
-        let interrupted = |why: &str| Error::Process(format!("it was interrupted{why}"));
-        if self.backup.restore_begun(&journal.copied)? {
-            return Err(self.undo(journal, &interrupted("")));
+        let record = ProjectRecord::read(&self.project.root)?;
+        if record.same_release(&journal.from) {
+            // The new Release did not run since, but the old one can have changed the data.
+            self.remove_journal()?;
+            self.backup.discard()?;
+            return self.begin();
+        }
+        if !record.release.ends_with(PAUSED) {
+            return self.finish(&journal);
         }
         let this = &self.release.manifest.version;
-        let too_old = match (Version::parse(this), Version::parse(&journal.to)) {
-            (Some(this), Some(to)) => this < to,
-            _ => *this != journal.to,
-        };
-        if too_old || journal.from.fit(self.release) != Fit::Updates {
-            if journal.opened {
-                return Err(Error::ProjectLayout(format!(
-                    "LyraCore {this} cannot finish it. This Realm already ran LyraCore {}, so its data \
-                     stays as it is. Install LyraCore {} or a later release of its line, then run \
-                     `lyracore update` again.",
-                    journal.to, journal.to
-                )));
-            }
-            let why = format!(", and LyraCore {this} cannot finish it");
-            return Err(self.undo(journal, &interrupted(&why)));
+        if !matches!(
+            journal.reached().fit(self.release),
+            Fit::Runs | Fit::Updates
+        ) {
+            return Err(Error::ProjectLayout(format!(
+                "LyraCore {this} cannot finish it, because LyraCore {} can have changed the data. \
+                 Nothing was changed. Install LyraCore {} or a later release of its line, then run \
+                 `lyracore update` again.",
+                journal.to, journal.to
+            )));
         }
-        // Forward, because players can have used the new Release since the interruption.
         self.stop_whatever_runs()?;
         println!("Finishing it with LyraCore {this}.");
-        self.forward(journal)
+        let journal = Journal {
+            to: this.clone(),
+            ..journal
+        };
+        self.write_journal(&journal)?;
+        self.forward(&journal, true)
     }
 
-    /// A failure puts the copy back, except after an interruption of a Realm that was open: then the
-    /// data stays, because players can have used it since.
-    fn forward(&self, journal: &Journal) -> Result<()> {
+    /// A failure in the first run puts the copy back. In a later run the data stays.
+    fn forward(&self, journal: &Journal, resumed: bool) -> Result<()> {
         let mut left = None;
         let moved = self.open(journal).and_then(|()| {
             match self.update_content() {
-                Err(error) if journal.opened => left = Some(error),
+                Err(error) if resumed => left = Some(error),
                 result => result?,
             }
             self.commit()
         });
         if let Err(error) = moved {
             if !self.committed(journal)? {
-                return Err(if journal.opened {
-                    self.stays_open(journal, &error)
+                return Err(if resumed {
+                    self.stays(journal, &error)
                 } else {
                     self.undo(journal, &error)
                 });
@@ -299,24 +315,13 @@ impl Update<'_> {
 
     /// Publishes the Module, repairs the data and lets players in.
     fn open(&self, journal: &Journal) -> Result<()> {
-        {
-            let _starting = self.lock_start()?;
-            self.write_record(&journal.paused())?;
-            // A start that finds a running Host neither publishes nor repairs.
-            if let Some(pid) = self.host()? {
-                return Err(Error::Process(format!(
-                    "another command started this Realm during the update (PID {pid})"
-                )));
-            }
+        // A start that finds a running Host neither publishes nor repairs.
+        if let Some(pid) = self.host()? {
+            return Err(Error::Process(format!(
+                "another command started this Realm during the update (PID {pid})"
+            )));
         }
-        self.start(&journal.client_host)?;
-        if journal.opened {
-            return Ok(());
-        }
-        self.write_journal(&Journal {
-            opened: true,
-            ..journal.clone()
-        })
+        self.start(&journal.client_host)
     }
 
     fn update_content(&self) -> Result<()> {
@@ -355,7 +360,7 @@ impl Update<'_> {
 
     fn committed(&self, journal: &Journal) -> Result<bool> {
         let record = ProjectRecord::read(&self.project.root)?;
-        Ok(record != journal.from && record != journal.paused())
+        Ok(!record.same_release(&journal.from) && !record.release.ends_with(PAUSED))
     }
 
     fn finish(&self, journal: &Journal) -> Result<()> {
@@ -394,19 +399,22 @@ impl Update<'_> {
         let left = match self.put_back(journal) {
             Ok(left) => left,
             Err(restore) => {
+                let next = match self.backup.restore_begun() {
+                    Ok(false) => "goes on with the new Release and the data that is there now",
+                    _ => "puts the rest back",
+                };
                 return Error::Process(format!(
-                "the update to LyraCore {to} failed: {error}\nThe data from before the update is \
-                     not back yet: {restore}\nWhat is missing is safe in {}, so do not delete that \
-                     folder. Run `lyracore update` again to continue.",
-                self.backup.copy().display()
-            ))
+                    "the update to LyraCore {to} failed: {error}\nThe data from before the update is \
+                     not back: {restore}\nIt is safe in {}, so do not delete that folder. The next \
+                     `lyracore update` {next}.",
+                    self.backup.copy().display()
+                ));
             }
         };
         let left = left.map_or_else(String::new, |left| {
             format!(
                 "\nThe data that the update left is in {}. It has everything that players did after \
-                 the copy, also after an interruption. No update deletes it, so delete it yourself \
-                 when you do not need it.",
+                 the copy. No update deletes it, so delete it yourself when you do not need it.",
                 left.display()
             )
         });
@@ -418,12 +426,13 @@ impl Update<'_> {
         ))
     }
 
-    fn stays_open(&self, journal: &Journal, error: &Error) -> Error {
+    fn stays(&self, journal: &Journal, error: &Error) -> Error {
         Error::Process(format!(
-            "the update to LyraCore {} did not finish: {error}\nThis Realm already ran the new Release \
-             before the interruption, so its data stays as it is, with everything that players did \
-             since. The logs are in {}. When you have solved the problem, run `lyracore update` again. \
-             The data from before the update is still in {}.",
+            "the update to LyraCore {} did not finish: {error}\nThe data stays as it is, because \
+             players can have used the new Release since the interruption. The logs are in {}. When \
+             you have solved the problem, run `lyracore update` again. `lyracore update --version \
+             VERSION` takes a later release of the line. The data from before the update is still in \
+             {}. The command reference says how to return to it.",
             journal.to,
             self.project.logs_dir.display(),
             self.backup.copy().display()
@@ -453,14 +462,26 @@ impl Update<'_> {
     /// Starts the earlier Release if the Realm ran before the update. Returns what to tell the
     /// Operator, because the error that led here matters more than a failure of this step.
     fn bring_back(&self, from: &ProjectRecord, running: bool, client_host: &str) -> String {
+        let forgotten = match self.host() {
+            Ok(Some(pid)) => {
+                return format!(
+                    "The Native Host (PID {pid}) still runs, but it can have the signal to stop \
+                     already. Look at `lyracore status`. When the Realm has stopped, run `lyracore \
+                     start`."
+                )
+            }
+            // The CLI of 0.1.0 does not start while the record names a Host that crashed.
+            Ok(None) => self.forget_host(),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = forgotten {
+            return format!(
+                "The Realm was not started, because its process record is not clear: {error}\nLook at \
+                 `lyracore status` first."
+            );
+        }
         if !running {
             return "The Realm is stopped, as it was before.".into();
-        }
-        if let Ok(Some(pid)) = self.host() {
-            return format!(
-                "The Native Host (PID {pid}) still runs, but it can have the signal to stop already. \
-                 Look at `lyracore status`. When the Realm has stopped, run `lyracore start`."
-            );
         }
         let Some(old) = self.installed(from) else {
             return format!(
@@ -504,6 +525,9 @@ impl Update<'_> {
             fit => return Err(refusal(&from, to, fit)),
         }
         self.backup.require_spare_copy()?;
+        if let Some(failed) = self.failed()? {
+            println!("The data that failed updates left is in {failed}. No update deletes it.");
+        }
         if !self.backup.has_data()? {
             println!("This Realm never started. `lyracore update` only records LyraCore {to}.");
             return Ok(());
@@ -588,20 +612,11 @@ impl Update<'_> {
         if free >= needed {
             return Ok(clone);
         }
-        let failed: Vec<_> = self
-            .backup
-            .failed()?
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect();
-        let hint = if failed.is_empty() {
-            String::new()
-        } else {
+        let hint = self.failed()?.map_or_else(String::new, |failed| {
             format!(
-                " The data that failed updates left is in {}. Delete it if you do not need it.",
-                failed.join(" and ")
+                " The data that failed updates left is in {failed}. Delete it if you do not need it."
             )
-        };
+        });
         Err(Error::Process(format!(
             "the update needs {} of free disk for a copy of the Realm and for the start, but {} has {}. \
              Nothing was changed.{hint}",
@@ -626,18 +641,50 @@ impl Update<'_> {
             running,
             client_host: client_host.to_owned(),
             copied: self.backup.make(clone)?,
-            opened: false,
         };
         self.write_journal(&journal)?;
+        // Under both locks, so that the old Release cannot start between the copy and this.
+        self.write_record(&ProjectRecord {
+            release: format!("{}{PAUSED}", journal.from.release),
+            ..journal.from.clone()
+        })?;
         Ok(journal)
+    }
+
+    /// Ends an update whose copy failed. Only a journal says that the copied record is complete.
+    fn drop_copy(&self) -> Result<()> {
+        if backup::exists(&journal_file(self.project))? {
+            self.backup.put_record_back()?;
+            self.remove_journal()?;
+        }
+        self.backup.discard()
     }
 
     /// The lock that `lyracore start` holds, also the one of 0.1.0.
     fn lock_start(&self) -> Result<Lock> {
         Lock::acquire(
             &self.project.state_dir.join("start.lock"),
+            FlockOperation::NonBlockingLockExclusive,
             "another command starts this Realm.",
         )
+    }
+
+    fn failed(&self) -> Result<Option<String>> {
+        let failed: Vec<_> = self
+            .backup
+            .failed()?
+            .values()
+            .map(|path| path.display().to_string())
+            .collect();
+        Ok((!failed.is_empty()).then(|| failed.join(" and ")))
+    }
+
+    fn forget_host(&self) -> Result<()> {
+        let mut state = self.state()?;
+        if state.spacetime.take().is_some() {
+            state.save(&self.project.state_file())?;
+        }
+        Ok(())
     }
 
     fn write_journal(&self, journal: &Journal) -> Result<()> {
@@ -827,18 +874,32 @@ mod tests {
         KillsTheUpdate,
         /// The update dies in the check of the imported world.
         WorksButTheCheckKills,
+        /// The Host dies in the same check.
+        WorksButTheHostCrashes,
     }
 
-    /// A node that can kill the update when it checks the world.
+    /// A node that can end the update or its Host when it checks the world.
     struct Node {
         inner: FakeHttp,
         then: Publish,
+        stack: FakeStack,
+        state_file: PathBuf,
     }
 
     impl HttpClient for Node {
         fn post_json(&self, url: &str, bearer: Option<&str>, body: &str) -> Result<String> {
-            if self.then == Publish::WorksButTheCheckKills && url.contains("check_world_content") {
-                panic!("the update dies here");
+            if url.contains("check_world_content") {
+                match self.then {
+                    Publish::WorksButTheCheckKills => panic!("the update dies here"),
+                    Publish::WorksButTheHostCrashes => {
+                        let state = RuntimeState::load(&self.state_file)?;
+                        self.stack
+                            .runner()
+                            .terminate(state.spacetime.unwrap().pid)?;
+                        return Err(Error::Process("the connection closed".into()));
+                    }
+                    _ => {}
+                }
             }
             self.inner.post_json(url, bearer, body)
         }
@@ -876,7 +937,9 @@ mod tests {
                         Some(lock(&self.data.with_file_name("spacetime.pid")));
                 }
                 match self.then {
-                    Publish::Works | Publish::WorksButTheCheckKills => {}
+                    Publish::Works
+                    | Publish::WorksButTheCheckKills
+                    | Publish::WorksButTheHostCrashes => {}
                     Publish::Fails | Publish::FailsAndLocksTheData => {
                         return Err(Error::Process("cannot remove a table".into()))
                     }
@@ -989,6 +1052,8 @@ mod tests {
             let http = Node {
                 inner: self.http.clone(),
                 then,
+                stack: self.stack.clone(),
+                state_file: self.state_dir().join("state.json"),
             };
             run(
                 &self.project(version),
@@ -1019,15 +1084,35 @@ mod tests {
             assert!(record.release.contains("run `lyracore update`"));
         }
 
-        /// The update died after it opened the Realm, and then players used it.
-        fn played_after_an_update_that_died(&self, version: &str) {
+        fn import_a_world(&self) {
             fs::write(
                 self.state_dir().join("world-import.json"),
                 r#"["full-world",[0]]"#,
             )
             .unwrap();
-            self.update_that_dies_at(version, Publish::WorksButTheCheckKills);
+        }
+
+        /// The update died, but its Host did not, and then players used it.
+        fn played_after_an_update_that_died(&self, version: &str, step: Publish) {
+            self.import_a_world();
+            self.update_that_dies_at(version, step);
             fs::write(self.data(), "played data").unwrap();
+        }
+
+        fn edit_the_port(&self, http_port: u16) {
+            let record = ProjectRecord {
+                http_port,
+                ..ProjectRecord::read(&self.folder).unwrap()
+            };
+            self.write_record(&record);
+        }
+
+        fn write_record(&self, record: &ProjectRecord) {
+            fs::write(
+                self.folder.join(ProjectLayout::PROJECT_FILE),
+                serde_json::to_string(record).unwrap(),
+            )
+            .unwrap();
         }
 
         fn state_dir(&self) -> PathBuf {
@@ -1309,36 +1394,68 @@ mod tests {
     }
 
     #[test]
-    fn an_update_that_died_can_still_go_back_when_the_next_run_fails() {
-        let realm = Realm::running(ClientBind::Loopback);
+    fn an_update_that_died_before_it_paused_the_folder_copies_again() {
+        let realm = Realm::stopped();
+        let from = ProjectRecord::read(&realm.folder).unwrap();
         realm.update_that_dies("0.1.1");
-        realm.update("0.1.1", Publish::Fails).unwrap_err();
-        realm.assert_back_at_the_old_release();
-        assert_eq!(realm.old_starts(), ["start"]);
+        realm.write_record(&from);
+        fs::write(realm.data(), "played with 0.1.0").unwrap();
+
+        realm.update("0.1.1", Publish::Works).unwrap();
+
+        assert_eq!(realm.made_by(), "0.1.1");
+        assert_eq!(realm.saved("previous"), "played with 0.1.0");
+        assert!(!realm.state_dir().join("backups/failed").exists());
     }
 
     #[test]
-    fn an_update_that_died_goes_back_when_an_older_release_finds_it() {
+    fn an_edited_port_does_not_end_an_unfinished_update() {
+        let realm = Realm::stopped();
+        realm.update_that_dies("0.1.1");
+        realm.edit_the_port(4000);
+
+        realm.update("0.1.1", Publish::Fails).unwrap_err();
+        assert!(require_finished(&realm.project("0.1.1")).is_err());
+        assert_eq!(realm.saved("update"), "old data");
+
+        realm.update("0.1.1", Publish::Works).unwrap();
+        realm.assert_updated("0.1.1");
+        assert_eq!(realm.project("0.1.1").http_port, 4000);
+    }
+
+    #[test]
+    fn a_host_that_crashed_does_not_stop_the_old_release() {
         let realm = Realm::running(ClientBind::Loopback);
-        realm.update_that_dies("0.1.2");
-        let error = realm.update("0.1.1", Publish::Works).unwrap_err();
-        assert!(error.to_string().contains("cannot finish it"), "{error}");
+        realm.import_a_world();
+
+        let error = realm
+            .update("0.1.1", Publish::WorksButTheHostCrashes)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("the connection closed"), "{error}");
         realm.assert_back_at_the_old_release();
+        assert_eq!(realm.old_starts(), ["start"]);
     }
 
     #[test]
     fn a_restore_that_died_goes_on_going_back() {
         let realm = Realm::running(ClientBind::Loopback);
         realm.update_that_dies("0.1.1");
+        let copy = realm.state_dir().join("backups/update");
+        fs::rename(copy.join("restore"), copy.join("failed")).unwrap();
         fs::rename(
             realm.state_dir().join("native-data"),
-            realm.state_dir().join("backups/update/failed/native-data"),
+            copy.join("failed/native-data"),
         )
         .unwrap();
 
         let error = realm.update("0.1.1", Publish::Works).unwrap_err();
 
-        assert!(error.to_string().contains("it was interrupted"), "{error}");
+        assert!(
+            error.to_string().contains("restore was interrupted"),
+            "{error}"
+        );
         realm.assert_back_at_the_old_release();
         assert_eq!(realm.saved("failed"), "new data");
         assert_eq!(realm.old_starts(), ["start"]);
@@ -1351,11 +1468,7 @@ mod tests {
             realm.update_that_dies("0.1.1");
             let project = realm.project("0.1.1");
             let record = ProjectRecord::of(&realm.release("0.1.1"), project.http_port);
-            fs::write(
-                realm.folder.join(ProjectLayout::PROJECT_FILE),
-                serde_json::to_string(&record).unwrap(),
-            )
-            .unwrap();
+            realm.write_record(&record);
             if backup_was_kept {
                 Backup::of(&project).keep().unwrap();
             }
@@ -1370,7 +1483,7 @@ mod tests {
     #[test]
     fn play_after_an_interruption_stays_when_a_later_step_fails() {
         let realm = Realm::running(ClientBind::Loopback);
-        realm.played_after_an_update_that_died("0.1.1");
+        realm.played_after_an_update_that_died("0.1.1", Publish::WorksButTheCheckKills);
         let realm = Realm {
             http: FakeHttp::refusing("check_world_content", "a map is missing"),
             ..realm
@@ -1392,33 +1505,44 @@ mod tests {
 
     #[test]
     fn play_after_an_interruption_stays_when_the_start_fails() {
-        let realm = Realm::stopped();
-        realm.played_after_an_update_that_died("0.1.1");
+        // The Host takes players in before the publish, so the step does not matter.
+        for step in [Publish::KillsTheUpdate, Publish::WorksButTheCheckKills] {
+            let realm = Realm::stopped();
+            realm.played_after_an_update_that_died("0.1.1", step);
 
-        let error = realm
-            .update("0.1.1", Publish::Fails)
-            .unwrap_err()
-            .to_string();
+            let error = realm
+                .update("0.1.1", Publish::Fails)
+                .unwrap_err()
+                .to_string();
 
-        assert!(error.contains("its data stays as it is"), "{error}");
-        assert!(error.contains("backups/update"), "{error}");
-        assert!(require_finished(&realm.project("0.1.1")).is_err());
-        assert_eq!(fs::read_to_string(realm.data()).unwrap(), "new data");
-        assert_eq!(realm.saved("update"), "old data");
+            assert!(error.contains("The data stays as it is"), "{error}");
+            assert!(error.contains("backups/update"), "{error}");
+            assert!(require_finished(&realm.project("0.1.1")).is_err());
+            assert_eq!(fs::read_to_string(realm.data()).unwrap(), "new data");
+            assert_eq!(realm.saved("update"), "old data");
+            assert!(!realm.state_dir().join("backups/failed").exists());
 
-        realm.update("0.1.1", Publish::Works).unwrap();
-        realm.assert_updated("0.1.1");
-        assert_eq!(realm.state().spacetime, None);
+            realm.update("0.1.1", Publish::Works).unwrap();
+            realm.assert_updated("0.1.1");
+            assert_eq!(realm.state().spacetime, None);
+        }
     }
 
     #[test]
-    fn an_older_release_does_not_touch_a_realm_that_was_open() {
+    fn only_the_same_or_a_later_release_finishes_an_update_that_died() {
         let realm = Realm::running(ClientBind::Loopback);
-        realm.played_after_an_update_that_died("0.1.2");
+        realm.played_after_an_update_that_died("0.1.1", Publish::KillsTheUpdate);
+        realm.update("0.1.2", Publish::Fails).unwrap_err();
+
+        // 0.1.2 can have changed the data, so 0.1.1 does not touch it any more.
+        fs::write(realm.data(), "played data").unwrap();
         let error = realm.update("0.1.1", Publish::Works).unwrap_err();
         assert!(error.to_string().contains("Install LyraCore 0.1.2"));
         assert_eq!(fs::read_to_string(realm.data()).unwrap(), "played data");
         assert_eq!(realm.saved("update"), "old data");
+
+        realm.update("0.1.2", Publish::Works).unwrap();
+        realm.assert_updated("0.1.2");
     }
 
     #[test]
@@ -1427,11 +1551,7 @@ mod tests {
             http: FakeHttp::refusing("check_world_content", "a map is missing"),
             ..Realm::stopped()
         };
-        fs::write(
-            realm.state_dir().join("world-import.json"),
-            r#"["full-world",[0]]"#,
-        )
-        .unwrap();
+        realm.import_a_world();
         let error = realm.update("0.1.1", Publish::Works).unwrap_err();
         assert!(error.to_string().contains("a map is missing"), "{error}");
         realm.assert_back_at_the_old_release();
@@ -1445,20 +1565,31 @@ mod tests {
             .update("0.1.1", Publish::FailsAndLocksTheData)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("not back yet"), "{error}");
+        assert!(error.contains("is not back"), "{error}");
+        assert!(error.contains("goes on with the new Release"), "{error}");
         assert_eq!(realm.saved("update"), "old data");
         assert_eq!(fs::read_to_string(realm.data()).unwrap(), "new data");
         assert!(require_finished(&realm.project("0.1.1")).is_err());
+
+        realm.update("0.1.1", Publish::Works).unwrap();
+        realm.assert_updated("0.1.1");
     }
 
     #[test]
-    fn a_second_update_in_the_same_folder_is_refused() {
+    fn an_update_waits_for_the_other_commands_of_the_folder() {
         let realm = Realm::running(ClientBind::Loopback);
-        let first = lock(&realm.state_dir().join("update.lock"));
+        let project = realm.project("0.1.0");
+        let import = use_folder(&project).unwrap();
+        let account = use_folder(&project).unwrap();
         let error = realm.update("0.1.1", Publish::Works).unwrap_err();
-        assert!(error.to_string().contains("another `lyracore update`"));
+        assert!(error.to_string().contains("another `lyracore` command"));
         assert!(realm.stack.terminated().is_empty());
-        drop(first);
+        drop((import, account));
+
+        let update = lock(&realm.state_dir().join("update.lock"));
+        assert!(use_folder(&project).is_err());
+        assert!(realm.update("0.1.1", Publish::Works).is_err());
+        drop(update);
         realm.update("0.1.1", Publish::Works).unwrap();
     }
 
@@ -1484,6 +1615,8 @@ mod tests {
         let starting = lock(&realm.state_dir().join("start.lock"));
         let error = realm.update("0.1.1", Publish::Works).unwrap_err();
         assert!(error.to_string().contains("another command starts"));
+        // `start` takes the same lock later, but then the update has begun.
+        assert!(error.to_string().contains("Nothing was updated"));
         assert_eq!(realm.made_by(), "0.1.0");
         drop(starting);
 
@@ -1510,7 +1643,6 @@ mod tests {
             running: false,
             client_host: String::new(),
             copied: Vec::new(),
-            opened: false,
         };
         let error = update.open(&journal).unwrap_err().to_string();
         assert!(error.contains("another command started"), "{error}");

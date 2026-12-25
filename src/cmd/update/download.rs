@@ -9,6 +9,7 @@ use crate::proc::{CommandSpec, ProcessRunner};
 use crate::project::ProjectLayout;
 use crate::release::{Release, Version};
 use crate::{Error, Result};
+use rustix::fs::FlockOperation;
 use sha2::{Digest, Sha256};
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -58,16 +59,15 @@ pub fn next(
     site: &Site,
     wish: &Wish,
 ) -> Result<Next> {
-    if let Some(to) = unfinished(project)? {
-        if wish.version.as_ref().is_some_and(|version| *version != to) {
-            return Err(Error::Usage(format!(
-                "the update of this folder to LyraCore {to} did not finish. Run `lyracore update` \
-                 without --version first."
-            )));
-        }
-        return Ok(installed(this, &to).map_or(Next::This, |release| step(this, release)));
+    let unfinished = unfinished(project)?;
+    if wish.check && unfinished.is_some() {
+        return Ok(Next::This);
     }
-    let record = ProjectRecord::read(&project.root)?;
+    let goes_on = unfinished.is_some();
+    let record = match unfinished {
+        Some(reached) => reached,
+        None => ProjectRecord::read(&project.root)?,
+    };
     let target = match &wish.version {
         Some(version) => {
             if !is_release_version(version) {
@@ -80,6 +80,7 @@ pub fn next(
                 fit => return Err(refusal(&record, version, fit)),
             }
         }
+        None if goes_on => record.release.clone(),
         None => {
             // Only this Release's own refusal can help a folder that belongs to no line.
             let Some(current) =
@@ -221,6 +222,7 @@ fn install(
     let releases = releases_dir(this)?;
     let _lock = Lock::acquire(
         &releases.join(".download.lock"),
+        FlockOperation::NonBlockingLockExclusive,
         "another `lyracore update` downloads a Release.",
     )?;
     // The other command can have finished while this one started.
@@ -588,14 +590,41 @@ mod tests {
         let error = machine
             .next("0.1.1", &stack, &version("0.1.1"))
             .unwrap_err();
-        assert!(error.to_string().contains("did not finish"), "{error}");
-        // Without that Release, the one that runs decides how it ends.
-        machine.interrupt_update_to("0.1.9");
+        assert!(error.to_string().contains("cannot go back"), "{error}");
+        assert!(stack.calls().is_empty());
+    }
+
+    #[test]
+    fn a_later_release_can_finish_an_update_that_its_release_cannot() {
+        let machine = Installed::new(&["0.1.0", "0.1.1", "0.1.2"]);
+        let stack = FakeStack::new();
+        machine.interrupt_update_to("0.1.1");
         assert_eq!(
-            machine.next("0.1.1", &stack, &Wish::default()).unwrap(),
-            Next::This
+            machine.next("0.1.1", &stack, &version("0.1.2")).unwrap(),
+            other(machine.release("0.1.2"))
         );
         assert!(stack.calls().is_empty());
+    }
+
+    #[test]
+    fn an_unfinished_update_downloads_its_release_again() {
+        let machine = Installed::new(&["0.1.0", "0.1.1"]);
+        let stack = FakeStack::new();
+        machine.interrupt_update_to("0.1.9");
+        let check = Wish {
+            check: true,
+            ..Wish::default()
+        };
+        assert_eq!(machine.next("0.1.1", &stack, &check).unwrap(), Next::This);
+        assert!(stack.calls().is_empty());
+        let error = machine
+            .next("0.1.1", &stack, &Wish::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("LyraCore 0.1.9 was not installed"),
+            "{error}"
+        );
     }
 
     #[test]

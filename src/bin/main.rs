@@ -1,3 +1,4 @@
+use lyracore_cli::cmd::update::project::{require_finished, use_folder, Lock};
 use lyracore_cli::cmd::{self, Command};
 use lyracore_cli::error::{EXIT_FAILURE, EXIT_OK};
 use lyracore_cli::http::LoopbackHttpClient;
@@ -85,9 +86,14 @@ fn hand_over(release: &Release, args: &[String]) -> lyracore_cli::Error {
 }
 
 /// Refuse a command in the wrong kind of folder, and a project folder another Release made.
-fn check_place(command: &Command, args: &[String], release: Option<&Release>) -> Result<()> {
+/// The result keeps an update of the folder out while the command runs.
+fn check_place(
+    command: &Command,
+    args: &[String],
+    release: Option<&Release>,
+) -> Result<Option<Lock>> {
     if command.place() == cmd::Place::Anywhere {
-        return Ok(());
+        return Ok(None);
     }
     if matches!(command, Command::Doctor) {
         if release.is_some() || ProjectLayout::discover().is_err() {
@@ -95,7 +101,7 @@ fn check_place(command: &Command, args: &[String], release: Option<&Release>) ->
                 "`lyracore doctor` checks a Source Checkout. An Official Release needs no build tools; see the quickstart for what it needs at run time.".into(),
             ));
         }
-        return Ok(());
+        return Ok(None);
     }
     let project = ProjectLayout::discover()?;
     command.check_place(&project, &command_name(args))?;
@@ -104,11 +110,15 @@ fn check_place(command: &Command, args: &[String], release: Option<&Release>) ->
             command,
             Command::Stop { .. } | Command::Status | Command::Logs { .. } | Command::Update { .. }
         ) {
-            cmd::update::project::require_finished(&project)?;
+            let in_use = match command {
+                Command::Start { .. } => require_finished(&project).map(|()| None),
+                _ => use_folder(&project).map(Some),
+            }?;
             cmd::init::require_made_by(&project, release)?;
+            return Ok(in_use);
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn run(command: Command, args: &[String]) -> Result<i32> {
@@ -123,7 +133,7 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
         }
         release.put_tools_first_on_path();
     }
-    check_place(&command, args, release.as_ref())?;
+    let _in_use = check_place(&command, args, release.as_ref())?;
     if matches!(
         command,
         Command::Start { .. }
