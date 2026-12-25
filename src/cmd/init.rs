@@ -5,7 +5,7 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-const RELEASES_URL: &str = "https://github.com/LyraCoreProject/LyraCore/releases";
+pub(crate) const RELEASES_URL: &str = "https://github.com/LyraCoreProject/LyraCore/releases";
 
 /// `.lyracore/project.json`: the Release that runs the folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,10 +63,13 @@ impl ProjectRecord {
         if self.names(release) {
             return Fit::Runs;
         }
-        let (Some(made_by), Some(this)) = (
-            Version::parse(&self.release),
-            Version::parse(&release.manifest.version),
-        ) else {
+        self.fit_version(&release.manifest.version)
+    }
+
+    /// The fit of a Release of which only the version is known.
+    pub(crate) fn fit_version(&self, version: &str) -> Fit {
+        let (Some(made_by), Some(this)) = (Version::parse(&self.release), Version::parse(version))
+        else {
             return Fit::OtherLine;
         };
         if made_by.is_before_its_line() || made_by.line() != this.line() {
@@ -154,25 +157,25 @@ pub fn require_made_by(project: &ProjectLayout, release: &Release) -> Result<()>
     let record = ProjectRecord::read(&project.root)?;
     match record.fit(release) {
         Fit::Runs => Ok(()),
-        fit => Err(refusal(&record, release, fit)),
+        fit => Err(refusal(&record, &release.manifest.version, fit)),
     }
 }
 
-pub(crate) fn refusal(record: &ProjectRecord, release: &Release, fit: Fit) -> Error {
+/// Why the Release `this` cannot run the folder now.
+pub(crate) fn refusal(record: &ProjectRecord, this: &str, fit: Fit) -> Error {
     let made_by = &record.release;
-    let this = &release.manifest.version;
     Error::ProjectLayout(match fit {
         Fit::Runs | Fit::Updates => format!(
             "LyraCore {made_by}, which runs this project folder, is not installed: run `lyracore \
              update` to move the Realm to LyraCore {this} with its Accounts, Characters and world."
         ),
         Fit::FolderIsNewer => format!(
-            "this project folder needs LyraCore {made_by}, and this is LyraCore {this}. A Realm \
+            "this project folder needs LyraCore {made_by}, not LyraCore {this}. A Realm \
              cannot go back to an earlier Release. Install LyraCore {made_by} or a later release of \
              its line."
         ),
         Fit::OtherLine => format!(
-            "this project folder needs LyraCore {made_by}, and this is LyraCore {this}. A Realm moves \
+            "this project folder needs LyraCore {made_by}, not LyraCore {this}. A Realm moves \
              only to a later release of its own line, such as from 0.1.0 to 0.1.1. The migration \
              guide for {this} says what you can carry over: {RELEASES_URL}. LyraCore {made_by} still \
              runs this folder when it is installed."

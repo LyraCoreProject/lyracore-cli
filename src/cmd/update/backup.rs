@@ -417,13 +417,13 @@ pub(super) fn clone_file(_from: &Path, _to: &Path) -> std::io::Result<bool> {
 
 /// One call for the whole file system: a snapshot can hold many thousands of small files.
 #[cfg(target_os = "linux")]
-fn sync_tree(tree: &Path) -> Result<()> {
+pub(super) fn sync_tree(tree: &Path) -> Result<()> {
     rustix::fs::syncfs(File::open(tree)?).map_err(std::io::Error::from)?;
     Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn sync_tree(tree: &Path) -> Result<()> {
+pub(super) fn sync_tree(tree: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(tree)?;
     if metadata.is_dir() {
         for entry in fs::read_dir(tree)? {

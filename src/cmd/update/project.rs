@@ -74,6 +74,15 @@ struct Journal {
     copied: Vec<String>,
 }
 
+impl Journal {
+    fn reached(&self) -> ProjectRecord {
+        ProjectRecord {
+            release: self.to.clone(),
+            ..self.from.clone()
+        }
+    }
+}
+
 /// Ends the Release name in `project.json` while the new Release can change the data. The CLI of 0.1.0
 /// does not know the journal, but it refuses a folder that names another Release, and prints the name.
 const PAUSED: &str = " (its update did not finish: run `lyracore update`)";
@@ -126,16 +135,32 @@ pub fn run(
         FlockOperation::NonBlockingLockExclusive,
         "another `lyracore` command uses this folder. Wait until it ends.",
     )?;
-    match update.read_journal()? {
+    match read_journal(project)? {
         Some(journal) => update.resume(journal),
         None => update.begin(),
     }
 }
 
+/// The folder as its unfinished update would leave it. Only that Release or a later one of its line can
+/// go on with the data. The commit in the record is still the old one.
+pub(super) fn unfinished(project: &ProjectLayout) -> Result<Option<ProjectRecord>> {
+    Ok(read_journal(project)?.map(|journal| journal.reached()))
+}
+
+fn read_journal(project: &ProjectLayout) -> Result<Option<Journal>> {
+    let path = journal_file(project);
+    if !backup::exists(&path)? {
+        return Ok(None);
+    }
+    serde_json::from_slice(&std::fs::read(&path)?)
+        .map(Some)
+        .map_err(|error| Error::State(format!("{} is unreadable: {error}", path.display())))
+}
+
 pub struct Lock(std::fs::File);
 
 impl Lock {
-    fn acquire(file: &Path, operation: FlockOperation, held: &str) -> Result<Self> {
+    pub(super) fn acquire(file: &Path, operation: FlockOperation, held: &str) -> Result<Self> {
         let opened = std::fs::File::create(file)?;
         rustix::fs::flock(&opened, operation).map_err(|error| {
             Error::Process(if error == rustix::io::Errno::WOULDBLOCK {
@@ -171,7 +196,7 @@ impl Update<'_> {
                 println!("This folder already runs LyraCore {to}, the Release that is installed.");
                 return Ok(());
             }
-            fit => return Err(refusal(&from, self.release, fit)),
+            fit => return Err(refusal(&from, to, fit)),
         }
         self.backup.require_spare_copy()?;
         self.backup.discard()?;
@@ -242,11 +267,10 @@ impl Update<'_> {
             return self.finish(&journal);
         }
         let this = &self.release.manifest.version;
-        let reached = ProjectRecord {
-            release: journal.to.clone(),
-            ..journal.from.clone()
-        };
-        if !matches!(reached.fit(self.release), Fit::Runs | Fit::Updates) {
+        if !matches!(
+            journal.reached().fit(self.release),
+            Fit::Runs | Fit::Updates
+        ) {
             return Err(Error::ProjectLayout(format!(
                 "LyraCore {this} cannot finish it, because LyraCore {} can have changed the data. \
                  Nothing was changed. Install LyraCore {} or a later release of its line, then run \
@@ -415,9 +439,10 @@ impl Update<'_> {
         Error::Process(format!(
             "the update to LyraCore {} did not finish: {error}\nThe data stays as it is, because \
              players can have used the new Release since the interruption. The logs are in {}. When \
-             you have solved the problem, run `lyracore update` again, with this Release or a later \
-             one of its line. The data from before the update is still in {}. To return to it, \
-             read {RETURN_URL}",
+             you have solved the problem, run `lyracore update` again. `lyracore update --version \
+             VERSION` takes a later release of the line. The data from before the update is still in \
+             {}. To return to it, read \
+             {RETURN_URL}",
             journal.to,
             self.project.logs_dir.display(),
             self.backup.copy().display()
@@ -492,7 +517,7 @@ impl Update<'_> {
     }
 
     fn check(&self) -> Result<()> {
-        if self.read_journal()?.is_some() {
+        if read_journal(self.project)?.is_some() {
             println!(
                 "The last update of this folder did not finish. `lyracore update` finishes it, or puts \
                  the data from before it back."
@@ -507,7 +532,7 @@ impl Update<'_> {
                 println!("This folder already runs LyraCore {to}, the Release that is installed.");
                 return Ok(());
             }
-            fit => return Err(refusal(&from, self.release, fit)),
+            fit => return Err(refusal(&from, to, fit)),
         }
         self.backup.require_spare_copy()?;
         if let Some(failed) = self.failed()? {
@@ -677,16 +702,6 @@ impl Update<'_> {
             &journal_file(self.project),
             serde_json::to_string_pretty(journal)?.as_bytes(),
         )
-    }
-
-    fn read_journal(&self) -> Result<Option<Journal>> {
-        let path = journal_file(self.project);
-        if !backup::exists(&path)? {
-            return Ok(None);
-        }
-        serde_json::from_slice(&std::fs::read(&path)?)
-            .map(Some)
-            .map_err(|error| Error::State(format!("{} is unreadable: {error}", path.display())))
     }
 
     fn remove_journal(&self) -> Result<()> {
