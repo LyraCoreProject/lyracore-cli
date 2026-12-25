@@ -25,6 +25,58 @@ pub struct Manifest {
     pub packages: Vec<String>,
 }
 
+/// A Release version that has an order: `MAJOR.MINOR.PATCH` with an optional `-suffix`, compared as
+/// Semantic Versioning does. A Custom Release can have a version without one.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version {
+    numbers: [u64; 3],
+    /// A version with a suffix comes before the same version without it.
+    full: bool,
+    suffix: Vec<Identifier>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Identifier {
+    Number(u64),
+    Text(String),
+}
+
+impl Version {
+    pub fn parse(version: &str) -> Option<Self> {
+        let version = version.split('+').next()?;
+        let (numbers, suffix) = match version.split_once('-') {
+            Some((numbers, suffix)) => (numbers, Some(suffix)),
+            None => (version, None),
+        };
+        let numbers = numbers
+            .split('.')
+            .map(|number| number.parse().ok())
+            .collect::<Option<Vec<u64>>>()?;
+        Some(Self {
+            numbers: numbers.try_into().ok()?,
+            full: suffix.is_none(),
+            suffix: suffix
+                .into_iter()
+                .flat_map(|suffix| suffix.split('.'))
+                .map(|part| match part.parse() {
+                    Ok(number) => Identifier::Number(number),
+                    Err(_) => Identifier::Text(part.to_owned()),
+                })
+                .collect(),
+        })
+    }
+
+    /// The Release Line, such as 0.1.
+    pub fn line(&self) -> String {
+        format!("{}.{}", self.numbers[0], self.numbers[1])
+    }
+
+    /// A prerelease of a line's first release. No later release takes over its Realm.
+    pub fn is_before_its_line(&self) -> bool {
+        self.numbers[2] == 0 && !self.full
+    }
+}
+
 pub(crate) fn is_git_commit(commit: &str) -> bool {
     commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -111,6 +163,18 @@ impl Release {
             return Ok(None);
         }
         Self::load(dir).map(Some)
+    }
+
+    /// The installed Release that `version` and `core_commit` name, among the folders beside this one.
+    pub fn installed_beside(&self, version: &str, core_commit: &str) -> Option<Self> {
+        std::fs::read_dir(self.dir.parent()?)
+            .ok()?
+            .filter_map(|entry| Self::load(&entry.ok()?.path()).ok())
+            .find(|release| {
+                release.manifest.version == version
+                    && release.manifest.core_commit == core_commit
+                    && release.dir.join(Self::LAUNCHER).is_file()
+            })
     }
 
     pub fn tools_dir(&self) -> PathBuf {
@@ -264,6 +328,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn versions_sort_as_semantic_versions_and_name_their_line() {
+        let sorted = [
+            "0.1.0-alpha.1",
+            "0.1.0-alpha.2",
+            "0.1.0-alpha.10",
+            "0.1.0-rc.1",
+            "0.1.0",
+            "0.1.1-pr.7",
+            "0.1.1",
+            "0.1.10",
+            "0.2.0",
+        ]
+        .map(|version| Version::parse(version).unwrap());
+        assert!(sorted.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(sorted[7].line(), "0.1");
+        assert_eq!(sorted[8].line(), "0.2");
+        assert!(sorted[3].is_before_its_line());
+        assert!(!sorted[4].is_before_its_line());
+        assert!(!sorted[5].is_before_its_line());
+        assert_eq!(Version::parse("0.1.1+build"), Version::parse("0.1.1"));
+        for version in ["custom-01234567", "0.1", "0.1.x", ""] {
+            assert_eq!(Version::parse(version), None, "{version}");
+        }
+    }
+
+    #[test]
+    fn an_installed_release_is_found_by_version_and_commit() {
+        let tmp = TempDir::new().unwrap();
+        let old = manifest();
+        let new = Manifest {
+            version: "0.1.1".into(),
+            ..manifest()
+        };
+        install_launcher(&tmp.path().join("old"), &old);
+        let new = release(&tmp.path().join("new"), &new);
+        std::fs::create_dir(tmp.path().join("not-a-release")).unwrap();
+
+        let found = new.installed_beside(&old.version, &old.core_commit);
+        assert_eq!(found.unwrap().dir, tmp.path().join("old"));
+        assert_eq!(new.installed_beside(&old.version, &"f".repeat(40)), None);
+        // This one has no launcher, so it is not a complete Release.
+        assert_eq!(new.installed_beside("0.1.1", &old.core_commit), None);
+    }
+
+    #[test]
     fn a_folder_without_a_manifest_is_not_a_release() {
         let tmp = TempDir::new().unwrap();
         let error = Release::load(tmp.path()).unwrap_err();
@@ -281,7 +390,7 @@ pub(crate) mod tests {
             .unwrap()
     }
 
-    fn install_launcher(dir: &Path, manifest: &Manifest) {
+    pub(crate) fn install_launcher(dir: &Path, manifest: &Manifest) {
         release(dir, manifest);
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         std::fs::write(dir.join(Release::LAUNCHER), LAUNCHER_SCRIPT).unwrap();

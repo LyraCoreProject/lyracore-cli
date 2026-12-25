@@ -1477,7 +1477,12 @@ fn smoke_command(
 }
 
 /// What a PID that is not provably ours can be, and the safe way out of each case.
-fn foreign_process(project: &ProjectLayout, pid: u32, recorded: &str, found: &str) -> String {
+pub(crate) fn foreign_process(
+    project: &ProjectLayout,
+    pid: u32,
+    recorded: &str,
+    found: &str,
+) -> String {
     let stop = project.stop_command();
     format!(
         "PID {pid} was recorded as `{recorded}` and is now `{found}`. The same process can show \

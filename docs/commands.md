@@ -93,9 +93,106 @@ which the Native Host also links; every glibc distribution from the same era shi
 `lyracore init FOLDER [--http-port PORT]` makes a project folder: `packages/` and `.lyracore/`, plus `.import/` once
 `import` runs. That is exactly what a Source Checkout git-ignores, so a project folder can later be
 copied into a checkout. Keys, the publisher identity and the Realm's data live in `.lyracore/`;
-`.lyracore/project.json` names the Release that made the folder. A project folder runs only with
-that Release. This early release has no update command. A new Release means a new project folder
-and a new import.
+`.lyracore/project.json` names the Release that runs the folder. After you install a later release
+of the same line, [`lyracore update`](#update-a-project-folder) moves the folder to it. Until then,
+only `update`, `stop`, `status` and `logs` run there. A folder that a newer release or another line
+made is refused.
+
+#### Update a project folder
+
+`lyracore update` moves a Realm to a later release of its line, such as from 0.1.0 to 0.1.1. Accounts,
+Characters, the imported world, Packages and World Editor edits stay. `lyracore update --check` prints
+the steps and changes nothing.
+
+1. It checks that the Realm can be moved: the release line, the free disk, that the data holds no link
+   and is on the disk of the project folder, and that no systemd service runs the Realm. If a service
+   does, it prints the three commands to use instead.
+2. It stops the Realm, which saves every Character.
+3. It copies `native-data`, `native-jwt`, `native-owner-token` and `project.json` from `.lyracore/` to
+   `.lyracore/backups/update/`, and syncs the copy to the disk. No Host can start meanwhile.
+   On Btrfs and XFS the copy shares its blocks with the original and takes almost no space. Elsewhere the
+   check in step 1 asks for the size of the data plus 2 GiB.
+4. It starts the Realm with the new Release. That publishes the Module and then calls
+   `debug_repair_after_publish`, as every `start` does. If the repair fails, the update fails. The Host
+   gets the environment of the update, not of your service. If you set variables for the Host, such as
+   `LYRACORE_MODULE_LOG_DAYS`, set them for the update too.
+5. If a world is imported, it applies the enabled Packages and runs `import check`.
+6. It writes the new Release to `project.json`. From here on, the folder belongs to the new Release.
+7. It keeps the copy as `.lyracore/backups/previous/`, which replaces the one from the update before, and
+   leaves the Realm running or stopped as it was.
+
+If step 4, 5 or 6 fails, the update stops the Host, puts the copy back and starts the old Release if the
+Realm ran before. The data that the update left goes to `.lyracore/backups/failed/`, or to `failed-2/` and
+so on if such a folder exists. No update deletes it, because players can have been in it. The next update
+and `--check` name these folders. Delete them yourself. A restore only renames folders, so it also works
+on a full disk.
+
+An update can also die, for example in a power failure. `.lyracore/update.json` exists from the end of
+step 3 to the end of step 7, and other commands refuse to run while it does. From the end of step 3 to
+step 6, `project.json` names no Release, so the CLI of 0.1.0, which does not know `update.json`, refuses
+the folder too.
+
+| The update died | What is on the disk | What `lyracore update` does then |
+| --- | --- | --- |
+| Before or in step 2 | The data is untouched | It begins again. `lyracore start` with the old Release works too |
+| In step 3 | The data is untouched, with a copy | The same. It deletes that copy and makes a new one |
+| In step 4 or 5, or before step 6 is complete | Data that the new Release and players can have changed, and the complete copy | It goes on from step 4. If a step fails, the data stays as it is |
+| In step 7 | The updated Realm, with the copy under one of its two names | It finishes the step |
+| While it put the copy back | Each part is in `.lyracore/` or still in the copy | It puts the rest back |
+
+The Host outlives an update that dies, and it takes players in from the moment that it starts. They can go
+on in the new Release for hours. A later run therefore never puts the copy back by itself, unless the
+update had already begun to do so. If Packages or `import check` fail in that run, the folder moves to the
+new Release, and the update names the commands to repeat. If the start fails, the folder stays between the
+Releases until `lyracore update` succeeds. The Release that began the update can finish it, or a later one
+of its line. An earlier one changes nothing.
+
+While another command uses the folder, such as `import`, `packages apply` or `editor`, the update refuses
+to begin. Those commands refuse to run during an update. The CLI of 0.1.0 has no such lock, so let its
+commands end before the first update.
+
+##### Return to the copy
+
+If the new Release cannot start and no later one repairs that, return to the copy yourself. This gives
+up everything that players did since the update began. Run these commands in the project folder. If a
+service runs the Realm, stop the service first.
+
+1. Stop the Realm. The command can report that the Host did not confirm its last save. Go on if
+   `lyracore status` does not show a Host that runs.
+
+   ```bash
+   lyracore stop
+   lyracore status
+   ```
+
+2. Move the data that the new Release changed away. You can delete `given-up` later.
+
+   ```bash
+   mkdir .lyracore/backups/given-up
+   mv .lyracore/native-data .lyracore/native-jwt .lyracore/native-owner-token .lyracore/backups/given-up/
+   ```
+
+3. Move the copy back.
+
+   ```bash
+   cd .lyracore/backups/update
+   mv native-data native-jwt native-owner-token project.json ../../
+   cd ../../..
+   ```
+
+4. Check that the four are in `.lyracore/`. Then delete the record of the update.
+
+   ```bash
+   ls .lyracore
+   rm .lyracore/update.json
+   ```
+
+5. Start the Realm with the old Release, which must be installed. Give the same options as before the
+   update, such as `--lan IP`, or start the service.
+
+To return to the data from before a successful update, stop the Realm. Then replace the three data parts
+and `project.json` in `.lyracore/` with those in `.lyracore/backups/previous/`, and start the Realm with
+the old Release. This loses everything that happened since the update.
 
 The project file also stores the HTTP port. It defaults to 3000. Use
 `lyracore init my-realm --http-port 13001` to choose another port. HTTP always listens on loopback.
@@ -194,7 +291,7 @@ lyracore packages check
 lyracore packages list
 lyracore packages new NAME [--from RUNG]
 lyracore production status --server URI --gateway-log PATH --realm-core DB DATABASE ...
-lyracore update [--reset-mirror] [--prerelease]
+lyracore update [--check] [--reset-mirror] [--prerelease]
 ```
 <!-- command-reference:end -->
 
@@ -1721,6 +1818,9 @@ See [Host operations](operations.md) for installation and the reconciliation con
 It does not fetch or reset the Core checkout.
 
 ## `update` — update Core and print restart instructions
+
+This section is about a Source Checkout. In a project folder, `update` [moves the
+Realm](#update-a-project-folder) to the installed Release.
 
 ```bash
 ./lyracore update

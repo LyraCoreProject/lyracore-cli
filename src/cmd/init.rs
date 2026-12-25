@@ -1,17 +1,31 @@
 //! `lyracore init <folder>`: make a project folder that the running Release runs a Realm from.
 use crate::project::{create_private_dir, ProjectLayout};
-use crate::release::Release;
+use crate::release::{Release, Version};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// `.lyracore/project.json`: the Release that made the folder.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+const RELEASES_URL: &str = "https://github.com/LyraCoreProject/LyraCore/releases";
+
+/// `.lyracore/project.json`: the Release that runs the folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectRecord {
     pub release: String,
     pub core_commit: String,
     #[serde(default = "default_port")]
     pub http_port: u16,
+}
+
+/// What a Release can do with a project folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fit {
+    /// The folder names this Release.
+    Runs,
+    /// `lyracore update` can move the folder to this Release.
+    Updates,
+    /// The folder names a later release of the line.
+    FolderIsNewer,
+    OtherLine,
 }
 
 fn default_port() -> u16 {
@@ -35,7 +49,36 @@ impl ProjectRecord {
         })
     }
 
-    fn of(release: &Release, http_port: u16) -> Self {
+    /// Whether the folder names exactly this Release.
+    pub(crate) fn names(&self, release: &Release) -> bool {
+        self.release == release.manifest.version && self.core_commit == release.manifest.core_commit
+    }
+
+    /// Leaves out the port, which an Operator can edit at any time.
+    pub(crate) fn same_release(&self, other: &Self) -> bool {
+        self.release == other.release && self.core_commit == other.core_commit
+    }
+
+    pub(crate) fn fit(&self, release: &Release) -> Fit {
+        if self.names(release) {
+            return Fit::Runs;
+        }
+        let (Some(made_by), Some(this)) = (
+            Version::parse(&self.release),
+            Version::parse(&release.manifest.version),
+        ) else {
+            return Fit::OtherLine;
+        };
+        if made_by.is_before_its_line() || made_by.line() != this.line() {
+            Fit::OtherLine
+        } else if made_by > this {
+            Fit::FolderIsNewer
+        } else {
+            Fit::Updates
+        }
+    }
+
+    pub(crate) fn of(release: &Release, http_port: u16) -> Self {
         Self {
             release: release.manifest.version.clone(),
             http_port,
@@ -95,20 +138,37 @@ fn next_steps(folder: &Path) -> String {
     )
 }
 
-/// Refuse a project folder another Release made. This early release has no update command: a new Release
-/// starts a new project folder and imports again.
+/// Refuse a project folder that another Release made, and name the way on.
 pub fn require_made_by(project: &ProjectLayout, release: &Release) -> Result<()> {
     let record = ProjectRecord::read(&project.root)?;
-    if record == ProjectRecord::of(release, project.http_port) {
-        return Ok(());
+    match record.fit(release) {
+        Fit::Runs => Ok(()),
+        fit => Err(refusal(&record, release, fit)),
     }
-    Err(Error::ProjectLayout(format!(
-        "this project folder was made by LyraCore {}, and this is LyraCore {}. A project folder \
-         runs only with the Release that made it, and it cannot be moved to another \
-         Release: stop it with the old Release's `lyracore stop`, make a new folder with \
-         `lyracore init`, and import again.",
-        record.release, release.manifest.version
-    )))
+}
+
+pub(crate) fn refusal(record: &ProjectRecord, release: &Release, fit: Fit) -> Error {
+    let made_by = &record.release;
+    let this = &release.manifest.version;
+    let way_on = match fit {
+        Fit::Runs | Fit::Updates => {
+            "Run `lyracore update` in this folder to move the Realm to this Release. Accounts, \
+             Characters and the imported world stay."
+                .to_owned()
+        }
+        Fit::FolderIsNewer => format!(
+            "A Realm cannot go back to an earlier Release. Install LyraCore {made_by} or a later \
+             release of its line."
+        ),
+        Fit::OtherLine => format!(
+            "A Realm moves only to a later release of its own line, such as from 0.1.0 to 0.1.1. \
+             The migration guide for {this} says what you can carry over: {RELEASES_URL}. LyraCore \
+             {made_by} still runs this folder."
+        ),
+    };
+    Error::ProjectLayout(format!(
+        "this project folder was made by LyraCore {made_by}, and this is LyraCore {this}. {way_on}"
+    ))
 }
 
 #[cfg(test)]
@@ -188,34 +248,43 @@ mod tests {
     }
 
     #[test]
-    fn another_release_cannot_move_a_project_folder() {
-        let tmp = TempDir::new().unwrap();
-        let old = release(&tmp.path().join("old"), &manifest());
-        let folder = run(&tmp.path().join("realm"), Some(&old)).unwrap();
-        let new = release(
-            &tmp.path().join("new"),
-            &Manifest {
-                version: "0.1.0-alpha.2".into(),
-                core_commit: "f".repeat(40),
-                ..manifest()
-            },
-        );
-        let project = ProjectLayout::discover_from(&folder, Some(new.clone())).unwrap();
-        let error = require_made_by(&project, &new).unwrap_err();
-        let message = error.to_string();
-        assert!(
-            message.contains("made by LyraCore 0.1.0-alpha.1"),
-            "{message}"
-        );
-        assert!(
-            message.contains("this is LyraCore 0.1.0-alpha.2"),
-            "{message}"
-        );
-        assert!(
-            message.contains("it cannot be moved to another Release"),
-            "{message}"
-        );
-        assert!(message.contains("lyracore init"), "{message}");
+    fn a_folder_from_another_release_names_the_way_on() {
+        for (made_by, this, expected) in [
+            ("0.1.0", "0.1.1", "Run `lyracore update`"),
+            ("0.1.0", "0.1.3", "Run `lyracore update`"),
+            ("0.1.2", "0.1.1", "cannot go back"),
+            ("0.1.1", "0.1.1-rc.1", "cannot go back"),
+            ("0.1.0", "0.2.0", "migration guide"),
+            ("0.2.0", "0.1.1", "migration guide"),
+            ("0.1.0-alpha.1", "0.1.0", "migration guide"),
+            ("custom-01234567", "0.1.1", "migration guide"),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let of = |version: &str, commit: &str| {
+                release(
+                    &tmp.path().join(version),
+                    &Manifest {
+                        version: version.into(),
+                        core_commit: commit.repeat(40),
+                        ..manifest()
+                    },
+                )
+            };
+            let old = of(made_by, "a");
+            let new = of(this, "b");
+            let folder = run(&tmp.path().join("realm"), Some(&old)).unwrap();
+            let project = ProjectLayout::discover_from(&folder, Some(new.clone())).unwrap();
+            let message = require_made_by(&project, &new).unwrap_err().to_string();
+            assert!(
+                message.contains(&format!("made by LyraCore {made_by}")),
+                "{message}"
+            );
+            assert!(
+                message.contains(&format!("this is LyraCore {this}")),
+                "{message}"
+            );
+            assert!(message.contains(expected), "{message}");
+        }
     }
 
     #[test]

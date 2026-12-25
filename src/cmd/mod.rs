@@ -132,6 +132,8 @@ pub enum Command {
     Update {
         reset_mirror: bool,
         prerelease: bool,
+        /// Print the steps of a project folder update and change nothing.
+        check: bool,
     },
     Build(build::BuildOptions),
     Init {
@@ -382,14 +384,16 @@ impl Command {
             ["update", flags @ ..] => {
                 let mut reset_mirror = false;
                 let mut prerelease = false;
+                let mut check = false;
                 for flag in flags {
                     match *flag {
                         "--reset-mirror" if !reset_mirror => reset_mirror = true,
                         "--prerelease" if !prerelease => prerelease = true,
-                        other => return Err(Error::Usage(format!("`update` accepts --reset-mirror and --prerelease (got '{other}')"))),
+                        "--check" if !check => check = true,
+                        other => return Err(Error::Usage(format!("`update` accepts --check in a project folder, and --reset-mirror and --prerelease in a Source Checkout (got '{other}')"))),
                     }
                 }
-                Ok(Command::Update { reset_mirror, prerelease })
+                Ok(Command::Update { reset_mirror, prerelease, check })
             }
 
             [other, ..] => Err(Error::Usage(format!("unknown command '{other}'"))),
@@ -470,7 +474,8 @@ impl Command {
             | Command::PackagesDisable { .. }
             | Command::PackagesRemove { .. }
             | Command::PackagesApply(_)
-            | Command::PackagesConfig(_) => Place::Either,
+            | Command::PackagesConfig(_)
+            | Command::Update { .. } => Place::Either,
             Command::Doctor
             | Command::Preflight
             | Command::Bindings { .. }
@@ -485,7 +490,6 @@ impl Command {
             | Command::ClientSync
             | Command::ClientPack { .. }
             | Command::PackagesNew { .. }
-            | Command::Update { .. }
             | Command::Build(_) => Place::SourceCheckout,
         }
     }
@@ -1194,6 +1198,7 @@ mod tests {
             &["account", "create", "ALICE"],
             &["editor"],
             &["packages", "apply"],
+            &["update"],
         ] {
             command(args).check_place(&project, args[0]).unwrap();
         }
@@ -2527,6 +2532,7 @@ mod tests {
             Command::Update {
                 reset_mirror: false,
                 prerelease: false,
+                check: false,
             }
         );
         assert_eq!(
@@ -2534,8 +2540,18 @@ mod tests {
             Command::Update {
                 reset_mirror: true,
                 prerelease: true,
+                check: false,
             }
         );
+        assert_eq!(
+            parse("update --check").unwrap(),
+            Command::Update {
+                reset_mirror: false,
+                prerelease: false,
+                check: true,
+            }
+        );
+        assert!(parse("update --check --check").is_err());
         assert!(parse("update origin").is_err());
     }
 
