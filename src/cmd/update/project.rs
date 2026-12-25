@@ -14,10 +14,9 @@ use crate::state::RuntimeState;
 use crate::{Error, Result};
 use rustix::fs::FlockOperation;
 use serde::{Deserialize, Serialize};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-const RETURN_URL: &str =
-    "https://github.com/LyraCoreProject/lyracore-cli/blob/main/docs/commands.md#return-to-the-copy";
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 /// For the history and the snapshot that the publish and the first start write.
@@ -86,6 +85,43 @@ impl Journal {
 /// Ends the Release name in `project.json` while the new Release can change the data. The CLI of 0.1.0
 /// does not know the journal, but it refuses a folder that names another Release, and prints the name.
 const PAUSED: &str = " (its update did not finish: run `lyracore update`)";
+
+/// "Return to the copy" in docs/commands.md. This Release prints it, because a link leads to the text of
+/// another version.
+fn return_steps() -> String {
+    include_str!("../../../docs/commands.md")
+        .split_once("##### Return to the copy\n\n")
+        .and_then(|(_, rest)| rest.split_once("\n<!-- return-to-the-copy:end -->"))
+        .map_or("", |(steps, _)| steps)
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("```"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Refuses another user, also root: the files that it makes would keep the owner out.
+pub(super) fn require_owner(project: &ProjectLayout, user: u32) -> Result<()> {
+    if std::fs::metadata(&project.state_dir)?.uid() == user {
+        return Ok(());
+    }
+    Err(Error::Usage(format!(
+        "{} belongs to the user {}. Run `lyracore update` as that user. Nothing was changed.",
+        project.state_dir.display(),
+        owner(project)?
+    )))
+}
+
+/// The name of the user who owns the Realm, or the number of one that `/etc/passwd` does not list.
+fn owner(project: &ProjectLayout) -> Result<String> {
+    let id = std::fs::metadata(&project.state_dir)?.uid().to_string();
+    let users = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let name = users.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        (fields.nth(1) == Some(&id)).then(|| name.to_owned())
+    });
+    Ok(name.unwrap_or(id))
+}
 
 fn journal_file(project: &ProjectLayout) -> PathBuf {
     project.state_dir.join("update.json")
@@ -162,6 +198,11 @@ pub struct Lock(std::fs::File);
 impl Lock {
     pub(super) fn acquire(file: &Path, operation: FlockOperation, held: &str) -> Result<Self> {
         let opened = std::fs::File::create(file)?;
+        // Root can run `lyracore sql`. Its lock file must not keep the owner of the folder out.
+        if let Some(folder) = file.parent() {
+            let owner = std::fs::metadata(folder)?.uid();
+            let _ = std::os::unix::fs::fchown(&opened, Some(owner), None);
+        }
         rustix::fs::flock(&opened, operation).map_err(|error| {
             Error::Process(if error == rustix::io::Errno::WOULDBLOCK {
                 held.into()
@@ -257,9 +298,9 @@ impl Update<'_> {
         }
         let record = ProjectRecord::read(&self.project.root)?;
         if record.same_release(&journal.from) {
-            // The new Release did not run since, but the old one can have changed the data. The copy can
-            // still be the only one, if the Operator returned to it and did not finish.
-            self.backup.require_spare_copy()?;
+            // The new Release did not run since, but the old one can have changed the data. Or the
+            // Operator returned to the copy, which can still be the only one if a step failed.
+            self.backup.require_untouched_or_returned(&journal.copied)?;
             self.remove_journal()?;
             return self.begin();
         }
@@ -278,6 +319,7 @@ impl Update<'_> {
                 journal.to, journal.to
             )));
         }
+        self.backup.require_untouched(&journal.copied)?;
         self.stop_whatever_runs()?;
         println!("Finishing it with LyraCore {this}.");
         let journal = Journal {
@@ -441,8 +483,7 @@ impl Update<'_> {
              players can have used the new Release since the interruption. The logs are in {}. When \
              you have solved the problem, run `lyracore update` again. `lyracore update --version \
              VERSION` takes a later release of the line. The data from before the update is still in \
-             {}. To return to it, read \
-             {RETURN_URL}",
+             {}. `lyracore update --check` shows the steps to return to it.",
             journal.to,
             self.project.logs_dir.display(),
             self.backup.copy().display()
@@ -522,6 +563,9 @@ impl Update<'_> {
                 "The last update of this folder did not finish. `lyracore update` finishes it, or puts \
                  the data from before it back."
             );
+            if backup::exists(&self.backup.copy())? && !self.backup.restore_begun()? {
+                println!("\n{}", return_steps());
+            }
             return Ok(());
         }
         let from = ProjectRecord::read(&self.project.root)?;
@@ -589,7 +633,10 @@ impl Update<'_> {
                     // This command and a Host that it could have started share a cgroup.
                     .filter(|cgroup| own.as_ref() != Some(cgroup))
                     .and_then(|cgroup| Service::of(&cgroup));
-                service.map_or(Ok(()), |service| Err(service.refusal()))
+                match service {
+                    Some(service) => Err(service.refusal(&owner(self.project)?)),
+                    None => Ok(()),
+                }
             }
             None => {
                 let ports = [
@@ -805,7 +852,7 @@ impl Service {
         })
     }
 
-    fn refusal(&self) -> Error {
+    fn refusal(&self, owner: &str) -> Error {
         let Self { unit, user } = self;
         let systemctl = if *user {
             "systemctl --user"
@@ -813,8 +860,8 @@ impl Service {
             "sudo systemctl"
         };
         Error::Usage(format!(
-            "the service {unit} runs this Realm, so nothing was changed. Run these commands instead:\n  \
-             {systemctl} stop {unit}\n  lyracore update\n  {systemctl} start {unit}\nIf you started the \
+            "the service {unit} runs this Realm, so nothing was changed. Run these commands instead, \
+             and `lyracore update` as the user {owner}:\n  {systemctl} stop {unit}\n  lyracore update\n  {systemctl} start {unit}\nIf you started the \
              Realm with `lyracore start`, use `lyracore stop` and `lyracore start` in place of the first \
              and the last command."
         ))
@@ -1182,6 +1229,13 @@ mod tests {
             require_finished(&self.project(version)).unwrap();
         }
 
+        fn assert_old_data_without_an_update(&self) {
+            assert_eq!(self.made_by(), "0.1.0");
+            assert_eq!(fs::read_to_string(self.data()).unwrap(), "old data");
+            assert!(!self.state_dir().join("backups/update/native-data").exists());
+            require_finished(&self.project("0.1.0")).unwrap();
+        }
+
         fn assert_back_at_the_old_release(&self) {
             assert_eq!(self.made_by(), "0.1.0");
             assert_eq!(fs::read_to_string(self.data()).unwrap(), "old data");
@@ -1341,9 +1395,13 @@ mod tests {
         let system = Service::of("0::/system.slice/realm.service\n").unwrap();
         assert!(!system.user);
         assert!(system
-            .refusal()
+            .refusal("lyra")
             .to_string()
             .contains("sudo systemctl stop realm.service"));
+        assert!(system
+            .refusal("lyra")
+            .to_string()
+            .contains("`lyracore update` as the user lyra"));
         assert!(Service::of("1:name=systemd:/system.slice/realm.service\n").is_some());
         for cgroup in [
             "0::/user.slice/user-1000.slice/session-3.scope\n",
@@ -1418,46 +1476,117 @@ mod tests {
         assert!(!realm.state_dir().join("backups/failed").exists());
     }
 
-    /// The steps in docs/commands.md for a Realm that the new Release cannot start.
-    #[test]
-    fn the_operator_can_return_to_the_copy_after_an_update_that_died() {
-        let realm = Realm::running(ClientBind::Loopback);
-        realm.played_after_an_update_that_died("0.1.1", Publish::KillsTheUpdate);
-        realm.update("0.1.1", Publish::Fails).unwrap_err();
-        let state = realm.state_dir();
-        let copy = state.join("backups/update");
-        let runner = realm.stack.runner();
-        let inspector = realm.stack.inspector();
-        let _ = realm.dev("0.1.1").down(&runner, &inspector, false);
-        let given_up = state.join("backups/given-up");
-        fs::create_dir(&given_up).unwrap();
-        fs::rename(copy.join("project.json"), state.join("project.json")).unwrap();
-        fs::rename(state.join("native-data"), given_up.join("native-data")).unwrap();
-
-        // Half of the steps, and then an update: the copy is the only one now.
-        let error = realm.update("0.1.1", Publish::Works).unwrap_err();
-        assert!(error.to_string().contains("no record"), "{error}");
-        assert_eq!(realm.saved("update"), "old data");
-
-        fs::rename(copy.join("native-data"), state.join("native-data")).unwrap();
-        fs::remove_file(state.join("update.json")).unwrap();
-        require_finished(&realm.project("0.1.0")).unwrap();
-        realm
-            .dev("0.1.0")
-            .up(
-                &runner,
-                &inspector,
-                &FakeHttp::new(),
-                ClientBind::Loopback,
-                Topology::Single,
-            )
+    /// Runs the commands that `lyracore update --check` prints, with a `mv` that fails after `moves`.
+    fn return_by_hand(folder: &Path, moves: usize) -> bool {
+        let steps = return_steps();
+        let start = steps.find("   (\n").unwrap();
+        let end = steps.find("\n   )").unwrap();
+        let tools = TempDir::new().unwrap();
+        let mv = tools.path().join("mv");
+        fs::write(
+            &mv,
+            format!(
+                "#!/bin/sh\necho >> \"$0.calls\"\n[ $(wc -l < \"$0.calls\") -le {moves} ] && exec /bin/mv \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mv, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let path = std::env::var("PATH").unwrap();
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&steps[start..end + "\n   )".len()])
+            .env("PATH", format!("{}:{path}", tools.path().display()))
+            .current_dir(folder)
+            .output()
             .unwrap();
-        assert_eq!(realm.made_by(), "0.1.0");
-        assert_eq!(fs::read_to_string(realm.data()).unwrap(), "old data");
+        let said_so = String::from_utf8_lossy(&output.stdout).contains("is back");
+        assert_eq!(output.status.success(), said_so);
+        said_so
+    }
 
-        realm.update("0.1.1", Publish::Works).unwrap();
-        realm.assert_updated("0.1.1");
-        assert!(given_up.join("native-data").exists());
+    /// What the folders of earlier returns hold.
+    fn given_up(realm: &Realm) -> Vec<String> {
+        let mut found: Vec<_> = fs::read_dir(realm.state_dir().join("backups"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains("given-up-"))
+            .filter_map(|path| fs::read_to_string(path.join("native-data/commitlog")).ok())
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn a_return_by_hand_that_stops_after_any_move_loses_nothing() {
+        let mut moves = 0;
+        loop {
+            let realm = Realm::stopped();
+            realm.played_after_an_update_that_died("0.1.1", Publish::KillsTheUpdate);
+            let runner = realm.stack.runner();
+            let inspector = realm.stack.inspector();
+            let _ = realm.dev("0.1.1").down(&runner, &inspector, false);
+
+            let returned = return_by_hand(&realm.folder, moves);
+            if !returned && moves > 0 {
+                let spawns = realm.spawns();
+                let error = realm.update("0.1.1", Publish::Works).unwrap_err();
+                let error = error.to_string();
+                assert!(error.contains("did not finish"), "after {moves}: {error}");
+                assert!(error.contains("`lyracore update --check`"), "{error}");
+                assert_eq!(realm.spawns(), spawns);
+            }
+            assert!(returned || return_by_hand(&realm.folder, 99));
+
+            realm.assert_old_data_without_an_update();
+            assert_eq!(given_up(&realm), ["played data"]);
+            // A second return finds the folder of the first.
+            realm.played_after_an_update_that_died("0.1.1", Publish::KillsTheUpdate);
+            let _ = realm.dev("0.1.1").down(&runner, &inspector, false);
+            assert!(return_by_hand(&realm.folder, 99));
+            realm.assert_old_data_without_an_update();
+            assert_eq!(given_up(&realm), ["played data", "played data"]);
+
+            realm.update("0.1.1", Publish::Works).unwrap();
+            realm.assert_updated("0.1.1");
+            if returned {
+                break;
+            }
+            moves += 1;
+        }
+        assert!(moves >= 5, "{moves}");
+    }
+
+    #[test]
+    fn a_project_file_that_came_back_without_the_data_deletes_no_copy() {
+        let realm = Realm::stopped();
+        realm.played_after_an_update_that_died("0.1.1", Publish::KillsTheUpdate);
+        let runner = realm.stack.runner();
+        let _ = realm
+            .dev("0.1.1")
+            .down(&runner, &realm.stack.inspector(), false);
+        let record = ProjectLayout::PROJECT_FILE;
+        let copied = realm.state_dir().join("backups/update/project.json");
+        fs::rename(copied, realm.folder.join(record)).unwrap();
+
+        let error = realm.update("0.1.1", Publish::Works).unwrap_err();
+
+        assert!(error.to_string().contains("did not finish"), "{error}");
+        assert_eq!(realm.saved("update"), "old data");
+        assert!(return_by_hand(&realm.folder, 99));
+        realm.assert_old_data_without_an_update();
+    }
+
+    #[test]
+    fn a_part_that_the_realm_never_had_does_not_stop_a_return_by_hand() {
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join(".lyracore");
+        fs::create_dir_all(state.join("backups/update/native-data")).unwrap();
+        fs::write(state.join("backups/update/project.json"), "{}").unwrap();
+        fs::write(state.join("update.json"), "{}").unwrap();
+        assert!(return_by_hand(tmp.path(), 99));
+        assert!(state.join("native-data").is_dir());
+        assert!(state.join("project.json").is_file());
+        assert!(!state.join("update.json").exists());
     }
 
     #[test]

@@ -86,6 +86,47 @@ impl Backup {
         exists(&self.state_dir.join(DATA))
     }
 
+    /// Whether the copy is complete and the update still has data to work on. A restore moves the parts
+    /// one by one, so half of a restore by hand is neither.
+    fn is_untouched(&self, copied: &[String]) -> Result<bool> {
+        for part in copied.iter().map(String::as_str).chain([RECORD]) {
+            if !exists(&self.copy().join(part))? {
+                return Ok(false);
+            }
+        }
+        self.has_data()
+    }
+
+    /// Whether the Operator moved every part of the copy back.
+    fn is_returned(&self, copied: &[String]) -> Result<bool> {
+        for part in copied {
+            if exists(&self.copy().join(part))? {
+                return Ok(false);
+            }
+        }
+        self.has_data()
+    }
+
+    /// Refuses data that only a part of a return to the copy by hand can have left.
+    pub(super) fn require_untouched(&self, copied: &[String]) -> Result<()> {
+        if self.is_untouched(copied)? {
+            return Ok(());
+        }
+        Err(Error::State(format!(
+            "a return to {} by hand did not finish, so {} and that folder each hold a part of the data. \
+             Nothing was changed. Do the steps that `lyracore update --check` shows. You can repeat them.",
+            self.copy().display(),
+            self.state_dir.display()
+        )))
+    }
+
+    pub(super) fn require_untouched_or_returned(&self, copied: &[String]) -> Result<()> {
+        if self.is_returned(copied)? {
+            return Ok(());
+        }
+        self.require_untouched(copied)
+    }
+
     /// Without a journal, a copy is from an update that stopped before it changed anything. Refuses if
     /// the folder shows otherwise.
     pub(super) fn require_spare_copy(&self) -> Result<()> {

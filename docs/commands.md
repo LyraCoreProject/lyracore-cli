@@ -136,9 +136,9 @@ rest. With `--check`, a Release that is not installed is named and not downloade
 
 ##### Move the Realm
 
-1. It checks that the Realm can be moved: the release line, the free disk, that the data holds no link
-   and is on the disk of the project folder, and that no systemd service runs the Realm. If a service
-   does, it prints the three commands to use instead.
+1. It checks that the Realm can be moved: that you own the project folder, the release line, the free
+   disk, that the data holds no link and is on the disk of the project folder, and that no systemd
+   service runs the Realm. If a service does, it prints the three commands to use instead.
 2. It stops the Realm, which saves every Character.
 3. It copies `native-data`, `native-jwt`, `native-owner-token` and `project.json` from `.lyracore/` to
    `.lyracore/backups/update/`, and syncs the copy to the disk. No Host can start meanwhile. On Btrfs and
@@ -186,8 +186,8 @@ commands end before the first update.
 ##### Return to the copy
 
 If the new Release cannot start and no later one repairs that, return to the copy yourself. This gives
-up everything that players did since the update began. Run these commands in the project folder. If a
-service runs the Realm, stop the service first.
+up everything that players did since the update began. Run these commands in the project folder, as the
+user who owns it. If a service runs the Realm, stop the service first.
 
 1. Stop the Realm. The command can report that the Host did not confirm its last save. Go on if
    `lyracore status` does not show a Host that runs.
@@ -197,34 +197,41 @@ service runs the Realm, stop the service first.
    lyracore status
    ```
 
-2. Move the data that the new Release changed away. You can delete `given-up` later.
+   If something killed the update while it started the Host, `lyracore status` does not know that Host.
+   `cat .lyracore/native-data/spacetime.pid` prints the PID of the last Host. If `ps -p PID -o args=`
+   shows `spacetimedb-standalone` for that PID, run `kill PID` and wait until `ps` shows nothing.
+
+2. Paste all of this into `bash` or `zsh`. It moves the data that the new Release changed to a new folder
+   `.lyracore/backups/given-up-…`, moves the copy back and deletes the record of the update. It skips a
+   part that the Realm never had.
 
    ```bash
-   mkdir .lyracore/backups/given-up
-   mv .lyracore/native-data .lyracore/native-jwt .lyracore/native-owner-token .lyracore/backups/given-up/
+   (
+     set -e
+     cd .lyracore/backups/update
+     away=$(mktemp -d ../given-up-XXXXXX)
+     for part in native-data native-jwt native-owner-token; do
+       if [ -e "$part" ]; then
+         if [ -e "../../$part" ]; then mv "../../$part" "$away/"; fi
+         mv "$part" ../../
+       fi
+     done
+     if [ -e project.json ]; then mv project.json ../../; fi
+     rm -f ../../update.json
+     echo "The data from before the update is back."
+   )
    ```
 
-3. Move the copy back.
+3. Go on only if the last line says that the data is back. If not, the commands stopped at the first error.
+   Solve that, then paste them again. They go on where they stopped.
 
-   ```bash
-   cd .lyracore/backups/update
-   mv native-data native-jwt native-owner-token project.json ../../
-   cd ../../..
-   ```
+4. Start the Realm with the old Release, which must be installed. Give the same options as before the
+   update, such as `--lan IP`, or start the service. You can delete the `given-up-…` folders later.
 
-4. Check that the four are in `.lyracore/`. Then delete the record of the update.
+<!-- return-to-the-copy:end -->
 
-   ```bash
-   ls .lyracore
-   rm .lyracore/update.json
-   ```
-
-5. Start the Realm with the old Release, which must be installed. Give the same options as before the
-   update, such as `--lan IP`, or start the service.
-
-To return to the data from before a successful update, stop the Realm. Then replace the three data parts
-and `project.json` in `.lyracore/` with those in `.lyracore/backups/previous/`, and start the Realm with
-the old Release. This loses everything that happened since the update.
+To return to the data from before a successful update, do the same steps, with `backups/previous` in place
+of `backups/update`. This loses everything that happened since the update.
 
 The project file also stores the HTTP port. It defaults to 3000. Use
 `lyracore init my-realm --http-port 13001` to choose another port. HTTP always listens on loopback.
