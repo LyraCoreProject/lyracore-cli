@@ -563,6 +563,7 @@ impl DevManager {
         Ok(())
     }
 
+    /// The Operator owns the name, type and time zone. A start changes only the address.
     fn provision_realm(
         &self,
         runner: &dyn ProcessRunner,
@@ -570,22 +571,32 @@ impl DevManager {
         credential: &Credential,
     ) -> Result<()> {
         let shard = ProjectLayout::DATABASE;
-        call_as_operator(
-            &self.project,
-            runner,
-            http,
-            credential,
-            shard,
-            "provision_realm",
-            &[
-                serde_json::json!(1),
-                serde_json::json!("LyraCore"),
-                serde_json::json!(ProjectLayout::realm_address(&self.bind)),
-                serde_json::json!(0),
-                serde_json::json!(1),
-            ],
-        )
-        .map_err(|error| operator_call_failure(&self.project, shard, error))?;
+        let call = |reducer: &str, args: &[serde_json::Value]| {
+            call_as_operator(
+                &self.project,
+                runner,
+                http,
+                credential,
+                shard,
+                reducer,
+                args,
+            )
+        };
+        let address = serde_json::json!(ProjectLayout::realm_address(&self.bind));
+        let result = match call("set_realm_address", std::slice::from_ref(&address)) {
+            Err(error) if error.to_string().contains("no game_realm row") => call(
+                "provision_realm",
+                &[
+                    serde_json::json!(1),
+                    serde_json::json!("LyraCore"),
+                    address,
+                    serde_json::json!(0),
+                    serde_json::json!(1),
+                ],
+            ),
+            result => result,
+        };
+        result.map_err(|error| operator_call_failure(&self.project, shard, error))?;
         Ok(())
     }
 
@@ -1711,7 +1722,7 @@ mod tests {
             !stack
                 .rendered()
                 .iter()
-                .filter(|r| !r.contains("provision_realm"))
+                .filter(|r| !r.contains("set_realm_address"))
                 .any(|r| r.contains("192.168.1.50")),
             "no LAN address may reach the database tier: {:?}",
             stack.rendered()
@@ -2146,16 +2157,44 @@ mod tests {
             Topology::Sharded,
         )
         .unwrap();
-        let calls = calls_to(&http, "provision_realm");
+        assert!(calls_to(&http, "provision_realm").is_empty());
+        let calls = calls_to(&http, "set_realm_address");
         assert_eq!(calls.len(), 1);
         assert!(calls[0].url.contains("/lyracore/call/"));
         assert_eq!(calls[0].bearer.as_deref(), Some(MINTED_TOKEN));
-        assert_eq!(calls[0].body, r#"[1,"LyraCore","192.168.1.50:8085",0,1]"#);
+        assert_eq!(calls[0].body, r#"["192.168.1.50:8085"]"#);
         assert_eq!(calls_to(&http, "debug_repair_after_publish").len(), 4);
         assert!(!stack
             .rendered()
             .iter()
             .any(|command| command.contains("provision_account")));
+    }
+
+    #[test]
+    fn up_creates_the_realm_row_only_when_the_database_has_none() {
+        for (refusal, created) in [
+            ("no game_realm row on this database", true),
+            ("operator only", false),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let mut dev = DevManager::new(project(&tmp)).unwrap();
+            let stack = FakeStack::new().fail_on("login show", "no login");
+            let http = FakeHttp::refusing("set_realm_address", refusal);
+            let result = dev.up(
+                &stack.runner(),
+                &stack.inspector(),
+                &http,
+                lan(),
+                Topology::Single,
+            );
+            assert_eq!(result.is_ok(), created);
+            let bodies: Vec<String> = calls_to(&http, "provision_realm")
+                .into_iter()
+                .map(|call| call.body)
+                .collect();
+            let expected = [r#"[1,"LyraCore","192.168.1.50:8085",0,1]"#];
+            assert_eq!(bodies, &expected[..usize::from(created)]);
+        }
     }
 
     // ---- database health ----
