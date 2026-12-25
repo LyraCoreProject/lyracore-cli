@@ -48,9 +48,12 @@ Full and focused help share one catalogue; a test keeps its documented command l
 `packages build` to produce artifacts and `packages check` to verify existing ones.
 `client sync` installs client content; `client pack --out DIR` builds a distributable artifact.
 
-`lyracore update` updates Core only when it can preserve local commits. Replacing rewritten mirror
-history requires `--reset-mirror`, which saves a recovery branch first. Neither form restarts
-anything. See the [update contract](docs/commands.md#update--update-core-and-print-restart-instructions).
+In a Source Checkout, `lyracore update` updates Core only when it can preserve local commits. Replacing
+rewritten mirror history requires `--reset-mirror`, which saves a recovery branch first. Neither form
+restarts anything. See the
+[update contract](docs/commands.md#update--update-core-and-print-restart-instructions). In a project
+folder, `lyracore update` [moves the Realm to the installed
+Release](docs/commands.md#update-a-project-folder).
 
 ## Older checkouts and host administration
 
