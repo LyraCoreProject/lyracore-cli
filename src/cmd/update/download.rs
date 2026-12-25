@@ -131,7 +131,7 @@ pub fn next(
     if !wish.check {
         if let Some(link) = &site.link {
             // The link is only for new folders: a folder finds its own Release beside this one.
-            match move_link(link, this, &release) {
+            match move_link(link, &release) {
                 Ok(true) => println!("Linked {}", link.display()),
                 Ok(false) => {}
                 Err(error) => eprintln!("Note: {} was not changed: {error}", link.display()),
@@ -351,21 +351,18 @@ fn releases_dir(release: &Release) -> Result<&Path> {
     })
 }
 
-/// Points the user's `lyracore` at a later Release. Leaves a link that leads anywhere but into this
-/// folder of Releases.
-fn move_link(link: &Path, this: &Release, release: &Release) -> Result<bool> {
-    let version = |release: &Release| Version::parse(&release.manifest.version);
-    let (Some(from), Some(to), Ok(target)) =
-        (version(this), version(release), std::fs::read_link(link))
-    else {
+/// Points the user's `lyracore` at a later Release than it leads to now. Leaves a link that leads
+/// anywhere but into this folder of Releases.
+fn move_link(link: &Path, release: &Release) -> Result<bool> {
+    let Ok(target) = std::fs::read_link(link) else {
         return Ok(false);
     };
-    if to <= from {
-        return Ok(false);
-    }
     // `<releases>/<release>/bin/lyracore`. The installer compares the text of the link, so the new
     // one spells `<releases>` as the old one does.
-    let (Some(spelled), Some(folder)) = (target.ancestors().nth(3), link.parent()) else {
+    let mut parents = target.ancestors().skip(2);
+    let (Some(linked), Some(spelled), Some(folder)) =
+        (parents.next(), parents.next(), link.parent())
+    else {
         return Ok(false);
     };
     let releases = releases_dir(release)?.canonicalize()?;
@@ -374,16 +371,22 @@ fn move_link(link: &Path, this: &Release, release: &Release) -> Result<bool> {
             .join(spelled)
             .canonicalize()
             .is_ok_and(|dir| dir == releases);
-    let (true, Some(name)) = (leads_here, release.dir.file_name()) else {
+    let (true, Some(linked), Some(name)) =
+        (leads_here, linked.file_name(), release.dir.file_name())
+    else {
         return Ok(false);
     };
-    let new = spelled.join(name).join(Release::LAUNCHER);
-    if new == target {
-        return Ok(false);
+    // A link to a deleted Release leads nowhere, so any installed one is better.
+    if let Ok(current) = Release::load(&releases.join(linked)) {
+        let version = |release: &Release| Version::parse(&release.manifest.version);
+        match (version(&current), version(release)) {
+            (Some(current), Some(new)) if current < new => {}
+            _ => return Ok(false),
+        }
     }
     let temporary = folder.join(".lyracore.new");
     backup::remove(&temporary)?;
-    std::os::unix::fs::symlink(new, &temporary)?;
+    std::os::unix::fs::symlink(spelled.join(name).join(Release::LAUNCHER), &temporary)?;
     std::fs::rename(&temporary, link)?;
     Ok(true)
 }
@@ -597,29 +600,40 @@ mod tests {
 
     #[test]
     fn only_a_link_into_the_releases_moves_and_only_forward() {
-        let machine = Installed::new(&["0.1.1", "0.1.2"]);
-        let (old, new) = (machine.release("0.1.1"), machine.release("0.1.2"));
+        let machine = Installed::new(&["0.1.1", "0.1.2", "0.2.0"]);
         let root = machine.tmp.path();
         // The installer can have seen the folder through another name.
         symlink(root, root.join("other-name")).unwrap();
         let link = root.join("lyracore");
         let spelled = root.join("other-name/releases");
         symlink(spelled.join("0.1.1/bin/lyracore"), &link).unwrap();
+        let leads_to = |version: &str| {
+            assert_eq!(
+                std::fs::read_link(&link).unwrap(),
+                spelled.join(version).join("bin/lyracore")
+            );
+        };
+        let move_to = |version: &str| move_link(&link, &machine.release(version)).unwrap();
 
-        assert!(!move_link(&link, &new, &old).unwrap());
-        assert!(move_link(&link, &old, &new).unwrap());
-        assert_eq!(
-            std::fs::read_link(&link).unwrap(),
-            spelled.join("0.1.2/bin/lyracore")
-        );
-        assert!(!move_link(&link, &old, &new).unwrap());
+        assert!(!move_to("0.1.1"));
+        assert!(move_to("0.1.2"));
+        leads_to("0.1.2");
+        assert!(!move_to("0.1.1"));
+        // The Release that runs can be older than the one that the link leads to.
+        assert!(move_to("0.2.0"));
+        assert!(!move_to("0.1.2"));
+        leads_to("0.2.0");
+        std::fs::remove_dir_all(root.join("releases/0.2.0")).unwrap();
+        assert!(move_to("0.1.2"));
+        leads_to("0.1.2");
 
+        let new = machine.release("0.1.2");
         let foreign = root.join("foreign");
         symlink("/usr/bin/env", &foreign).unwrap();
-        assert!(!move_link(&foreign, &old, &new).unwrap());
+        assert!(!move_link(&foreign, &new).unwrap());
         let file = root.join("file");
         std::fs::write(&file, "a launcher of a checkout").unwrap();
-        assert!(!move_link(&file, &old, &new).unwrap());
-        assert!(!move_link(&root.join("missing"), &old, &new).unwrap());
+        assert!(!move_link(&file, &new).unwrap());
+        assert!(!move_link(&root.join("missing"), &new).unwrap());
     }
 }

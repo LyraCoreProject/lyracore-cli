@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 pub(crate) const RELEASES_URL: &str = "https://github.com/LyraCoreProject/LyraCore/releases";
 
 /// `.lyracore/project.json`: the Release that runs the folder.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectRecord {
     pub release: String,
     pub core_commit: String,

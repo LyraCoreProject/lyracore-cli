@@ -1,8 +1,8 @@
 //! Process identity and liveness, portably.
 //!
 //! A bare PID is not an identity: PIDs are reused, and stopping a recycled one kills a stranger's
-//! process. We pair the PID with the kernel's start time plus the command name, both read through
-//! POSIX `ps` — no `/proc` (absent on macOS), no `grep -P`, no GNU-only flags.
+//! process. Linux pairs the PID with the boot ID and the start time in clock ticks. Other systems
+//! have no `/proc`, so there it is the start time and command name that POSIX `ps` prints.
 
 use crate::{Error, Result};
 use std::io::Read;
@@ -12,6 +12,7 @@ use std::time::Duration;
 
 /// The portion of an `identity()` string that survives an `exec` in the same process.
 ///
+/// A Linux identity has no command name, so all of it survives. Elsewhere,
 /// `identity()` joins `lstart` and `comm` into one whitespace-separated string, with `comm` last
 /// (it is a single token — executable names never contain spaces). SpacetimeDB's version-manager
 /// shim keeps its PID and start time across the `exec` into the versioned binary, but that `exec`
@@ -24,9 +25,19 @@ pub fn start_signature(identity: &str) -> &str {
         .map_or(identity, |(start, _comm)| start)
 }
 
+const EXACT_PREFIX: &str = "boot:";
+
+/// Whether this identity can belong to only one process, so that a mismatch proves the end of it.
+pub fn is_exact(identity: &str) -> bool {
+    identity.starts_with(EXACT_PREFIX)
+}
+
 pub trait ProcessInspector {
     /// A stable identity for a live PID, or `None` if no such process exists.
     fn identity(&self, pid: u32) -> Result<Option<String>>;
+
+    /// The identity that CLI 0.1.0 recorded: `ps` in this terminal's time zone and language.
+    fn legacy_identity(&self, pid: u32) -> Result<Option<String>>;
 
     /// Reap a child that exited while this CLI was waiting for it to start.
     fn reap_exited(&self, pid: u32) -> bool;
@@ -92,8 +103,53 @@ fn read_identity(pid: u32, output: std::io::Result<Output>) -> Result<Option<Str
     Ok(Some(identity))
 }
 
+#[cfg(target_os = "linux")]
+fn current_identity(pid: u32) -> Result<Option<String>> {
+    use std::io::ErrorKind;
+    // Read first: without a mounted /proc, every process would look gone.
+    let path = "/proc/sys/kernel/random/boot_id";
+    let boot = std::fs::read_to_string(path)
+        .map_err(|error| Error::Process(format!("could not read {path}: {error}")))?;
+    let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        // `hidepid` hides only the processes of other users.
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::PermissionDenied
+            ) || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
+        {
+            return Ok(None)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let ticks = start_ticks(&String::from_utf8_lossy(&stat)).ok_or_else(|| {
+        Error::Process(format!("could not read the start time in /proc/{pid}/stat"))
+    })?;
+    Ok(Some(format!("{EXACT_PREFIX}{}:{ticks}", boot.trim())))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn current_identity(pid: u32) -> Result<Option<String>> {
+    read_identity(pid, ps(pid).env("TZ", "UTC").env("LC_ALL", "C").output())
+}
+
+/// Field 22 of `/proc/<pid>/stat`. Field 2, the command name, can contain spaces and brackets.
+#[cfg(target_os = "linux")]
+fn start_ticks(stat: &str) -> Option<u64> {
+    let (_, after_name) = stat.rsplit_once(')')?;
+    after_name.split_whitespace().nth(19)?.parse().ok()
+}
+
 impl ProcessInspector for RealProcessInspector {
     fn identity(&self, pid: u32) -> Result<Option<String>> {
+        if pid == 0 {
+            return Ok(None);
+        }
+        current_identity(pid)
+    }
+
+    fn legacy_identity(&self, pid: u32) -> Result<Option<String>> {
         if pid == 0 {
             return Ok(None);
         }
@@ -185,9 +241,9 @@ mod tests {
         let ours = std::process::id();
         assert!(
             inspector.identity(ours).unwrap().is_some(),
-            "the running test process must be visible to ps"
+            "the running test process must be visible"
         );
-        // PID 0 is never a real user process to `ps -p`.
+        // PID 0 is never a real user process.
         assert_eq!(inspector.identity(0).unwrap(), None);
     }
 
@@ -199,6 +255,27 @@ mod tests {
             inspector.identity(ours).unwrap(),
             inspector.identity(ours).unwrap()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_start_time_is_read_past_a_command_name_with_spaces_and_brackets() {
+        let fields = (4..=52).map(|n| n.to_string()).collect::<Vec<_>>();
+        let stat = format!("42 (a b) R (c)) S {}\n", fields.join(" "));
+        assert_eq!(start_ticks(&stat), Some(22));
+        assert_eq!(start_ticks("42 (short) S 1 2"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_identity_is_exact_and_survives_an_exec() {
+        let identity = RealProcessInspector
+            .identity(std::process::id())
+            .unwrap()
+            .unwrap();
+        assert!(is_exact(&identity), "{identity}");
+        assert_eq!(start_signature(&identity), identity);
+        assert!(!is_exact("Thu Aug 7 10:23:45 2026 spacetime"));
     }
 
     #[test]
