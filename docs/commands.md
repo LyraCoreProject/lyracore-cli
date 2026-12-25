@@ -1661,8 +1661,10 @@ Neither depends on the time zone or language of the terminal.
 `stop` and `dev down` compare that identity before signalling anything, and never signal another
 process. On Linux, a mismatch proves that the recorded process ended, for example in a reboot. The
 commands then treat it as gone, and `start` clears the record. Elsewhere, and for a record that CLI
-0.1.0 made in another time zone or language, a mismatch is a **refusal**: `--forget` drops the
-record without signalling. Do not use it while the recorded process can still be the Host.
+0.1.0 made, a mismatch is a **refusal**. The same process can show another start time in another time
+zone or language, or after a clock correction. The message shows both texts. If it is still the Host,
+stop it with `kill PID`, wait until it ends, and run `stop` again. The Host saves on that signal. If it
+is another program, `--forget` drops the record without signalling.
 
 When the Native Host is already gone, `stop` and native `dev down` report that the Realm
 already stopped cleanly and return 0 if the latest run logged a planned stop and the Host

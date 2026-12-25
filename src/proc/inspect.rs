@@ -123,10 +123,10 @@ fn current_identity(pid: u32) -> Result<Option<String>> {
         }
         Err(error) => return Err(error.into()),
     };
-    let ticks = start_ticks(&String::from_utf8_lossy(&stat)).ok_or_else(|| {
-        Error::Process(format!("could not read the start time in /proc/{pid}/stat"))
-    })?;
-    Ok(Some(format!("{EXACT_PREFIX}{}:{ticks}", boot.trim())))
+    let process = Stat::parse(&String::from_utf8_lossy(&stat))
+        .ok_or_else(|| Error::Process(format!("could not read /proc/{pid}/stat")))?;
+    // An ended process keeps its PID and start time until its parent reaps it.
+    Ok((!process.ended).then(|| format!("{EXACT_PREFIX}{}:{}", boot.trim(), process.start_ticks)))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -134,11 +134,27 @@ fn current_identity(pid: u32) -> Result<Option<String>> {
     read_identity(pid, ps(pid).env("TZ", "UTC").env("LC_ALL", "C").output())
 }
 
-/// Field 22 of `/proc/<pid>/stat`. Field 2, the command name, can contain spaces and brackets.
 #[cfg(target_os = "linux")]
-fn start_ticks(stat: &str) -> Option<u64> {
-    let (_, after_name) = stat.rsplit_once(')')?;
-    after_name.split_whitespace().nth(19)?.parse().ok()
+#[derive(Debug, PartialEq, Eq)]
+struct Stat {
+    ended: bool,
+    start_ticks: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl Stat {
+    /// Reads `/proc/<pid>/stat`. Field 2, the command name, can contain spaces and brackets.
+    fn parse(stat: &str) -> Option<Self> {
+        let (_, after_name) = stat.rsplit_once(')')?;
+        let fields: Vec<_> = after_name.split_whitespace().collect();
+        let field = |number: usize| fields.get(number - 3).copied();
+        // The first thread can end before the others, which still hold the files and the port.
+        let threads: u64 = field(20)?.parse().ok()?;
+        Some(Self {
+            ended: matches!(field(3)?, "Z" | "X") && threads <= 1,
+            start_ticks: field(22)?.parse().ok()?,
+        })
+    }
 }
 
 impl ProcessInspector for RealProcessInspector {
@@ -260,10 +276,52 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_start_time_is_read_past_a_command_name_with_spaces_and_brackets() {
-        let fields = (4..=52).map(|n| n.to_string()).collect::<Vec<_>>();
-        let stat = format!("42 (a b) R (c)) S {}\n", fields.join(" "));
-        assert_eq!(start_ticks(&stat), Some(22));
-        assert_eq!(start_ticks("42 (short) S 1 2"), None);
+        let stat = Stat::parse(&stat_line("S", 20)).unwrap();
+        assert_eq!(stat.start_ticks, 22);
+        assert_eq!(Stat::parse("42 (short) S 1 2"), None);
+    }
+
+    /// Each field after the state holds its own number, except the thread count.
+    #[cfg(target_os = "linux")]
+    fn stat_line(state: &str, threads: u32) -> String {
+        let after = (21..=52).map(|n| n.to_string()).collect::<Vec<_>>();
+        let before = (4..=19).map(|n| n.to_string()).collect::<Vec<_>>();
+        format!(
+            "42 (a b) R (c)) {state} {} {threads} {}\n",
+            before.join(" "),
+            after.join(" ")
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_has_ended_when_its_last_thread_has() {
+        for (state, threads, ended) in [
+            ("Z", 1, true),
+            ("X", 0, true),
+            ("Z", 2, false),
+            ("S", 1, false),
+            ("D", 1, false),
+        ] {
+            let stat = Stat::parse(&stat_line(state, threads)).unwrap();
+            assert_eq!(stat.ended, ended, "{state} with {threads} threads");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_ended_child_that_nobody_reaped_has_no_identity() {
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        assert!(RealProcessInspector.identity(child.id()).unwrap().is_some());
+        child.kill().unwrap();
+        // `child` reaps only in `wait`, so until then the kernel keeps the PID.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while RealProcessInspector.identity(child.id()).unwrap().is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(std::path::Path::new(&format!("/proc/{}/stat", child.id())).exists());
+        child.wait().unwrap();
     }
 
     #[cfg(target_os = "linux")]
