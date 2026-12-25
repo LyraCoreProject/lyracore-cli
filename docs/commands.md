@@ -99,7 +99,7 @@ copied into a checkout. Keys, the publisher identity and the Realm's data live i
 looks for that Release beside itself, in `releases/`, and runs its `bin/lyracore` with the same
 arguments. So a new Release changes nothing for a folder until [`lyracore
 update`](#update-a-project-folder) runs there, and `lyracore --version` in a folder says which Release
-runs it. `update`, `init` and `help` always run in the Release that the link names. If the folder's
+runs it. `init` and `help` always run in the Release that the link names, and `update` starts there. If the folder's
 Release is not installed, only `update`, `stop`, `status` and `logs` run there, and every other command
 says what to do.
 
@@ -108,6 +108,31 @@ says what to do.
 `lyracore update` moves a Realm to a later release of its line, such as from 0.1.0 to 0.1.1. Accounts,
 Characters, the imported world, Packages and World Editor edits stay. `lyracore update --check` prints
 the steps and changes nothing.
+
+##### Get the newer Release
+
+The update first selects a Release:
+
+- An installed one, if it is a later release of the folder's line. The newest one wins. This needs no
+  network.
+- Otherwise the newest full release of the line on GitHub.
+- `--version VERSION` selects that Release of the line. `--prerelease` also considers prereleases.
+
+A Release of a later line is only named, with the address of its migration guide. If the last update of
+the folder did not finish, the update goes on with the Release that began it.
+
+A Release that is not installed is downloaded to `releases/.download/`, beside the installed ones. The
+update compares its SHA-256 with the published one, unpacks it, runs its `bin/lyracore --help`, which
+refuses an unsuitable machine, and syncs it to the disk. Only then does it move to
+`releases/lyracore-VERSION-OS-ARCH/`. If a step fails, the update deletes the download, and the Realm goes
+on running. If the update dies, the next download deletes what is left. As in the installer,
+`LYRACORE_DOWNLOAD_URL` replaces the folder on GitHub that holds the archive and its `.sha256`.
+
+The link `~/.local/bin/lyracore` moves to the selected Release if that one is later and the link already
+leads into the same `releases/`. Any other link or file stays as it is. Then the selected Release does the
+rest. With `--check`, a Release that is not installed is named and not downloaded.
+
+##### Move the Realm
 
 1. It checks that the Realm can be moved: the release line, the free disk, and that no systemd service
    runs the Realm. If a service does, it prints the three commands to use instead.
@@ -235,7 +260,7 @@ lyracore packages check
 lyracore packages list
 lyracore packages new NAME [--from RUNG]
 lyracore production status --server URI --gateway-log PATH --realm-core DB DATABASE ...
-lyracore update [--check] [--reset-mirror] [--prerelease]
+lyracore update [--check] [--version VERSION] [--prerelease] [--reset-mirror]
 ```
 <!-- command-reference:end -->
 
@@ -1737,7 +1762,7 @@ It does not fetch or reset the Core checkout.
 ## `update` — update Core and print restart instructions
 
 This section is about a Source Checkout. In a project folder, `update` [moves the
-Realm](#update-a-project-folder) to the installed Release.
+Realm](#update-a-project-folder) to the newest release of its line.
 
 ```bash
 ./lyracore update

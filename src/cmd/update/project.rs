@@ -102,25 +102,43 @@ pub fn run(
     if check {
         return update.check();
     }
-    let _lock = UpdateLock::acquire(&project.state_dir)?;
-    match update.read_journal()? {
+    let _lock = Lock::acquire(
+        &project.state_dir.join("update.lock"),
+        "another `lyracore update` runs in this folder.",
+    )?;
+    match read_journal(project)? {
         Some(journal) => update.resume(&journal),
         None => update.begin(),
     }
 }
 
-struct UpdateLock(std::fs::File);
+/// The version that an unfinished update of this folder goes to.
+pub(super) fn unfinished(project: &ProjectLayout) -> Result<Option<String>> {
+    Ok(read_journal(project)?.map(|journal| journal.to))
+}
 
-impl UpdateLock {
-    fn acquire(state_dir: &Path) -> Result<Self> {
-        let file = std::fs::File::create(state_dir.join("update.lock"))?;
+fn read_journal(project: &ProjectLayout) -> Result<Option<Journal>> {
+    let path = journal_file(project);
+    if !backup::exists(&path)? {
+        return Ok(None);
+    }
+    serde_json::from_slice(&std::fs::read(&path)?)
+        .map(Some)
+        .map_err(|error| Error::State(format!("{} is unreadable: {error}", path.display())))
+}
+
+pub(super) struct Lock(std::fs::File);
+
+impl Lock {
+    pub(super) fn acquire(file: &Path, held: &str) -> Result<Self> {
+        let file = std::fs::File::create(file)?;
         rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-            .map_err(|_| Error::Process("another `lyracore update` runs in this folder.".into()))?;
+            .map_err(|_| Error::Process(held.into()))?;
         Ok(Self(file))
     }
 }
 
-impl Drop for UpdateLock {
+impl Drop for Lock {
     fn drop(&mut self) {
         let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
     }
@@ -143,7 +161,7 @@ impl Update<'_> {
                 println!("This folder already runs LyraCore {to}, the Release that is installed.");
                 return Ok(());
             }
-            fit => return Err(refusal(&from, self.release, fit)),
+            fit => return Err(refusal(&from, to, fit)),
         }
         // Without a journal, a copy is from an update that stopped before it changed anything.
         self.backup.discard()?;
@@ -366,7 +384,7 @@ impl Update<'_> {
     }
 
     fn check(&self) -> Result<()> {
-        if self.read_journal()?.is_some() {
+        if read_journal(self.project)?.is_some() {
             println!(
                 "The last update of this folder did not finish. `lyracore update` finishes it, or puts \
                  the data from before it back."
@@ -381,7 +399,7 @@ impl Update<'_> {
                 println!("This folder already runs LyraCore {to}, the Release that is installed.");
                 return Ok(());
             }
-            fit => return Err(refusal(&from, self.release, fit)),
+            fit => return Err(refusal(&from, to, fit)),
         }
         if !self.backup.has_data()? {
             println!("This Realm never started. `lyracore update` only records LyraCore {to}.");
@@ -504,16 +522,6 @@ impl Update<'_> {
             serde_json::to_string_pretty(&journal)?.as_bytes(),
         )?;
         Ok(journal)
-    }
-
-    fn read_journal(&self) -> Result<Option<Journal>> {
-        let path = journal_file(self.project);
-        if !backup::exists(&path)? {
-            return Ok(None);
-        }
-        serde_json::from_slice(&std::fs::read(&path)?)
-            .map(Some)
-            .map_err(|error| Error::State(format!("{} is unreadable: {error}", path.display())))
     }
 
     fn remove_journal(&self) -> Result<()> {

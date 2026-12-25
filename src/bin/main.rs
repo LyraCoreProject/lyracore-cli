@@ -388,26 +388,48 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
             reset_mirror,
             prerelease,
             check,
+            version,
         } => {
             let project = ProjectLayout::discover()?;
             match &release {
-                Some(_) if reset_mirror || prerelease => Err(lyracore_cli::Error::Usage(
-                    "`lyracore update` in a project folder accepts only --check.".into(),
+                Some(_) if reset_mirror => Err(lyracore_cli::Error::Usage(
+                    "`lyracore update --reset-mirror` is for a Source Checkout.".into(),
                 )),
-                Some(release) => cmd::update::project::run(
-                    &project,
-                    release,
-                    &cmd::update::project::Tools {
-                        runner: &runner,
-                        inspector: &inspector,
-                        http: &http,
-                        prompt: &cmd::import::TtyPrompt::packages_apply(),
-                        machine: &cmd::update::project::RealMachine,
-                    },
-                    check,
-                ),
-                None if check => Err(lyracore_cli::Error::Usage(
-                    "`lyracore update --check` is for a project folder.".into(),
+                Some(release) => {
+                    use cmd::update::{download, project};
+                    let site = download::Site::of_this_user();
+                    let wish = download::Wish {
+                        version,
+                        prerelease,
+                        check,
+                    };
+                    match download::next(&project, release, &runner, &site, &wish)? {
+                        download::Next::Nothing => Ok(()),
+                        download::Next::Other(other) => {
+                            let mut args = vec!["update", "--version", &other.manifest.version];
+                            if check {
+                                args.push("--check");
+                            }
+                            let args: Vec<_> = args.into_iter().map(String::from).collect();
+                            Err(hand_over(&other, &args))
+                        }
+                        download::Next::This => project::run(
+                            &project,
+                            release,
+                            &project::Tools {
+                                runner: &runner,
+                                inspector: &inspector,
+                                http: &http,
+                                prompt: &cmd::import::TtyPrompt::packages_apply(),
+                                machine: &project::RealMachine,
+                            },
+                            check,
+                        ),
+                    }
+                }
+                None if check || version.is_some() => Err(lyracore_cli::Error::Usage(
+                    "`lyracore update` accepts --check and --version only in a project folder."
+                        .into(),
                 )),
                 None => cmd::update::run(&project, &runner, reset_mirror, prerelease),
             }

@@ -71,6 +71,10 @@ impl Version {
         format!("{}.{}", self.numbers[0], self.numbers[1])
     }
 
+    pub fn is_full(&self) -> bool {
+        self.full
+    }
+
     /// A prerelease of a line's first release. No later release takes over its Realm.
     pub fn is_before_its_line(&self) -> bool {
         self.numbers[2] == 0 && !self.full
@@ -165,16 +169,23 @@ impl Release {
         Self::load(dir).map(Some)
     }
 
-    /// The installed Release that `version` and `core_commit` name, among the folders beside this one.
-    pub fn installed_beside(&self, version: &str, core_commit: &str) -> Option<Self> {
-        std::fs::read_dir(self.dir.parent()?)
-            .ok()?
+    /// The installed Releases: the folders beside this one, and this one.
+    pub fn installed(&self) -> Vec<Self> {
+        self.dir
+            .parent()
+            .and_then(|releases| std::fs::read_dir(releases).ok())
+            .into_iter()
+            .flatten()
             .filter_map(|entry| Self::load(&entry.ok()?.path()).ok())
-            .find(|release| {
-                release.manifest.version == version
-                    && release.manifest.core_commit == core_commit
-                    && release.dir.join(Self::LAUNCHER).is_file()
-            })
+            .filter(|release| release.dir.join(Self::LAUNCHER).is_file())
+            .collect()
+    }
+
+    /// The installed Release that `version` and `core_commit` name.
+    pub fn installed_beside(&self, version: &str, core_commit: &str) -> Option<Self> {
+        self.installed().into_iter().find(|release| {
+            release.manifest.version == version && release.manifest.core_commit == core_commit
+        })
     }
 
     pub fn tools_dir(&self) -> PathBuf {
