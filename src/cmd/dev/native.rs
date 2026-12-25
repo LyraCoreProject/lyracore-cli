@@ -1191,8 +1191,9 @@ mod tests {
         let log = project.log_file(Component::Spacetime);
         let previous = log.with_extension("log.1");
         fs::write(&log, "previous run").unwrap();
-        fs::write(&previous, "older run").unwrap();
-        fs::write(previous_log(&log, 5), "oldest run").unwrap();
+        for number in 1..=5 {
+            fs::write(previous_log(&log, number), format!("run {number}")).unwrap();
+        }
         let config = project.state_dir.join("native-data/config.toml");
         let mut dev = DevManager::new(project).unwrap();
         let stack = FakeStack::new();
@@ -1210,11 +1211,10 @@ mod tests {
         start();
         assert_eq!(fs::read_to_string(config).unwrap(), INFO_LOGS);
         assert_eq!(fs::read_to_string(&previous).unwrap(), "previous run");
-        assert_eq!(
-            fs::read_to_string(previous_log(&log, 2)).unwrap(),
-            "older run"
-        );
-        assert!(!previous_log(&log, 5).exists());
+        for number in 2..=5 {
+            let kept = fs::read_to_string(previous_log(&log, number)).unwrap();
+            assert_eq!(kept, format!("run {}", number - 1));
+        }
         assert!(!previous_log(&log, 6).exists());
         assert!(!log.exists());
         let calls = stack.calls();
