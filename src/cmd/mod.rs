@@ -16,6 +16,7 @@ pub mod preflight;
 pub mod production;
 pub mod publish;
 pub mod sql;
+pub mod triage;
 pub mod update;
 
 use crate::project::{ClientBind, Component, ProjectLayout, Topology};
@@ -29,6 +30,7 @@ pub use help::{RELEASE_USAGE, USAGE, USAGE_ALL};
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Version,
+    Triage,
     Doctor,
     Preflight,
     Sql {
@@ -171,6 +173,10 @@ impl Command {
             },
 
             ["version"] | ["--version"] => Ok(Command::Version),
+            ["triage"] => Ok(Command::Triage),
+            ["triage", other, ..] => Err(Error::Usage(format!(
+                "`triage` takes no arguments (got '{other}')"
+            ))),
             ["doctor"] => Ok(Command::Doctor),
             ["build", rest @ ..] => parse_build(rest),
             ["init", folder] if !folder.starts_with('-') => Ok(Command::Init {
@@ -458,6 +464,7 @@ impl Command {
     pub fn place(&self) -> Place {
         match self {
             Command::Version
+            | Command::Triage
             | Command::Help
             | Command::HelpAll
             | Command::HelpTopic(_)

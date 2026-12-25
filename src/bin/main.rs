@@ -23,6 +23,10 @@ fn main() {
     // (which never reaches `dev up`'s own logic) doesn't earn the hint.
     let command = Command::parse(&args);
     let is_dev_up = matches!(&command, Ok(Command::DevUp { .. }));
+    let is_start_or_import = matches!(
+        &command,
+        Ok(Command::Start { .. } | Command::ImportWorld(_))
+    );
     std::process::exit(match command.and_then(|command| run(command, &args)) {
         Ok(code) => code,
         Err(e) => {
@@ -30,6 +34,11 @@ fn main() {
             if is_dev_up && e.exit_code() != lyracore_cli::error::EXIT_USAGE {
                 eprintln!(
                     "lyracore: if this looks like a missing prerequisite, run `lyracore doctor`"
+                );
+            }
+            if is_start_or_import && e.exit_code() == EXIT_FAILURE {
+                eprintln!(
+                    "lyracore: `lyracore triage` prints the facts for a bug report, and a sentence that lets a coding agent find the cause"
                 );
             }
             e.exit_code()
@@ -163,6 +172,9 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
         Command::HelpAll => {
             println!("{}", cmd::USAGE_ALL);
             Ok(EXIT_OK)
+        }
+        Command::Triage => {
+            cmd::triage::run(ProjectLayout::discover(), release.as_ref(), &runner).map(|_| EXIT_OK)
         }
         Command::Doctor => {
             let checks = cmd::doctor::run(&ProjectLayout::discover());

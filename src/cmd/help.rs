@@ -15,6 +15,7 @@ USAGE:
   lyracore dev watch       rebuild and reload Module source in a local Native Host
   lyracore dev status      report the running processes and published Shards
   lyracore dev down        stop the local Realm
+  lyracore triage          print facts for a coding agent or a bug report
 
 Run `lyracore help --all` to see every command.";
 
@@ -34,6 +35,7 @@ USAGE:
                            install a script or data Package
   lyracore status          report the Realm's processes and Shard
   lyracore stop            stop the Realm
+  lyracore triage          print facts for a coding agent or a bug report
 
 Run `lyracore help --all` to see every command.";
 
@@ -55,6 +57,7 @@ macro_rules! commands {
 }
 commands! {
     "version", "version", "Show the Release version and Core commit, or the CLI version and its pinned commit in a Source Checkout. Also accepts --version.";
+    "triage", "triage", "Print facts about this install, the Realm and its newest logs for a coding agent or a bug report, without home folders and network addresses. Changes nothing and sends nothing. Works when the Realm does not start.";
     "doctor", "doctor", "Check prerequisites for dev up.";
     "build", "build [--version VERSION] [--out DIR] [--editor DIR]", "Make a Release for this machine from a Source Checkout: the Native Host, the Module with debug_reducers and the enabled Packages' Rust, the importer, Bun and a private SpacetimeDB CLI. Writes a .tar.gz under target/lyracore-release/ unless --out names another folder. --editor DIR includes a prebuilt Meld binary and its licences.";
     "init", "init FOLDER [--http-port PORT]", "Make a project folder for this Release. HTTP listens on loopback only (default port 3000). Run the Release commands inside it.";
