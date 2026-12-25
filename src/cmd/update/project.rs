@@ -739,6 +739,7 @@ mod tests {
     struct Realm {
         tmp: TempDir,
         stack: FakeStack,
+        http: FakeHttp,
         folder: PathBuf,
     }
 
@@ -760,6 +761,7 @@ mod tests {
             Self {
                 tmp,
                 stack: FakeStack::new(),
+                http: FakeHttp::new(),
                 folder,
             }
         }
@@ -823,7 +825,7 @@ mod tests {
                 &Tools {
                     runner: &runner,
                     inspector: &self.stack.inspector(),
-                    http: &FakeHttp::new(),
+                    http: &self.http,
                     prompt: &TtyPrompt::packages_apply(),
                     machine,
                 },
@@ -869,6 +871,15 @@ mod tests {
                 .count()
         }
 
+        /// How often an update repaired the data.
+        fn repairs(&self) -> usize {
+            self.http
+                .requests()
+                .iter()
+                .filter(|request| request.url.ends_with("/call/debug_repair_after_publish"))
+                .count()
+        }
+
         fn old_starts(&self) -> Vec<String> {
             self.stack
                 .rendered()
@@ -906,6 +917,7 @@ mod tests {
         realm.update("0.1.1", Publish::Works).unwrap();
 
         realm.assert_updated("0.1.1");
+        assert_eq!(realm.repairs(), 1);
         assert_eq!(realm.state().spacetime, None);
         assert_eq!(realm.spawns(), 2);
         assert_eq!(
@@ -955,6 +967,30 @@ mod tests {
 
         realm.update("0.1.2", Publish::Works).unwrap();
         realm.assert_updated("0.1.2");
+    }
+
+    #[test]
+    fn a_failed_repair_is_named_and_the_update_can_be_repeated() {
+        let realm = Realm {
+            http: FakeHttp::refusing("debug_repair_after_publish", "the Shard did not start"),
+            ..Realm::stopped()
+        };
+        for _ in 0..2 {
+            let error = realm
+                .update("0.1.1", Publish::Works)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("debug_repair_after_publish"), "{error}");
+            assert!(error.contains("the Shard did not start"), "{error}");
+            realm.assert_back_at_the_old_release();
+        }
+        let realm = Realm {
+            http: FakeHttp::new(),
+            ..realm
+        };
+        realm.update("0.1.1", Publish::Works).unwrap();
+        realm.assert_updated("0.1.1");
+        assert_eq!(realm.repairs(), 1);
     }
 
     #[test]
@@ -1069,13 +1105,17 @@ mod tests {
     }
 
     #[test]
-    fn an_update_that_died_after_its_copy_goes_forward() {
+    fn an_update_that_died_between_publish_and_repair_goes_forward_and_repairs() {
         let realm = Realm::running(ClientBind::parse_lan(LAN).unwrap());
         realm.update_that_dies("0.1.1");
+        assert_eq!(fs::read_to_string(realm.data()).unwrap(), "new data");
+        assert_eq!(realm.repairs(), 0);
+        assert_eq!(realm.made_by(), "0.1.0");
 
         realm.update("0.1.1", Publish::Works).unwrap();
 
         realm.assert_updated("0.1.1");
+        assert_eq!(realm.repairs(), 1);
         assert_eq!(realm.state().client_host, LAN);
         assert!(realm.state().spacetime.is_some());
     }

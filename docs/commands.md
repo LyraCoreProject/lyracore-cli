@@ -116,8 +116,8 @@ the steps and changes nothing.
    `.lyracore/backups/update/`, and syncs the copy to the disk. On Btrfs and XFS the copy shares its
    blocks with the original and takes almost no space. Elsewhere the check in step 1 asks for the size
    of the data plus 2 GiB.
-4. It starts the Realm with the new Release. That publishes the Module and repairs the data, as every
-   `start` does.
+4. It starts the Realm with the new Release. That publishes the Module and then calls
+   `debug_repair_after_publish`, as every `start` does. If the repair fails, the update fails.
 5. If a world is imported, it applies the enabled Packages and runs `import check`.
 6. It writes the new Release to `project.json`. From here on, the folder belongs to the new Release.
 7. It keeps the copy as `.lyracore/backups/previous/`, which replaces the one from the update before, and
@@ -134,7 +134,8 @@ step 3 to the end of step 7, and other commands refuse to run while it does.
 | --- | --- | --- |
 | Before or in step 2 | The data is untouched | `lyracore start` with the old Release, or `lyracore update` |
 | In step 3 | The data is untouched, with an incomplete copy | The same. The next update deletes the incomplete copy |
-| In step 4 or 5 | Data that the new Release can have changed, and the complete copy | `lyracore update` goes on from step 4. If that fails, it puts the copy back |
+| In step 4, between the publish and the repair | Data of the new Release that is not repaired, and the complete copy | `lyracore update` publishes again and repairs. If that fails, it puts the copy back |
+| Elsewhere in step 4 or 5 | Data that the new Release can have changed, and the complete copy | `lyracore update` goes on from step 4. If that fails, it puts the copy back |
 | In step 6 | The same, and `project.json` names the old or the new Release, never half of one | `lyracore update` goes on from step 4 or step 7 |
 | In step 7 | The updated Realm, with the copy under one of its two names | `lyracore update` finishes the step |
 | While it put the copy back | Each part is in `.lyracore/` or still in the copy | `lyracore update` puts the rest back |
