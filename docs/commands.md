@@ -117,7 +117,7 @@ A checkout's own CLI refuses a project folder, and a Release's CLI refuses a che
 
 `start` runs the Release's Native Host and publishes `share/module.wasm` with the Release's
 `spacetime`; it builds and preflights nothing. Then it claims the operator, runs
-`debug_repair_after_publish`, provisions the Realm and checks that the world listener answers
+`debug_repair_after_publish`, sets the Realm address and checks that the world listener answers
 with an authentication challenge, as `dev up` does. It uses the Operator's token that the Host
 writes at its first start, and never your own `spacetime login`. It prints one line saying the
 Module runs with `debug_reducers`. Like `dev up`, it needs `openssl` to make the Native Host's signing keys.
@@ -1090,8 +1090,8 @@ listeners on ports 3724 and 8085. `--lan` changes only the two game listener add
 owns all three listeners. No Gateway process starts.
 
 Startup runs preflight, publishes one Shard named `lyracore`, claims the Operator, installs its
-GUID range and provisions the Realm address. It checks for an actual WoW world authentication
-challenge before reporting success.
+GUID range and sets the Realm address. It checks for an actual WoW world authentication
+challenge before reporting success. A restart keeps the Realm's name, type and time zone.
 
 The Host answers HTTP a while before the Realm is up. The Module first puts back every Creature of
 an imported world, which takes the Host up to a minute on a cold disk. `start` and `dev up` wait for
@@ -1374,7 +1374,7 @@ The credential reaches a child as an environment variable, never argv, and the n
 `state.json`. Its only on-disk copy is the `0600` file above.
 
 A fresh Module creates configuration and runtime schedules. `dev up` claims the Operator on
-each Shard, repairs schedules, provisions the Realm advertisement on the default World Shard,
+each Shard, repairs schedules, sets the Realm address on the default World Shard,
 and starts the Gateway. It creates no Accounts, Characters, or playable content.
 
 Provision your Account, import your world, and check content before play:
@@ -1402,8 +1402,8 @@ profile floors, and dependency checks pass. A failed import stays unavailable fo
 ```
 
 In an Official Release, use `lyracore start --lan 192.168.1.50`. Both commands bind the logon
-(3724) and world (8085) listeners to the chosen address. The CLI provisions `game_realm` with
-that address. Older Gateways read it from `LYRACORE_REALM_ADDRESS` in `gateway/src/config.rs`.
+(3724) and world (8085) listeners to the chosen address. The CLI sets that address in
+`game_realm`. Older Gateways read it from `LYRACORE_REALM_ADDRESS` in `gateway/src/config.rs`.
 Other devices on this network can reach the Realm. Keep LyraCore 0.1 off the internet.
 
 **SpacetimeDB stays on loopback.** Its default address is `127.0.0.1:3000`. The LAN address must be
