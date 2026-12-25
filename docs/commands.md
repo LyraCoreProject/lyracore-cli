@@ -1673,8 +1673,8 @@ started by a CLI that did not record where its log begins can have an unconfirme
 `account create` makes a new Account and refuses a name that exists. `account password` sets a new
 password and refuses a name that does not exist. The client uppercases names, so `alice` and `ALICE`
 are the same Account. The Module checks the name and writes the row in one transaction, so of two
-`account create` commands at once, only one can succeed. Both commands need a running Realm with a
-Module that has them: after an update, restart the Realm first.
+`account create` commands at once, only one can succeed. Both commands need a running Realm whose
+Module has them. After an update of a Source Checkout, restart the Realm first.
 
 Both read the password from a hidden terminal prompt, or from one bounded stdin line with
 `--password-stdin`. The password never becomes a command-line argument, so `ps` shows only the
