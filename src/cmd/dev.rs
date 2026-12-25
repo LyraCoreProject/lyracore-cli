@@ -798,7 +798,7 @@ impl DevManager {
         let Some(record) = self.state.record(component) else {
             return Ok(());
         };
-        // ps still returns the original identity for an unreaped zombie.
+        // Reap first: where `ps` gives the identity, an ended child still has one.
         let alive = !inspector.reap_exited(record.pid)
             && inspector
                 .identity(record.pid)?
@@ -1187,8 +1187,7 @@ impl DevManager {
                         failure.get_or_insert(Error::ForeignProcess {
                             component: component.as_str(),
                             pid,
-                            expected,
-                            found,
+                            explanation: foreign_process(&self.project, pid, &expected, &found),
                         });
                     }
                 }
@@ -1396,6 +1395,17 @@ fn smoke_command(
         .arg(bind.host())
 }
 
+/// What a PID that is not provably ours can be, and the safe way out of each case.
+fn foreign_process(project: &ProjectLayout, pid: u32, recorded: &str, found: &str) -> String {
+    let stop = project.stop_command();
+    format!(
+        "PID {pid} was recorded as `{recorded}` and is now `{found}`. The same process can show \
+         another start time in another time zone or language, or after a clock correction. If it \
+         is that process, run `kill {pid}`, wait until it ends, then run `{stop}`. If it is \
+         another program, run `{stop} --forget`"
+    )
+}
+
 fn classify(
     project: &ProjectLayout,
     recorded: Option<(&ProcessRecord, RecordedProcess)>,
@@ -1410,15 +1420,9 @@ fn classify(
             project.stop_command(),
             project.start_command()
         )),
-        Some((record, RecordedProcess::Foreign(found))) => ComponentStatus::Unhealthy(format!(
-            "PID {} was recorded as `{}` and is now `{found}`. If only the time zone or the \
-             language differs, run `{}` in the terminal that started the Realm. If it is another \
-             program, run `{} --forget`",
-            record.pid,
-            record.identity,
-            project.stop_command(),
-            project.stop_command()
-        )),
+        Some((record, RecordedProcess::Foreign(found))) => ComponentStatus::Unhealthy(
+            foreign_process(project, record.pid, &record.identity, &found),
+        ),
         Some((_, RecordedProcess::Ours)) if port_serving => ComponentStatus::Healthy,
         Some((_, RecordedProcess::Ours)) => ComponentStatus::Starting,
     }
@@ -1541,6 +1545,16 @@ mod tests {
             .down(&stack.runner(), &stack.inspector(), false)
             .unwrap_err();
         assert!(matches!(error, Error::ForeignProcess { pid: 42, .. }));
+        let error = error.to_string();
+        for expected in [
+            "`ours`",
+            "`somebody-elses-vim`",
+            "time zone",
+            "`kill 42`",
+            "--forget",
+        ] {
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
         assert!(
             stack.terminated().is_empty(),
             "a foreign PID must never be signalled"
@@ -1597,8 +1611,11 @@ mod tests {
             .spawn_logged(&command, &dev.project.log_file(component))
             .unwrap()
             .id();
-        // Keep the child unreaped until wait_for_port sees it, even if it already exited.
-        let identity = RealProcessInspector.identity(pid).unwrap().unwrap();
+        // The child can end before this reads it, so a missing identity is as good as any.
+        let identity = RealProcessInspector
+            .identity(pid)
+            .unwrap()
+            .unwrap_or_else(|| "ended".into());
         dev.state.spacetime = Some(ProcessRecord { pid, identity });
         let error = dev
             .wait_for_port(component, &RealProcessInspector)
@@ -1606,7 +1623,10 @@ mod tests {
             .to_string();
         assert!(error.contains("exited during startup"), "{error}");
         assert!(error.contains("failed to bind HTTP"), "{error}");
-        assert!(RealProcessInspector.identity(pid).unwrap().is_none());
+        assert!(
+            !RealProcessInspector.reap_exited(pid),
+            "the wait must have reaped it"
+        );
     }
 
     #[test]
