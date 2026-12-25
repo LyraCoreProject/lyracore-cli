@@ -224,9 +224,11 @@ fn logged_native_stop(log: &Path, start: u64) -> std::io::Result<bool> {
     Ok(false)
 }
 
-/// The space that the Host asked for in its last low disk warning. It repeats a warning each hour.
-fn needed_mib(log: &Path) -> Option<u64> {
-    let log = BufReader::new(fs::File::open(log).ok()?);
+/// The space that the Host asked for in its last low disk warning since `start`. It repeats a warning
+/// each hour.
+fn needed_mib(log: &Path, start: u64) -> Option<u64> {
+    let mut log = BufReader::new(fs::File::open(log).ok()?);
+    log.seek(SeekFrom::Start(start)).ok()?;
     let mut needed = None;
     for line in log.split(b'\n') {
         let line = line.ok()?;
@@ -633,9 +635,14 @@ impl DevManager {
             ProjectLayout::DATABASE,
             self.database_health(runner, &host, ProjectLayout::DATABASE, None)
         );
+        let data_dir = self.project.state_dir.join("native-data");
         if let Some(warning) = low_disk_warning(
-            needed_mib(&self.project.log_file(Component::Spacetime)),
-            free_mib(&self.project.state_dir.join("native-data")),
+            needed_mib(
+                &self.project.log_file(Component::Spacetime),
+                self.state.native_log_start.unwrap_or(0),
+            ),
+            // The Host measures the volume of `replicas`, which it makes at its first start.
+            free_mib(&data_dir.join("replicas")).or_else(|| free_mib(&data_dir)),
         ) {
             println!("{warning}");
         }
@@ -680,10 +687,10 @@ mod tests {
     fn the_last_low_disk_warning_counts_while_the_space_is_still_low() {
         let tmp = TempDir::new().unwrap();
         let log = tmp.path().join("spacetime.log");
-        assert_eq!(needed_mib(&log), None);
+        assert_eq!(needed_mib(&log, 0), None);
         let mut lines = b"INFO started\n\xff\n".to_vec();
         fs::write(&log, &lines).unwrap();
-        assert_eq!(needed_mib(&log), None);
+        assert_eq!(needed_mib(&log, 0), None);
         for needed in [6000, 6250] {
             lines.extend_from_slice(
                 format!(
@@ -695,7 +702,9 @@ mod tests {
         }
         lines.extend_from_slice(b"INFO Captured snapshot\n");
         fs::write(&log, &lines).unwrap();
-        assert_eq!(needed_mib(&log), Some(6250));
+        assert_eq!(needed_mib(&log, 0), Some(6250));
+        // A Source Checkout keeps the runs before this one in the same log.
+        assert_eq!(needed_mib(&log, lines.len() as u64), None);
 
         let warning = low_disk_warning(Some(6250), Some(5000)).unwrap();
         assert!(
