@@ -3889,7 +3889,7 @@ pub(crate) mod tests {
         );
         let calls = rendered(&stack);
         assert!(calls.contains(&format!(
-            "python3 {} --output {}",
+            "python3 {} --output {} --locked",
             release
                 .importer_scripts_dir()
                 .join("pull-vmangos.py")
