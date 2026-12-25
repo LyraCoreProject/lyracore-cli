@@ -54,6 +54,11 @@ impl ProjectRecord {
         self.release == release.manifest.version && self.core_commit == release.manifest.core_commit
     }
 
+    /// Leaves out the port, which an Operator can edit at any time.
+    pub(crate) fn same_release(&self, other: &Self) -> bool {
+        self.release == other.release && self.core_commit == other.core_commit
+    }
+
     pub(crate) fn fit(&self, release: &Release) -> Fit {
         if self.names(release) {
             return Fit::Runs;

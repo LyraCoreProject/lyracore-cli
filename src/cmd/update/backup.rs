@@ -3,7 +3,7 @@
 
 use crate::project::{create_private_dir, ProjectLayout};
 use crate::{Error, Result};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::MetadataExt;
@@ -12,8 +12,7 @@ use std::path::{Path, PathBuf};
 pub(super) const DATA: &str = "native-data";
 const RECORD: &str = "project.json";
 
-/// The parts of `.lyracore/` that nothing can make again. The data comes first: a restore moves it
-/// first, and `restore_begun` reads that.
+/// The parts of `.lyracore/` that nothing can make again.
 const PARTS: [&str; 3] = [DATA, "native-jwt", "native-owner-token"];
 
 /// Maps a file with several names to its first copy. Snapshots share their unchanged objects.
@@ -55,30 +54,32 @@ impl Backup {
         self.dir().join("previous")
     }
 
-    /// Where a restore puts what the update left, until the restore is complete.
+    /// Where a restore puts what the update left. It exists only from the first step of a restore.
     fn set_aside(&self) -> PathBuf {
         self.copy().join("failed")
     }
 
-    /// What failed updates left, the oldest first. Players can have been in it, so only the Operator
-    /// deletes it.
-    pub(super) fn failed(&self) -> Result<Vec<PathBuf>> {
-        let mut found = Vec::new();
-        for number in 1.. {
-            let path = self.failed_dir(number);
-            if !exists(&path)? {
-                break;
-            }
-            found.push(path);
-        }
-        Ok(found)
+    /// Becomes `set_aside`, so that a restore on a full disk need not make a folder.
+    fn spare(&self) -> PathBuf {
+        self.copy().join("restore")
     }
 
-    fn failed_dir(&self, number: usize) -> PathBuf {
-        self.dir().join(match number {
-            1 => "failed".to_owned(),
-            _ => format!("failed-{number}"),
-        })
+    /// What failed updates left, by number. Only the Operator deletes it.
+    pub(super) fn failed(&self) -> Result<BTreeMap<u64, PathBuf>> {
+        let mut found = BTreeMap::new();
+        for entry in if_present(fs::read_dir(self.dir()))?.into_iter().flatten() {
+            let entry = entry?;
+            let name = entry.file_name();
+            let number = match name.to_str().and_then(|name| name.strip_prefix("failed")) {
+                Some("") => Some(1),
+                Some(rest) => rest.strip_prefix('-').and_then(|n| n.parse().ok()),
+                None => None,
+            };
+            if let Some(number) = number {
+                found.insert(number, entry.path());
+            }
+        }
+        Ok(found)
     }
 
     pub(super) fn has_data(&self) -> Result<bool> {
@@ -168,8 +169,7 @@ impl Backup {
         self.discard()?;
         let copy = self.copy();
         create_private_dir(&copy)?;
-        // A restore on a full disk must not need to make it.
-        create_private_dir(&self.set_aside())?;
+        create_private_dir(&self.spare())?;
         let mut copied = Vec::new();
         let mut links = Links::new();
         for part in PARTS {
@@ -191,20 +191,19 @@ impl Backup {
         remove(&self.copy())
     }
 
-    /// Whether a restore moved a part already. Until then, the copy is complete.
-    pub(super) fn restore_begun(&self, copied: &[String]) -> Result<bool> {
-        for part in copied {
-            if !exists(&self.copy().join(part))? || !exists(&self.state_dir.join(part))? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    /// Whether a restore began. Until then, the copy is complete.
+    pub(super) fn restore_begun(&self) -> Result<bool> {
+        exists(&self.set_aside())
     }
 
     /// Puts the copy back with renames, so it needs no disk space, and returns where the data that the
     /// update left is. After an interruption, a second call does the rest.
     pub(super) fn put_back(&self, copied: &[String]) -> Result<Option<PathBuf>> {
         let set_aside = self.set_aside();
+        if !self.restore_begun()? {
+            fs::rename(self.spare(), &set_aside)?;
+            sync_dir(&self.copy())?;
+        }
         for part in PARTS {
             let live = self.state_dir.join(part);
             let saved = self.copy().join(part);
@@ -222,7 +221,6 @@ impl Backup {
                         self.state_dir.display()
                     )));
                 }
-                create_private_dir(&set_aside)?;
                 fs::rename(&live, &aside)?;
                 sync_dir(&set_aside)?;
             }
@@ -232,24 +230,39 @@ impl Backup {
             sync_dir(&self.state_dir)?;
         }
         // The record is last, so the folder names the old Release only when its data is complete.
+        self.put_record_back()?;
+        let mut left = None;
+        if exists(&set_aside.join(DATA))? {
+            let number = self
+                .failed()?
+                .pop_last()
+                .map_or(1, |(number, _)| number + 1);
+            let path = self.dir().join(match number {
+                1 => "failed".to_owned(),
+                _ => format!("failed-{number}"),
+            });
+            fs::rename(&set_aside, &path)?;
+            sync_dir(&self.dir())?;
+            left = Some(path);
+        }
+        self.discard()?;
+        Ok(left)
+    }
+
+    /// Makes the folder name the old Release again.
+    pub(super) fn put_record_back(&self) -> Result<()> {
         let record = self.copy().join(RECORD);
         if exists(&record)? {
             fs::rename(record, self.state_dir.join(RECORD))?;
             sync_dir(&self.state_dir)?;
         }
-        if exists(&set_aside.join(DATA))? {
-            fs::rename(&set_aside, self.failed_dir(self.failed()?.len() + 1))?;
-            sync_dir(&self.dir())?;
-        }
-        self.discard()?;
-        Ok(self.failed()?.pop())
+        Ok(())
     }
 
     /// Keeps the copy of a successful update as the one backup.
     pub(super) fn keep(&self) -> Result<()> {
         if exists(&self.copy())? {
-            // Fails if it holds anything, and then the backup keeps it.
-            let _ = fs::remove_dir(self.set_aside());
+            remove(&self.spare())?;
             remove(&self.previous())?;
             fs::rename(self.copy(), self.previous())?;
             sync_dir(&self.dir())?;
@@ -478,7 +491,7 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
             let shared = fs::metadata(copy.join("native-data/snapshots/a")).unwrap();
             assert_eq!(shared.nlink(), 2);
-            assert!(!backup.restore_begun(&copied).unwrap());
+            assert!(!backup.restore_begun().unwrap());
         }
     }
 
@@ -491,9 +504,10 @@ mod tests {
         fs::write(tmp.path().join("native-data/log"), "new log").unwrap();
         fs::create_dir(tmp.path().join("native-jwt")).unwrap();
         fs::write(tmp.path().join("project.json"), "paused").unwrap();
-        // An earlier failed update.
-        fs::create_dir_all(backup.failed_dir(1).join(DATA)).unwrap();
-        fs::write(backup.failed_dir(1).join("native-data/log"), "older log").unwrap();
+        // The Operator deleted `failed` and kept the next one.
+        let older = backup.dir().join("failed-2");
+        fs::create_dir_all(older.join(DATA)).unwrap();
+        fs::write(older.join("native-data/log"), "older log").unwrap();
 
         let left = backup.put_back(&copied).unwrap().unwrap();
 
@@ -501,16 +515,15 @@ mod tests {
         assert_eq!(read(tmp.path().join("native-owner-token")), "token");
         assert_eq!(read(tmp.path().join("project.json")), "{}");
         assert!(!tmp.path().join("native-jwt").exists());
-        assert_eq!(left, backup.failed_dir(2));
+        assert_eq!(left, backup.dir().join("failed-3"));
         assert_eq!(read(left.join("native-data/log")), "new log");
         assert!(left.join("native-jwt").is_dir());
+        assert_eq!(read(older.join("native-data/log")), "older log");
         assert_eq!(
-            read(backup.failed_dir(1).join("native-data/log")),
-            "older log"
+            backup.failed().unwrap().into_values().collect::<Vec<_>>(),
+            [older, left]
         );
         assert!(!backup.copy().exists());
-        // The step after the last rename can be interrupted too.
-        assert_eq!(backup.put_back(&copied).unwrap(), Some(left));
     }
 
     #[test]
@@ -523,24 +536,23 @@ mod tests {
             let copied = backup.make(false).unwrap();
             fs::write(tmp.path().join("native-data/log"), "new log").unwrap();
             fs::write(tmp.path().join("native-owner-token"), "new token").unwrap();
-            let mut steps = Vec::new();
+            let mut steps = vec![(backup.spare(), backup.set_aside())];
             for part in ["native-data", "native-owner-token"] {
                 steps.push((tmp.path().join(part), backup.set_aside().join(part)));
                 steps.push((backup.copy().join(part), tmp.path().join(part)));
             }
             steps.push((backup.copy().join(RECORD), tmp.path().join(RECORD)));
-            steps.push((backup.set_aside(), backup.failed_dir(1)));
             for (from, to) in steps.iter().take(done) {
                 fs::rename(from, to).unwrap();
             }
-            assert!(backup.restore_begun(&copied).unwrap(), "after {done}");
+            assert!(backup.restore_begun().unwrap(), "after {done}");
 
             let left = backup.put_back(&copied).unwrap().unwrap();
 
             assert_eq!(read(tmp.path().join("native-data/log")), "old log");
             assert_eq!(read(tmp.path().join("native-owner-token")), "token");
             assert_eq!(read(tmp.path().join(RECORD)), "{}");
-            assert_eq!(left, backup.failed_dir(1));
+            assert_eq!(left, backup.dir().join("failed"));
             assert_eq!(read(left.join("native-data/log")), "new log");
             assert_eq!(read(left.join("native-owner-token")), "new token");
             assert!(!backup.copy().exists());
@@ -552,6 +564,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let backup = backup(&tmp);
         let copied = backup.make(false).unwrap();
+        fs::rename(backup.spare(), backup.set_aside()).unwrap();
         fs::rename(
             tmp.path().join("native-data"),
             backup.set_aside().join("native-data"),
@@ -572,15 +585,15 @@ mod tests {
         let backup = backup(&tmp);
         for text in ["first", "second"] {
             fs::write(tmp.path().join("native-data/log"), text).unwrap();
-            fs::create_dir_all(backup.failed_dir(1)).unwrap();
+            fs::create_dir_all(backup.dir().join("failed")).unwrap();
             backup.make(false).unwrap();
             // The second call is the one after an interruption.
             backup.keep().unwrap();
             backup.keep().unwrap();
             assert_eq!(read(backup.previous().join("native-data/log")), text);
             assert!(!backup.copy().exists());
-            assert!(!backup.previous().join("failed").exists());
-            assert!(backup.failed_dir(1).exists());
+            assert!(!backup.previous().join("restore").exists());
+            assert!(backup.dir().join("failed").exists());
         }
     }
 
@@ -640,6 +653,7 @@ mod tests {
         backup.make(false).unwrap();
         backup.require_spare_copy().unwrap();
         let live = tmp.path().join(DATA);
+        fs::rename(backup.spare(), backup.set_aside()).unwrap();
         fs::rename(&live, backup.set_aside().join(DATA)).unwrap();
         assert!(backup.require_spare_copy().is_err());
         fs::rename(backup.copy().join(DATA), &live).unwrap();
