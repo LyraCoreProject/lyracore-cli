@@ -122,7 +122,7 @@ with an authentication challenge, as `dev up` does. It uses the Operator's token
 writes at its first start, and never your own `spacetime login`. It prints one line saying the
 Module runs with `debug_reducers`. Like `dev up`, it needs `openssl` to make the Native Host's signing keys.
 
-`account create`, `character gm`, `sql`, `config` and the `import` and `packages` commands work in a
+`account create`, `account password`, `character gm`, `sql`, `config` and the `import` and `packages` commands work in a
 project folder too. Every other command needs a Source Checkout, and `dev …` names its
 project-folder equivalent.
 
@@ -162,6 +162,7 @@ lyracore dev check
 lyracore dev smoke ACCOUNT CHARACTER [--password-stdin]
 lyracore dev down [--forget]
 lyracore account create USER [--password-stdin]
+lyracore account password USER [--password-stdin]
 lyracore character gm NAME true|false
 lyracore sql QUERY
 lyracore editor
@@ -1670,10 +1671,16 @@ started by a CLI that did not record where its log begins can have an unconfirme
 
 ## Passwords
 
-`account create` reads the password from a hidden terminal prompt, or from one bounded stdin line
-with `--password-stdin`. It is handed to `gateway provision USER --password-stdin` over the child's
-stdin and never becomes a command-line argument, so `ps` shows only the username. It is held in a
-zeroized buffer, and is absent from rendered commands, logs, error messages, and `state.json`.
+`account create` makes a new Account and refuses a name that exists. `account password` sets a new
+password and refuses a name that does not exist. The client uppercases names, so `alice` and `ALICE`
+are the same Account. The Module checks the name and writes the row in one transaction, so of two
+`account create` commands at once, only one can succeed. Both commands need a running Realm whose
+Module has them. After an update of a Source Checkout, restart the Realm first.
+
+Both read the password from a hidden terminal prompt, or from one bounded stdin line with
+`--password-stdin`. The password never becomes a command-line argument, so `ps` shows only the
+username. It is held in a zeroized buffer, and is absent from rendered commands, logs, error
+messages, and `state.json`. Only the SRP salt and verifier go to the Realm.
 
 ```bash
 printf 'hunter2' | ./lyracore account create ALICE --password-stdin

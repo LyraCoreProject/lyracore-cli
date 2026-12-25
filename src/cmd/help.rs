@@ -72,7 +72,8 @@ commands! {
     "dev check", "dev check", "Alias for import check using the recorded development topology.";
     "dev smoke", "dev smoke ACCOUNT CHARACTER [--password-stdin]", "Check content, then exercise login/world entry through the pinned Headless Client. Passwords use a hidden prompt or one stdin line.";
     "dev down", "dev down [--forget]", "Stop only processes this CLI owns. --forget drops their records without signalling them.";
-    "account create", "account create USER [--password-stdin]", "Provision an Account using a hidden password prompt or one stdin line; never a password argument.";
+    "account create", "account create USER [--password-stdin]", "Create an Account using a hidden password prompt or one stdin line; never a password argument. Refuses a name that exists.";
+    "account password", "account password USER [--password-stdin]", "Set a new password for an Account that exists, read the same way.";
     "character gm", "character gm NAME true|false", "Grant or revoke GM commands on the world shard holding the Character.";
     "sql", "sql QUERY", "Run SQL on the local Realm's database as its publisher. Reads private tables and changes rows in the live database.";
     "editor", "editor", "Run the Meld World Editor against the local Native Host. An Official Release ships Meld. A Custom Release can include it with build --editor. A Source Checkout builds the pinned Meld commit on first use with git, make, Go and Bun. Linux source builds also need a C compiler, pkg-config, GTK 3 and WebKitGTK 4.1 development files.";
