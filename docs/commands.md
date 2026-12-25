@@ -101,7 +101,7 @@ arguments. So a new Release changes nothing for a folder until [`lyracore
 update`](#update-a-project-folder) runs there, and `lyracore --version` in a folder says which Release
 runs it. `init` and `help` always run in the Release that the link names, and `update` starts there. If the folder's
 Release is not installed, only `update`, `stop`, `status` and `logs` run there, and every other command
-says what to do.
+says what to do. An earlier Release refuses the commands and options that came after it.
 
 #### Update a project folder
 
@@ -143,7 +143,9 @@ rest. With `--check`, a Release that is not installed is named and not downloade
    XFS the copy shares its blocks with the original and takes almost no space. Elsewhere the check in
    step 1 asks for the size of the data plus 2 GiB.
 4. It starts the Realm with the new Release. That publishes the Module and then calls
-   `debug_repair_after_publish`, as every `start` does. If the repair fails, the update fails.
+   `debug_repair_after_publish`, as every `start` does. If the repair fails, the update fails. The Host
+   gets the environment of the update, not of your service. If you set variables for the Host, such as
+   `LYRACORE_MODULE_LOG_DAYS`, set them for the update too.
 5. If a world is imported, it applies the enabled Packages and runs `import check`.
 6. It writes the new Release to `project.json`. From here on, the folder belongs to the new Release.
 7. It keeps the copy as `.lyracore/backups/previous/`, which replaces the one from the update before, and
@@ -1747,8 +1749,10 @@ Neither depends on the time zone or language of the terminal.
 `stop` and `dev down` compare that identity before signalling anything, and never signal another
 process. On Linux, a mismatch proves that the recorded process ended, for example in a reboot. The
 commands then treat it as gone, and `start` clears the record. Elsewhere, and for a record that CLI
-0.1.0 made in another time zone or language, a mismatch is a **refusal**: `--forget` drops the
-record without signalling. Do not use it while the recorded process can still be the Host.
+0.1.0 made, a mismatch is a **refusal**. The same process can show another start time in another time
+zone or language, or after a clock correction. The message shows both texts. If it is still the Host,
+stop it with `kill PID`, wait until it ends, and run `stop` again. The Host saves on that signal. If it
+is another program, `--forget` drops the record without signalling.
 
 When the Native Host is already gone, `stop` and native `dev down` report that the Realm
 already stopped cleanly and return 0 if the latest run logged a planned stop and the Host
