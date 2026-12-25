@@ -168,14 +168,33 @@ fn prepare_release_host_logs(data_dir: &Path, log: &Path) -> Result<()> {
         Err(error) => return Err(error.into()),
     }
 
-    match fs::rename(log, log.with_extension("log.1")) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(Error::Process(format!(
-            "could not keep the previous Host log {}: {error}",
-            log.display()
-        ))),
+    if !log.exists() {
+        return Ok(());
     }
+    for number in (1..=KEPT_CONSOLE_LOGS).rev() {
+        let from = match number {
+            1 => log.to_path_buf(),
+            _ => previous_log(log, number - 1),
+        };
+        match fs::rename(&from, previous_log(log, number)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(Error::Process(format!(
+                    "could not keep the previous Host log {}: {error}",
+                    from.display()
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Enough for each start that a service tries after a crash, so that the first crash stays.
+const KEPT_CONSOLE_LOGS: u32 = 5;
+
+fn previous_log(log: &Path, number: u32) -> PathBuf {
+    log.with_extension(format!("log.{number}"))
 }
 
 /// `prepare-host.py`: patch the pinned SpacetimeDB checkout and, with `build`, build the Host.
@@ -225,6 +244,13 @@ fn logged_native_stop(log: &Path, start: u64) -> std::io::Result<bool> {
 }
 
 impl DevManager {
+    pub(super) fn stop_was_logged(&self) -> bool {
+        let log = self.project.log_file(Component::Spacetime);
+        self.state
+            .native_log_start
+            .is_some_and(|start| logged_native_stop(&log, start).unwrap_or(false))
+    }
+
     pub(super) fn previous_native_stop(&self) -> Result<()> {
         let log = self.project.log_file(Component::Spacetime);
         match self
@@ -237,14 +263,7 @@ impl DevManager {
                 "the Native Host is gone and did not confirm that it saved every Character. See {}",
                 log.display()
             ))),
-            Ok(false)
-                if self
-                    .state
-                    .native_log_start
-                    .is_some_and(|start| logged_native_stop(&log, start).unwrap_or(false)) =>
-            {
-                Ok(())
-            }
+            Ok(false) if self.stop_was_logged() => Ok(()),
             _ => Err(Error::Process(format!(
                 "the Native Host is gone without a record of a clean stop. See {}",
                 log.display()
@@ -1165,7 +1184,7 @@ mod tests {
     }
 
     #[test]
-    fn release_start_uses_info_and_keeps_one_previous_host_log() {
+    fn release_start_uses_info_and_keeps_the_previous_host_logs() {
         let tmp = TempDir::new().unwrap();
         let project = release_project(&tmp);
         project.ensure_dirs().unwrap();
@@ -1173,6 +1192,7 @@ mod tests {
         let previous = log.with_extension("log.1");
         fs::write(&log, "previous run").unwrap();
         fs::write(&previous, "older run").unwrap();
+        fs::write(previous_log(&log, 5), "oldest run").unwrap();
         let config = project.state_dir.join("native-data/config.toml");
         let mut dev = DevManager::new(project).unwrap();
         let stack = FakeStack::new();
@@ -1190,6 +1210,12 @@ mod tests {
         start();
         assert_eq!(fs::read_to_string(config).unwrap(), INFO_LOGS);
         assert_eq!(fs::read_to_string(&previous).unwrap(), "previous run");
+        assert_eq!(
+            fs::read_to_string(previous_log(&log, 2)).unwrap(),
+            "older run"
+        );
+        assert!(!previous_log(&log, 5).exists());
+        assert!(!previous_log(&log, 6).exists());
         assert!(!log.exists());
         let calls = stack.calls();
         let host = calls
@@ -1392,6 +1418,79 @@ mod tests {
         dev.wait_for_end(host()).unwrap();
         fs::write(dev.project.state_dir.join("native-data/unsaved"), "").unwrap();
         dev.wait_for_end(host()).unwrap_err();
+    }
+
+    /// Another command stops the Host during the first request of the start.
+    struct StoppedMeanwhile(PathBuf);
+
+    impl HttpClient for StoppedMeanwhile {
+        fn post_json(&self, _: &str, _: Option<&str>, _: &str) -> Result<String> {
+            fs::write(&self.0, PLANNED_STOP)?;
+            Err(Error::Http("connection refused".into()))
+        }
+
+        fn publish_module(&self, _: &str, _: &str, _: &[u8]) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_foreground_start_succeeds_if_another_command_stopped_the_realm() {
+        let tmp = TempDir::new().unwrap();
+        let mut dev = DevManager::new(release_project(&tmp)).unwrap();
+        let stack = FakeStack::new();
+        let http = StoppedMeanwhile(dev.project.log_file(Component::Spacetime));
+        let mut start = || {
+            dev.run_in_foreground(
+                &stack.runner(),
+                &stack.inspector(),
+                &http,
+                ClientBind::Loopback,
+            )
+        };
+        start().unwrap();
+        fs::write(http.0.parent().unwrap().join("../native-data/unsaved"), "").unwrap();
+        start().unwrap_err();
+
+        fs::remove_file(dev.project.state_dir.join("native-data/unsaved")).unwrap();
+        let error = dev
+            .up(
+                &stack.runner(),
+                &stack.inspector(),
+                &http,
+                ClientBind::Loopback,
+                Topology::Single,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("another command stopped it"), "{error}");
+        assert!(dev.state.spacetime.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn readiness_reaches_a_socket_with_a_path_and_an_abstract_one() {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixDatagram};
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("notify");
+        let name = format!("lyracore-notify-{}", std::process::id());
+        let abstract_address = SocketAddr::from_abstract_name(&name).unwrap();
+        for (receiver, socket) in [
+            (UnixDatagram::bind(&path).unwrap(), path.into_os_string()),
+            (
+                UnixDatagram::bind_addr(&abstract_address).unwrap(),
+                format!("@{name}").into(),
+            ),
+        ] {
+            receiver
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            notify(&socket).unwrap();
+            let mut message = [0; 16];
+            let length = receiver.recv(&mut message).unwrap();
+            assert_eq!(&message[..length], b"READY=1");
+        }
     }
 
     #[test]
