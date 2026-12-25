@@ -3,6 +3,7 @@
 //! which first retains HEAD on a recovery branch. Restarting the realm remains a separate action.
 
 mod backup;
+pub mod download;
 pub mod project;
 
 use crate::proc::{CommandSpec, ProcessRunner};
@@ -16,25 +17,58 @@ const RELEASE_API: &str = "https://api.github.com/repos/LyraCoreProject/LyraCore
 #[derive(serde::Deserialize)]
 struct PublishedRelease {
     tag_name: String,
+    #[serde(default)]
+    prerelease: bool,
+}
+
+/// Returns the body and the HTTP status.
+fn ask_github(runner: &dyn ProcessRunner, suffix: &str) -> Result<(String, String)> {
+    let response = runner.run_and_wait(
+        &CommandSpec::new("curl")
+            .arg("-q")
+            .arg("-sSL")
+            .arg("--max-time")
+            .arg("30")
+            .arg("--write-out")
+            .arg("\n%{http_code}")
+            .arg(format!("{RELEASE_API}{suffix}")),
+    )?;
+    let (body, status) = response
+        .rsplit_once('\n')
+        .ok_or_else(|| Error::Process("GitHub did not return a Release response.".into()))?;
+    Ok((body.to_owned(), status.to_owned()))
+}
+
+fn published_releases(runner: &dyn ProcessRunner) -> Result<Vec<PublishedRelease>> {
+    const PAGE: usize = 100;
+    let mut releases = Vec::new();
+    for page in 1.. {
+        let (body, status) = ask_github(runner, &format!("?per_page={PAGE}&page={page}"))?;
+        if status != "200" {
+            return Err(Error::Process(format!(
+                "GitHub could not list LyraCore Releases (HTTP {status}). It limits anonymous \
+                 requests. To skip the list, run `lyracore update --version VERSION`."
+            )));
+        }
+        let more: Vec<PublishedRelease> = serde_json::from_str(&body)?;
+        let last = more.len() < PAGE;
+        releases.extend(more);
+        if last {
+            break;
+        }
+    }
+    Ok(releases)
+}
+
+/// Whether a version can be part of a URL and a path.
+fn is_release_version(version: &str) -> bool {
+    version.starts_with(|c: char| c.is_ascii_digit())
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
 }
 
 fn latest_release(runner: &dyn ProcessRunner, prerelease: bool) -> Result<String> {
-    let get = |suffix: &str| -> Result<(String, String)> {
-        let response = runner.run_and_wait(
-            &CommandSpec::new("curl")
-                .arg("-q")
-                .arg("-sSL")
-                .arg("--max-time")
-                .arg("30")
-                .arg("--write-out")
-                .arg("\n%{http_code}")
-                .arg(format!("{RELEASE_API}{suffix}")),
-        )?;
-        let (body, status) = response
-            .rsplit_once('\n')
-            .ok_or_else(|| Error::Process("GitHub did not return a Release response.".into()))?;
-        Ok((body.to_owned(), status.to_owned()))
-    };
     let failed = |status| {
         Error::Process(format!(
             "GitHub could not list LyraCore Releases (HTTP {status})."
@@ -43,7 +77,7 @@ fn latest_release(runner: &dyn ProcessRunner, prerelease: bool) -> Result<String
     let tag = if prerelease {
         None
     } else {
-        let (body, status) = get("/latest")?;
+        let (body, status) = ask_github(runner, "/latest")?;
         match status.as_str() {
             "200" => Some(serde_json::from_str::<PublishedRelease>(&body)?.tag_name),
             "404" => None,
@@ -53,7 +87,7 @@ fn latest_release(runner: &dyn ProcessRunner, prerelease: bool) -> Result<String
     let tag = match tag {
         Some(tag) => tag,
         None => {
-            let (body, status) = get("?per_page=1")?;
+            let (body, status) = ask_github(runner, "?per_page=1")?;
             if status != "200" {
                 return Err(failed(status));
             }
@@ -66,12 +100,7 @@ fn latest_release(runner: &dyn ProcessRunner, prerelease: bool) -> Result<String
                 })?
         }
     };
-    if !tag.strip_prefix('v').is_some_and(|version| {
-        version.starts_with(|c: char| c.is_ascii_digit())
-            && version
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
-    }) {
+    if !tag.strip_prefix('v').is_some_and(is_release_version) {
         return Err(Error::Process(format!(
             "GitHub returned an invalid LyraCore Release tag {tag:?}."
         )));
