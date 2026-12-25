@@ -247,7 +247,7 @@ stays. To use that copy in another project folder, set `LYRACORE_VMANGOS_SQLITE`
 
 `--latest` takes the SQLite archive of the current vmangos `db_latest` release and verifies it against
 GitHub's SHA-256 digest. That snapshot is not tested with this version. `--pinned` selected the locked
-snapshot in 0.1.0. It is still accepted and changes nothing.
+snapshot in 0.1.0. It is still accepted and changes nothing. The two options together are refused.
 
 Package spell reimports and the Datascript Base Snapshot read the last successful fetch
 from `.import/vmangos/current.json`. Run `import` before those commands if no

@@ -995,6 +995,7 @@ fn parse_dev_up(args: &[&str]) -> Result<Command> {
 
 fn parse_import_world(args: &[&str]) -> Result<Command> {
     let mut options = ImportOptions::default();
+    let mut pinned = false;
     let mut rest = args;
     while let Some((head, tail)) = rest.split_first() {
         match *head {
@@ -1007,7 +1008,10 @@ fn parse_import_world(args: &[&str]) -> Result<Command> {
                 rest = tail;
             }
             // Commands written for 0.1.0 can carry this flag. The locked snapshot is now the default.
-            "--pinned" => rest = tail,
+            "--pinned" => {
+                pinned = true;
+                rest = tail;
+            }
             "--world-profile" => match tail.split_first() {
                 Some((&name, after))
                     if options.world_profile.is_none()
@@ -1065,6 +1069,13 @@ fn parse_import_world(args: &[&str]) -> Result<Command> {
                 )))
             }
         }
+    }
+    if pinned && options.latest {
+        return Err(Error::Usage(
+            "`import` takes --pinned or --latest, not both. --pinned selects the tested snapshot, \
+             which is the default. --latest selects the newest one"
+                .to_string(),
+        ));
     }
     Ok(Command::ImportWorld(options))
 }
@@ -1540,6 +1551,9 @@ mod tests {
         );
         assert!(parse("import --world-profile instances").is_err());
         assert_eq!(parse("import --pinned").unwrap(), parse("import").unwrap());
+        for both in ["import --pinned --latest", "import world --latest --pinned"] {
+            assert!(matches!(parse(both), Err(Error::Usage(_))), "{both}");
+        }
         assert_eq!(
             parse("import --latest").unwrap(),
             Command::ImportWorld(ImportOptions {
