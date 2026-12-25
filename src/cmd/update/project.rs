@@ -2,7 +2,7 @@
 //! docs/commands.md#update-a-project-folder has the order and what each interruption leaves.
 
 use super::backup::{self, Backup};
-use crate::cmd::dev::{stop_action, DevManager, StopAction};
+use crate::cmd::dev::{foreign_process, stop_action, DevManager, StopAction};
 use crate::cmd::import::{self, Prompt};
 use crate::cmd::init::{refusal, Fit, ProjectRecord};
 use crate::cmd::packages::{self, apply::ApplyOptions, PackageState};
@@ -679,8 +679,7 @@ impl Update<'_> {
             } => Err(Error::ForeignProcess {
                 component: Component::Spacetime.as_str(),
                 pid,
-                expected,
-                found,
+                explanation: foreign_process(self.project, pid, &expected, &found),
             }),
         }
     }
@@ -1534,6 +1533,25 @@ mod tests {
         realm.assert_updated("0.1.1");
         assert_eq!(realm.stack.terminated(), [pid]);
         assert_ne!(realm.state().spacetime.unwrap().pid, pid);
+    }
+
+    #[test]
+    fn a_host_that_is_not_provably_ours_is_refused_with_the_way_out() {
+        let realm = Realm::running(ClientBind::Loopback);
+        let mut state = realm.state();
+        let host = state.spacetime.as_mut().unwrap();
+        let kill = format!("`kill {}`", host.pid);
+        host.identity = "Thu Aug 7 10:23:45 2026 spacetimedb-sta".into();
+        state.save(&realm.state_dir().join("state.json")).unwrap();
+
+        let error = realm.update("0.1.1", Publish::Works).unwrap_err();
+
+        let error = error.to_string();
+        for expected in ["time zone", &kill, "`lyracore stop`"] {
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+        assert!(realm.stack.terminated().is_empty());
+        assert_eq!(fs::read_to_string(realm.data()).unwrap(), "old data");
     }
 
     #[test]

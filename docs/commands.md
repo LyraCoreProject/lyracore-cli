@@ -113,7 +113,9 @@ the steps and changes nothing.
    blocks with the original and takes almost no space. Elsewhere the check in step 1 asks for the size
    of the data plus 2 GiB.
 4. It starts the Realm with the new Release. That publishes the Module and then calls
-   `debug_repair_after_publish`, as every `start` does. If the repair fails, the update fails.
+   `debug_repair_after_publish`, as every `start` does. If the repair fails, the update fails. The Host
+   gets the environment of the update, not of your service. If you set variables for the Host, such as
+   `LYRACORE_MODULE_LOG_DAYS`, set them for the update too.
 5. If a world is imported, it applies the enabled Packages and runs `import check`.
 6. It writes the new Release to `project.json`. From here on, the folder belongs to the new Release.
 7. It keeps the copy as `.lyracore/backups/previous/`, which replaces the one from the update before, and
