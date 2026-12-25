@@ -15,7 +15,6 @@ USAGE:
   lyracore dev watch       rebuild and reload Module source in a local Native Host
   lyracore dev status      report the running processes and published Shards
   lyracore dev down        stop the local Realm
-  lyracore triage          print facts for a coding agent or a bug report
 
 Run `lyracore help --all` to see every command.";
 
