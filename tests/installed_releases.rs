@@ -318,3 +318,32 @@ fn a_command_and_an_update_of_one_folder_keep_each_other_out() {
     assert!(held, "an update could begin while the command ran");
     flock(&update, FlockOperation::NonBlockingLockExclusive).unwrap();
 }
+
+#[test]
+fn a_check_of_an_unfinished_update_shows_how_to_return_to_the_copy() {
+    let machine = Machine::new();
+    let folder = machine.folder_of("0.1.0", "a");
+    let state = folder.join(".lyracore");
+    std::fs::create_dir_all(state.join("backups/update")).unwrap();
+    std::fs::write(
+        state.join("update.json"),
+        serde_json::json!({
+            "from": {"release": "0.1.0", "core_commit": "a".repeat(40)},
+            "to": "0.1.1", "running": false, "client_host": "", "copied": ["native-data"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let output = machine.run(&folder, &["update", "--check"]);
+
+    let shown = text(&output.stdout);
+    assert!(output.status.success(), "{shown}{output:?}");
+    for expected in [
+        "1. Stop the Realm",
+        "mv project.json ../../",
+        "4. Start the Realm",
+    ] {
+        assert!(shown.contains(expected), "{expected}: {shown}");
+    }
+}

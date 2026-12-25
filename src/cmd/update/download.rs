@@ -2,7 +2,7 @@
 //! installed. docs/commands.md#get-the-newer-release has the rules.
 
 use super::backup;
-use super::project::{unfinished, Lock};
+use super::project::{require_owner, unfinished, Lock};
 use super::{is_release_version, published_releases, PublishedRelease};
 use crate::cmd::init::{refusal, Fit, ProjectRecord, RELEASES_URL};
 use crate::proc::{CommandSpec, ProcessRunner};
@@ -28,6 +28,7 @@ pub struct Site {
     /// Replaces the download folder on GitHub, as in the installer.
     pub base_url: Option<String>,
     pub link: Option<PathBuf>,
+    pub user: u32,
 }
 
 impl Site {
@@ -37,6 +38,7 @@ impl Site {
                 .ok()
                 .filter(|url| !url.is_empty()),
             link: std::env::var_os("HOME").map(|home| Path::new(&home).join(".local/bin/lyracore")),
+            user: rustix::process::geteuid().as_raw(),
         }
     }
 }
@@ -59,6 +61,7 @@ pub fn next(
     site: &Site,
     wish: &Wish,
 ) -> Result<Next> {
+    require_owner(project, site.user)?;
     let unfinished = unfinished(project)?;
     if wish.check && unfinished.is_some() {
         return Ok(Next::This);
@@ -399,7 +402,7 @@ mod tests {
     use crate::proc::fake::FakeStack;
     use crate::release::tests::{install_launcher, manifest};
     use crate::release::Manifest;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{symlink, MetadataExt};
     use tempfile::TempDir;
 
     const LISTING: &str = "releases?per_page=100";
@@ -434,7 +437,11 @@ mod tests {
         fn next(&self, this: &str, stack: &FakeStack, wish: &Wish) -> Result<Next> {
             let this = self.release(this);
             let project = ProjectLayout::from_project_folder(&self.folder, this.clone()).unwrap();
-            next(&project, &this, &stack.runner(), &Site::default(), wish)
+            let site = Site {
+                user: std::fs::metadata(&project.state_dir)?.uid(),
+                ..Site::default()
+            };
+            next(&project, &this, &stack.runner(), &site, wish)
         }
 
         fn interrupt_update_to(&self, version: &str) {
@@ -493,6 +500,23 @@ mod tests {
         assert_eq!(select("0.1.0", true).0, Some("0.1.11".into()));
         assert_eq!(select("0.1.10", false), (None, next_line));
         assert_eq!(select("0.2.0", false), (None, None));
+    }
+
+    #[test]
+    fn another_user_is_refused_before_anything_is_downloaded() {
+        let machine = Installed::new(&["0.1.0"]);
+        let stack = FakeStack::new();
+        let this = machine.release("0.1.0");
+        let project = ProjectLayout::from_project_folder(&machine.folder, this.clone()).unwrap();
+        let site = Site {
+            user: std::fs::metadata(&project.state_dir).unwrap().uid() + 1,
+            ..Site::default()
+        };
+
+        let error = next(&project, &this, &stack.runner(), &site, &version("0.1.1")).unwrap_err();
+
+        assert!(error.to_string().contains("belongs to the user"), "{error}");
+        assert!(stack.rendered().is_empty());
     }
 
     #[test]
