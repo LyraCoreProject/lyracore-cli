@@ -275,10 +275,19 @@ impl DevManager {
     ) -> Result<Option<Credential>> {
         self.project.ensure_dirs()?;
         for component in Component::ALL {
-            if let Some(record) = self.state.record(component) {
-                if inspector.identity(record.pid)?.is_none() {
+            if let Some((record, process)) = self.recorded(component, inspector)? {
+                let pid = record.pid;
+                if process == RecordedProcess::Gone {
                     self.state.set(component, None);
                     continue;
+                }
+                let legacy = !crate::proc::is_exact(&record.identity);
+                if legacy && process == RecordedProcess::Ours {
+                    if let Some(identity) = inspector.identity(pid)? {
+                        self.state
+                            .set(component, Some(ProcessRecord { pid, identity }));
+                        self.state.save(&self.project.state_file())?;
+                    }
                 }
                 if component == Component::Gateway || !self.state.native_runtime {
                     return Err(Error::Process(
@@ -1345,6 +1354,71 @@ mod tests {
         assert!(stack
             .inspector()
             .serving("127.0.0.1", ProjectLayout::STDB_PORT));
+    }
+
+    fn recorded_host(tmp: &TempDir, pid: u32, identity: &str) -> DevManager {
+        let mut dev = DevManager::new(release_project(tmp)).unwrap();
+        dev.state.spacetime = Some(ProcessRecord {
+            pid,
+            identity: identity.into(),
+        });
+        dev.state.native_runtime = true;
+        dev.shutdown_timeout = Duration::from_millis(1);
+        dev
+    }
+
+    fn start(dev: &mut DevManager, stack: &FakeStack) -> Result<()> {
+        dev.up(
+            &stack.runner(),
+            &stack.inspector(),
+            &FakeHttp::new(),
+            ClientBind::Loopback,
+            Topology::Single,
+        )
+    }
+
+    #[test]
+    fn start_works_when_another_process_has_the_recorded_pid() {
+        let tmp = TempDir::new().unwrap();
+        let mut dev = recorded_host(&tmp, 42, "boot:before:100");
+        let stack = FakeStack::new().with_process(42, "boot:after:100");
+        start(&mut dev, &stack).unwrap();
+        assert!(stack.terminated().is_empty());
+        assert_ne!(dev.state.spacetime.unwrap().pid, 42);
+    }
+
+    #[test]
+    fn stop_never_signals_a_pid_reused_during_the_same_boot() {
+        let tmp = TempDir::new().unwrap();
+        let mut dev = recorded_host(&tmp, 42, "boot:now:100");
+        let stack = FakeStack::new().with_process(42, "boot:now:200");
+        dev.down(&stack.runner(), &stack.inspector(), false)
+            .unwrap_err();
+        assert!(stack.terminated().is_empty());
+        assert!(dev.state.spacetime.is_none());
+    }
+
+    #[test]
+    fn a_host_that_cli_0_1_0_started_is_adopted_and_can_be_stopped() {
+        let recorded = "Thu Aug 7 10:23:45 2026 spacetimedb-sta";
+        for start_first in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let mut dev = recorded_host(&tmp, 42, recorded);
+            let stack = FakeStack::new()
+                .with_process(42, "boot:now:100")
+                .with_legacy_identity(42, recorded)
+                .with_port(ProjectLayout::STDB_PORT)
+                .with_port(ProjectLayout::LOGON_PORT)
+                .with_port(ProjectLayout::WORLD_PORT);
+            if start_first {
+                start(&mut dev, &stack).unwrap();
+                let saved = RuntimeState::load(&dev.project.state_file()).unwrap();
+                assert_eq!(saved.spacetime.unwrap().identity, "boot:now:100");
+            }
+            dev.down(&stack.runner(), &stack.inspector(), false)
+                .unwrap();
+            assert_eq!(stack.terminated(), [42]);
+        }
     }
 
     #[test]

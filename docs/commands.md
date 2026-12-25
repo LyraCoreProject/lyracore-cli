@@ -1658,8 +1658,8 @@ the editor still opens and tells you to run `lyracore import` before editing spe
 
 Three things that fail independently:
 
-- **process identity** — the recorded PID is still the process this CLI started (start time +
-  command name, not just "a PID exists");
+- **process identity** — the recorded PID is still the process this CLI started (its start
+  time too, not just "a PID exists");
 - **the endpoint** — it answers where it was bound, which in `--lan` mode is the LAN address, not
   loopback;
 - **the databases** — **every** fixture database is actually published on the node
@@ -1699,12 +1699,15 @@ apply. Source Checkouts keep their existing logging settings.
 ## Stopping things safely
 
 A bare PID is not an identity — PIDs get reused, and signalling a recycled one kills a stranger's
-process. Each recorded PID is stored with the process start time and command name (read via POSIX
-`ps`; no `/proc`, no GNU-only flags, so Linux and macOS behave the same).
+process. On Linux, each recorded PID is stored with the boot ID and the start time of the process in
+clock ticks. Elsewhere it is stored with the start time in UTC and the command name, read via `ps`.
+Neither depends on the time zone or language of the terminal.
 
-`dev down` compares that identity before signalling anything. If the PID now belongs to something
-else it **refuses and kills nothing**, telling you to run `dev down --forget`, which drops the
-record without signalling.
+`stop` and `dev down` compare that identity before signalling anything, and never signal another
+process. On Linux, a mismatch proves that the recorded process ended, for example in a reboot. The
+commands then treat it as gone, and `start` clears the record. Elsewhere, and for a record that CLI
+0.1.0 made in another time zone or language, a mismatch is a **refusal**: `--forget` drops the
+record without signalling. Do not use it while the recorded process can still be the Host.
 
 When the Native Host is already gone, `stop` and native `dev down` report that the Realm
 already stopped cleanly and return 0 if the latest run logged a planned stop and the Host
