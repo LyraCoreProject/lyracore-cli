@@ -267,9 +267,13 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
             &options,
         )
         .map(|_| EXIT_OK),
-        Command::AccountCreate { user, source } => {
+        Command::Account {
+            change,
+            user,
+            source,
+        } => {
             let project = ProjectLayout::discover()?;
-            cmd::account::create(&project, &user, source, &runner, &http).map(|_| EXIT_OK)
+            cmd::account::apply(&project, change, &user, source, &runner, &http).map(|_| EXIT_OK)
         }
         Command::ConfigShow => cmd::config::show(&ProjectLayout::discover()?).map(|_| EXIT_OK),
         Command::ConfigSetClientData { path } => {

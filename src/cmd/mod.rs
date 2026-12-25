@@ -20,7 +20,7 @@ pub mod update;
 
 use crate::project::{ClientBind, Component, ProjectLayout, Topology};
 use crate::{Error, Result};
-use account::PasswordSource;
+use account::{AccountChange, PasswordSource};
 use import::{ImportOptions, VmapOptions};
 
 pub mod help;
@@ -69,7 +69,8 @@ pub enum Command {
     DevDown {
         forget: bool,
     },
-    AccountCreate {
+    Account {
+        change: AccountChange,
         user: String,
         source: PasswordSource,
     },
@@ -278,20 +279,9 @@ impl Command {
                 "unknown `dev` subcommand '{other}'. Expected up, watch, status, check, logs, smoke, or down"
             ))),
 
-            ["account", "create", user] => Ok(Command::AccountCreate {
-                user: (*user).to_string(),
-                source: PasswordSource::Tty,
-            }),
-            ["account", "create", user, "--password-stdin"] => Ok(Command::AccountCreate {
-                user: (*user).to_string(),
-                source: PasswordSource::Stdin,
-            }),
-            ["account", "create"] => Err(Error::Usage(
-                "`account create` needs a username".to_string(),
-            )),
-            ["account", ..] => Err(Error::Usage(
-                "`account` supports: create USER [--password-stdin]".to_string(),
-            )),
+            ["account", "create", rest @ ..] => parse_account(AccountChange::Create, rest),
+            ["account", "password", rest @ ..] => parse_account(AccountChange::Password, rest),
+            ["account", ..] => Err(Error::Usage(ACCOUNT_USAGE.into())),
 
             // Two verbs since #104: `world` (the full import) and `vmaps` (collision only). Bare
             // `import` is an ALIAS of `import world` rather than a separate arm: this parser is
@@ -467,7 +457,7 @@ impl Command {
             Command::Stop { .. } => Place::ProjectFolder("lyracore dev down"),
             Command::Status => Place::ProjectFolder("lyracore dev status"),
             Command::Logs { .. } => Place::ProjectFolder("lyracore dev logs"),
-            Command::AccountCreate { .. }
+            Command::Account { .. }
             | Command::CharacterGm { .. }
             | Command::Sql { .. }
             | Command::ImportWorld(_)
@@ -937,6 +927,22 @@ fn parse_packages_name_and_yes(verb: &str, args: &[&str]) -> Result<(String, boo
     })
 }
 
+const ACCOUNT_USAGE: &str =
+    "`account` supports: create USER [--password-stdin], password USER [--password-stdin]";
+
+fn parse_account(change: AccountChange, args: &[&str]) -> Result<Command> {
+    let (user, source) = match args {
+        [user] => (user, PasswordSource::Tty),
+        [user, "--password-stdin"] => (user, PasswordSource::Stdin),
+        _ => return Err(Error::Usage(ACCOUNT_USAGE.into())),
+    };
+    Ok(Command::Account {
+        change,
+        user: (*user).to_string(),
+        source,
+    })
+}
+
 fn parse_import_check(args: &[&str]) -> Result<Command> {
     let mut profile_shards = Vec::new();
     let mut rest = args;
@@ -1300,7 +1306,8 @@ mod tests {
         );
         assert_eq!(
             parse("account create TEST --password-stdin").unwrap(),
-            Command::AccountCreate {
+            Command::Account {
+                change: AccountChange::Create,
                 user: "TEST".to_string(),
                 source: PasswordSource::Stdin,
             }
@@ -1311,11 +1318,33 @@ mod tests {
     fn account_create_without_the_flag_prompts_instead() {
         assert_eq!(
             parse("account create TEST").unwrap(),
-            Command::AccountCreate {
+            Command::Account {
+                change: AccountChange::Create,
                 user: "TEST".to_string(),
                 source: PasswordSource::Tty,
             }
         );
+    }
+
+    #[test]
+    fn account_password_is_its_own_command() {
+        for (line, source) in [
+            ("account password TEST", PasswordSource::Tty),
+            (
+                "account password TEST --password-stdin",
+                PasswordSource::Stdin,
+            ),
+        ] {
+            assert_eq!(
+                parse(line).unwrap(),
+                Command::Account {
+                    change: AccountChange::Password,
+                    user: "TEST".to_string(),
+                    source,
+                }
+            );
+        }
+        assert!(parse("account password TEST hunter2").is_err());
     }
 
     #[test]
@@ -1721,6 +1750,7 @@ mod tests {
             "dev sideways",
             "account",
             "account create",
+            "account password",
         ] {
             let error = parse(line).unwrap_err();
             assert_eq!(
