@@ -65,13 +65,15 @@ fn check_place(command: &Command, args: &[String], release: Option<&Release>) ->
     if command.place() == cmd::Place::Anywhere {
         return Ok(());
     }
-    let project = match ProjectLayout::discover() {
-        Ok(project) => project,
-        // `doctor` reports a missing layout as one of its checks.
-        // A Release has no prerequisites for `doctor` to check.
-        Err(_) if matches!(command, Command::Doctor) && release.is_none() => return Ok(()),
-        Err(error) => return Err(error),
-    };
+    if matches!(command, Command::Doctor) {
+        if release.is_some() || ProjectLayout::discover().is_err() {
+            return Err(lyracore_cli::Error::Usage(
+                "`lyracore doctor` checks a Source Checkout. An Official Release needs no build tools; see the quickstart for what it needs at run time.".into(),
+            ));
+        }
+        return Ok(());
+    }
+    let project = ProjectLayout::discover()?;
     command.check_place(&project, &command_name(args))?;
     if let Some(release) = release {
         if !matches!(
@@ -94,6 +96,18 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
         release.put_tools_first_on_path();
     }
     check_place(&command, args, release.as_ref())?;
+    if matches!(
+        command,
+        Command::Start { .. }
+            | Command::Stop { .. }
+            | Command::Status
+            | Command::DevUp { .. }
+            | Command::DevDown { .. }
+            | Command::DevStatus
+            | Command::DevWatch { .. }
+    ) {
+        lyracore_cli::proc::require_process_tools()?;
+    }
 
     match command {
         Command::Init { folder, http_port } => {
@@ -131,6 +145,10 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
             let dev = cmd::dev::DevManager::new(ProjectLayout::discover()?)?;
             dev.logs(None, all).map(|_| EXIT_OK)
         }
+        Command::Version => {
+            println!("{}", lyracore_cli::release::version_line(release.as_ref()));
+            Ok(EXIT_OK)
+        }
         Command::Help => {
             match release {
                 Some(_) => println!("{}", cmd::RELEASE_USAGE),
@@ -146,8 +164,6 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
             println!("{}", cmd::USAGE_ALL);
             Ok(EXIT_OK)
         }
-        // `doctor` reports a broken layout as a check rather than failing before it can print —
-        // diagnosing "am I in the right place?" is exactly what it is for.
         Command::Doctor => {
             let checks = cmd::doctor::run(&ProjectLayout::discover());
             let blocking = cmd::doctor::report(&checks);

@@ -790,7 +790,11 @@ mod tests {
             }
             Ok(())
         }
-        fn spawn_logged(&self, command: &CommandSpec, log: &Path) -> Result<u32> {
+        fn spawn_logged(
+            &self,
+            command: &CommandSpec,
+            log: &Path,
+        ) -> Result<crate::proc::LoggedChild> {
             self.stack.runner().spawn_logged(command, log)
         }
         fn terminate(&self, pid: u32) -> Result<()> {

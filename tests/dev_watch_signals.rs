@@ -20,7 +20,8 @@ fn watcher_signal_fixture() {
             &CommandSpec::new("sleep").arg("60").own_process_group(),
             &directory.join("host.log"),
         )
-        .unwrap();
+        .unwrap()
+        .id();
     fs::write(directory.join("host.pid"), pid.to_string()).unwrap();
     RealProcessRunner
         .run_streaming(
