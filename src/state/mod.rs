@@ -3,6 +3,7 @@
 //! Only processes this CLI started are recorded here. A SpacetimeDB the contributor was already
 //! running is used but never claimed, so `dev down` cannot stop something it did not start.
 
+use crate::proc::{is_exact, ProcessInspector};
 use crate::project::{ClientBind, Component, Topology};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,34 @@ use std::path::Path;
 pub struct ProcessRecord {
     pub pid: u32,
     pub identity: String,
+}
+
+/// Who holds a recorded PID now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordedProcess {
+    Ours,
+    Gone,
+    /// Not provably ours. Never signal it. Holds what `ps` prints for it.
+    Foreign(String),
+}
+
+impl ProcessRecord {
+    pub fn find(&self, inspector: &dyn ProcessInspector) -> Result<RecordedProcess> {
+        let Some(live) = inspector.identity(self.pid)? else {
+            return Ok(RecordedProcess::Gone);
+        };
+        if live == self.identity {
+            return Ok(RecordedProcess::Ours);
+        }
+        if is_exact(&self.identity) {
+            return Ok(RecordedProcess::Gone);
+        }
+        Ok(match inspector.legacy_identity(self.pid)? {
+            None => RecordedProcess::Gone,
+            Some(legacy) if legacy == self.identity => RecordedProcess::Ours,
+            Some(legacy) => RecordedProcess::Foreign(legacy),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +129,47 @@ impl RuntimeState {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    fn found(recorded: &str, live: Option<(&str, &str)>) -> RecordedProcess {
+        let mut stack = crate::proc::fake::FakeStack::new();
+        if let Some((identity, legacy)) = live {
+            stack = stack
+                .with_process(42, identity)
+                .with_legacy_identity(42, legacy);
+        }
+        let record = ProcessRecord {
+            pid: 42,
+            identity: recorded.into(),
+        };
+        record.find(&stack.inspector()).unwrap()
+    }
+
+    #[test]
+    fn an_exact_record_is_ours_or_gone_and_never_foreign() {
+        let ours = "boot:aaaa:100";
+        let ps = "Thu Aug 7 10:23:45 2026 spacetimedb-sta";
+        assert_eq!(found(ours, Some((ours, ps))), RecordedProcess::Ours);
+        assert_eq!(found(ours, None), RecordedProcess::Gone);
+        for other in ["boot:aaaa:200", "boot:bbbb:100"] {
+            assert_eq!(found(ours, Some((other, ps))), RecordedProcess::Gone);
+        }
+    }
+
+    #[test]
+    fn a_record_of_cli_0_1_0_is_ours_only_if_ps_still_prints_it() {
+        let recorded = "Thu Aug 7 10:23:45 2026 spacetimedb-sta";
+        let other = "Fri Aug 8 09:00:00 2026 vim";
+        let live = "boot:aaaa:100";
+        assert_eq!(
+            found(recorded, Some((live, recorded))),
+            RecordedProcess::Ours
+        );
+        assert_eq!(
+            found(recorded, Some((live, other))),
+            RecordedProcess::Foreign(other.into())
+        );
+        assert_eq!(found(recorded, None), RecordedProcess::Gone);
+    }
 
     #[test]
     fn state_round_trips_process_records() {

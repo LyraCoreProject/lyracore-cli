@@ -27,6 +27,7 @@ pub enum Call {
 struct Inner {
     calls: Vec<Call>,
     processes: HashMap<u32, String>,
+    legacy_identities: HashMap<u32, String>,
     /// Answering endpoints, as `host:port` — a fake gateway bound to a LAN address answers there
     /// and nowhere else, exactly like the real one.
     endpoints: HashSet<String>,
@@ -97,6 +98,16 @@ impl FakeStack {
             .lock()
             .unwrap()
             .processes
+            .insert(pid, identity.to_string());
+        self
+    }
+
+    /// What `ps` prints for a process that exists, as CLI 0.1.0 recorded it.
+    pub fn with_legacy_identity(self, pid: u32, identity: &str) -> Self {
+        self.0
+            .lock()
+            .unwrap()
+            .legacy_identities
             .insert(pid, identity.to_string());
         self
     }
@@ -621,6 +632,12 @@ impl ProcessInspector for FakeProcessInspector {
             return Ok(Some(after));
         }
         Ok(inner.processes.get(&pid).cloned())
+    }
+
+    fn legacy_identity(&self, pid: u32) -> Result<Option<String>> {
+        let inner = self.0.lock().unwrap();
+        let live = inner.processes.get(&pid);
+        Ok(live.map(|live| inner.legacy_identities.get(&pid).unwrap_or(live).clone()))
     }
 
     fn world_ready(&self, host: &str, port: u16) -> bool {
