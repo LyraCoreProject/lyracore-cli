@@ -1660,6 +1660,22 @@ The Host logs at INFO by default. To collect more detail, stop the Realm, set
 again. Restore `level = "info"` for normal operation. Existing custom log directives continue to
 apply. Source Checkouts keep their existing logging settings.
 
+## Disk space
+
+The Native Host logs a warning each hour while its disk is low on space. `status` then shows a
+warning too, with the space that is free now. It disappears when enough space is free again. Host 0.1.0
+does not log this warning, so `status` cannot show it.
+
+The Host keeps the Module's logs for 14 days. To keep them for another number of days, set
+`LYRACORE_MODULE_LOG_DAYS` when you start the Realm. `start` and `dev up` pass their environment to
+the Host:
+
+```bash
+LYRACORE_MODULE_LOG_DAYS=30 lyracore start
+```
+
+In a systemd service, add `Environment=LYRACORE_MODULE_LOG_DAYS=30` to `[Service]`.
+
 ## Stopping things safely
 
 A bare PID is not an identity — PIDs get reused, and signalling a recycled one kills a stranger's

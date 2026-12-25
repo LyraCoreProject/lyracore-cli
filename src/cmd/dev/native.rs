@@ -243,6 +243,41 @@ fn logged_native_stop(log: &Path, start: u64) -> std::io::Result<bool> {
     Ok(false)
 }
 
+/// The space that the Host asked for in its last low disk warning since `start`. It repeats a warning
+/// each hour.
+fn needed_mib(log: &Path, start: u64) -> Option<u64> {
+    let mut log = BufReader::new(fs::File::open(log).ok()?);
+    log.seek(SeekFrom::Start(start)).ok()?;
+    let mut needed = None;
+    for line in log.split(b'\n') {
+        let line = line.ok()?;
+        let line = String::from_utf8_lossy(&line);
+        if let Some((_, numbers)) = line.split_once(" is low on disk space: ") {
+            needed = numbers
+                .split_once(" MiB free, ")
+                .and_then(|(_, rest)| rest.split_once(" MiB needed"))
+                .and_then(|(mib, _)| mib.parse().ok());
+        }
+    }
+    needed
+}
+
+fn free_mib(directory: &Path) -> Option<u64> {
+    let volume = rustix::fs::statvfs(directory).ok()?;
+    Some(volume.f_bavail.saturating_mul(volume.f_frsize) >> 20)
+}
+
+/// Compares the logged need with the space that is free now, so an old warning disappears.
+fn low_disk_warning(needed: Option<u64>, free: Option<u64>) -> Option<String> {
+    let (needed, free) = (needed?, free?);
+    (free < needed).then(|| {
+        format!(
+            "WARNING: low disk space: {free} MiB free, {needed} MiB needed. A full disk stops the \
+             Realm. Free some space now."
+        )
+    })
+}
+
 impl DevManager {
     pub(super) fn stop_was_logged(&self) -> bool {
         let log = self.project.log_file(Component::Spacetime);
@@ -628,6 +663,17 @@ impl DevManager {
             ProjectLayout::DATABASE,
             self.database_health(runner, &host, ProjectLayout::DATABASE, None)
         );
+        let data_dir = self.project.state_dir.join("native-data");
+        if let Some(warning) = low_disk_warning(
+            needed_mib(
+                &self.project.log_file(Component::Spacetime),
+                self.state.native_log_start.unwrap_or(0),
+            ),
+            // The Host measures the volume of `replicas`, which it makes at its first start.
+            free_mib(&data_dir.join("replicas")).or_else(|| free_mib(&data_dir)),
+        ) {
+            println!("{warning}");
+        }
         Ok(())
     }
 }
@@ -663,6 +709,39 @@ mod tests {
         )
         .unwrap();
         ProjectLayout::from_root(root).unwrap()
+    }
+
+    #[test]
+    fn the_last_low_disk_warning_counts_while_the_space_is_still_low() {
+        let tmp = TempDir::new().unwrap();
+        let log = tmp.path().join("spacetime.log");
+        assert_eq!(needed_mib(&log, 0), None);
+        let mut lines = b"INFO started\n\xff\n".to_vec();
+        fs::write(&log, &lines).unwrap();
+        assert_eq!(needed_mib(&log, 0), None);
+        for needed in [6000, 6250] {
+            lines.extend_from_slice(
+                format!(
+                    "WARN lifecycle.rs:7: Replica 1 is low on disk space: 5120 MiB free, \
+                     {needed} MiB needed. A full disk stops the Realm. Free some space now\n"
+                )
+                .as_bytes(),
+            );
+        }
+        lines.extend_from_slice(b"INFO Captured snapshot\n");
+        fs::write(&log, &lines).unwrap();
+        assert_eq!(needed_mib(&log, 0), Some(6250));
+        // A Source Checkout keeps the runs before this one in the same log.
+        assert_eq!(needed_mib(&log, lines.len() as u64), None);
+
+        let warning = low_disk_warning(Some(6250), Some(5000)).unwrap();
+        assert!(
+            warning.contains("5000 MiB free, 6250 MiB needed"),
+            "{warning}"
+        );
+        assert_eq!(low_disk_warning(Some(6250), Some(6250)), None);
+        assert_eq!(low_disk_warning(None, Some(1)), None);
+        assert!(free_mib(tmp.path()).is_some());
     }
 
     #[test]
