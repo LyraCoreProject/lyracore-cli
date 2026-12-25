@@ -1370,6 +1370,57 @@ mod tests {
         assert_eq!(stack.terminated().len(), 1);
     }
 
+    #[test]
+    fn a_foreground_start_fails_unless_the_host_ended_with_a_clean_stop() {
+        let tmp = TempDir::new().unwrap();
+        let mut dev = DevManager::new(release_project(&tmp)).unwrap();
+        let stack = FakeStack::new();
+        let error = dev
+            .run_in_foreground(
+                &stack.runner(),
+                &stack.inspector(),
+                &FakeHttp::new(),
+                ClientBind::Loopback,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("SIGKILL"), "{error}");
+        assert!(stack.terminated().is_empty());
+
+        let host = || crate::proc::LoggedChild::Fake(4001, stack.runner());
+        fs::write(dev.project.log_file(Component::Spacetime), PLANNED_STOP).unwrap();
+        dev.wait_for_end(host()).unwrap();
+        fs::write(dev.project.state_dir.join("native-data/unsaved"), "").unwrap();
+        dev.wait_for_end(host()).unwrap_err();
+    }
+
+    #[test]
+    fn a_foreground_start_refuses_a_realm_that_already_runs() {
+        let tmp = TempDir::new().unwrap();
+        let mut dev = DevManager::new(release_project(&tmp)).unwrap();
+        let stack = FakeStack::new();
+        dev.up(
+            &stack.runner(),
+            &stack.inspector(),
+            &FakeHttp::new(),
+            ClientBind::Loopback,
+            Topology::Single,
+        )
+        .unwrap();
+        let error = dev
+            .run_in_foreground(
+                &stack.runner(),
+                &stack.inspector(),
+                &FakeHttp::new(),
+                ClientBind::Loopback,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("already runs"), "{error}");
+        assert!(stack.terminated().is_empty());
+        assert!(dev.state.spacetime.is_some());
+    }
+
     fn started(tmp: &TempDir, stack: &FakeStack) -> DevManager {
         let mut dev = DevManager::new(project(tmp)).unwrap();
         dev.up(

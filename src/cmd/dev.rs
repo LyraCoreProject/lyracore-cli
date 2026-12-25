@@ -82,6 +82,14 @@ pub fn stop_action(record: Option<&ProcessRecord>, live_identity: Option<&str>) 
     }
 }
 
+/// Tells systemd that a service of `Type=notify` is ready. Does nothing outside one.
+fn notify_ready() -> Result<()> {
+    if let Some(socket) = std::env::var_os("NOTIFY_SOCKET") {
+        std::os::unix::net::UnixDatagram::unbound()?.send_to(b"READY=1", socket)?;
+    }
+    Ok(())
+}
+
 /// Tells the operator now and then what a wait is for.
 struct Progress {
     since: Instant,
@@ -209,13 +217,40 @@ impl DevManager {
 
     // ---- up ----
 
-    fn start_release(
+    /// Starts the Realm and stays until its Host ends. Fails unless the Host saved every Character.
+    pub fn run_in_foreground(
         &mut self,
         runner: &dyn ProcessRunner,
         inspector: &dyn ProcessInspector,
         http: &dyn HttpClient,
         bind: ClientBind,
     ) -> Result<()> {
+        let Some(host) = self.start_release(runner, inspector, http, bind)? else {
+            return Err(Error::Process(format!(
+                "the Realm already runs, so this command cannot watch its Host. Run `{}` first",
+                self.project.stop_command()
+            )));
+        };
+        notify_ready()?;
+        self.wait_for_end(host)
+    }
+
+    fn wait_for_end(&self, host: LoggedChild) -> Result<()> {
+        let ended = host.wait()?;
+        self.previous_native_stop()
+            .map_err(|error| Error::Process(format!("{error}. It ended with {ended}")))?;
+        println!("The Realm stopped cleanly.");
+        Ok(())
+    }
+
+    /// Returns the Host if this start launched it.
+    fn start_release(
+        &mut self,
+        runner: &dyn ProcessRunner,
+        inspector: &dyn ProcessInspector,
+        http: &dyn HttpClient,
+        bind: ClientBind,
+    ) -> Result<Option<LoggedChild>> {
         // A second start must not rotate the log while the first is launching its Host.
         let _lock = RealmStartLock::acquire(&self.project.state_dir)?;
         let mut spawned = None;
@@ -228,7 +263,7 @@ impl DevManager {
             &mut spawned,
         );
         let Err(error) = result else {
-            return Ok(());
+            return Ok(spawned);
         };
         let Some(child) = spawned else {
             return Err(error);
@@ -260,7 +295,9 @@ impl DevManager {
         topology: Topology,
     ) -> Result<()> {
         if self.project.release().is_some() {
-            return self.start_release(runner, inspector, http, bind);
+            return self
+                .start_release(runner, inspector, http, bind)
+                .map(|_| ());
         }
         if self.project.has_native_host() {
             return self

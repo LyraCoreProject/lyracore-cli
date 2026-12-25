@@ -110,10 +110,16 @@ A checkout's own CLI refuses a project folder, and a Release's CLI refuses a che
 
 | In a project folder | In a Source Checkout |
 | --- | --- |
-| `start [--lan IP]` | `dev up [--lan IP]` |
+| `start [--lan IP] [--foreground]` | `dev up [--lan IP]` |
 | `stop [--forget]` | `dev down [--forget]` |
 | `status` | `dev status` |
 | `logs [--all]` | `dev logs` |
+
+`start --foreground` is for a service manager. It starts the Realm in the same way, then stays until
+the Native Host ends. It returns 0 if the Host saved every Character, for example after
+`lyracore stop`, and 1 after a crash or a failed start. In a systemd service of `Type=notify`, it
+reports that the service is ready when the Realm is ready. It refuses a Realm that already runs.
+Ctrl+C ends only this command and leaves the Host running; use `stop`.
 
 `start` runs the Release's Native Host and publishes `share/module.wasm` with the Release's
 `spacetime`; it builds and preflights nothing. Then it claims the operator, runs
@@ -147,7 +153,7 @@ lyracore version
 lyracore doctor
 lyracore build [--version VERSION] [--out DIR] [--editor DIR]
 lyracore init FOLDER [--http-port PORT]
-lyracore start [--lan IP]
+lyracore start [--lan IP] [--foreground]
 lyracore stop [--forget]
 lyracore status
 lyracore logs [--all]
