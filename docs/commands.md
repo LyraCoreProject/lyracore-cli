@@ -147,13 +147,48 @@ new Release, and the update names the commands to repeat. If the start fails, th
 Releases until `lyracore update` succeeds. The Release that began the update can finish it, or a later one
 of its line. An earlier one changes nothing.
 
-To give up that play and return to the copy yourself, stop the Realm with `lyracore stop`. Move `native-data`, `native-jwt` and
-`native-owner-token` out of `.lyracore/`. Move the same three and `project.json` from
-`.lyracore/backups/update/` into it, and delete `.lyracore/update.json`.
-
 While another command uses the folder, such as `import`, `packages apply` or `editor`, the update refuses
 to begin. Those commands refuse to run during an update. The CLI of 0.1.0 has no such lock, so let its
 commands end before the first update.
+
+##### Return to the copy
+
+If the new Release cannot start and no later one repairs that, return to the copy yourself. This gives
+up everything that players did since the update began. Run these commands in the project folder. If a
+service runs the Realm, stop the service first.
+
+1. Stop the Realm. The command can report that the Host did not confirm its last save. Go on if
+   `lyracore status` does not show a Host that runs.
+
+   ```bash
+   lyracore stop
+   lyracore status
+   ```
+
+2. Move the data that the new Release changed away. You can delete `given-up` later.
+
+   ```bash
+   mkdir .lyracore/backups/given-up
+   mv .lyracore/native-data .lyracore/native-jwt .lyracore/native-owner-token .lyracore/backups/given-up/
+   ```
+
+3. Move the copy back.
+
+   ```bash
+   cd .lyracore/backups/update
+   mv native-data native-jwt native-owner-token project.json ../../
+   cd ../../..
+   ```
+
+4. Check that the four are in `.lyracore/`. Then delete the record of the update.
+
+   ```bash
+   ls .lyracore
+   rm .lyracore/update.json
+   ```
+
+5. Start the Realm with the old Release, which must be installed. Give the same options as before the
+   update, such as `--lan IP`, or start the service.
 
 To return to the data from before a successful update, stop the Realm. Then replace the three data parts
 and `project.json` in `.lyracore/` with those in `.lyracore/backups/previous/`, and start the Realm with

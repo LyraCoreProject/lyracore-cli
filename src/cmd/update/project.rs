@@ -134,9 +134,15 @@ pub struct Lock(std::fs::File);
 
 impl Lock {
     fn acquire(file: &Path, operation: FlockOperation, held: &str) -> Result<Self> {
-        let file = std::fs::File::create(file)?;
-        rustix::fs::flock(&file, operation).map_err(|_| Error::Process(held.into()))?;
-        Ok(Self(file))
+        let opened = std::fs::File::create(file)?;
+        rustix::fs::flock(&opened, operation).map_err(|error| {
+            Error::Process(if error == rustix::io::Errno::WOULDBLOCK {
+                held.into()
+            } else {
+                format!("cannot lock {}: {error}", file.display())
+            })
+        })?;
+        Ok(Self(opened))
     }
 }
 
@@ -224,9 +230,10 @@ impl Update<'_> {
         }
         let record = ProjectRecord::read(&self.project.root)?;
         if record.same_release(&journal.from) {
-            // The new Release did not run since, but the old one can have changed the data.
+            // The new Release did not run since, but the old one can have changed the data. The copy can
+            // still be the only one, if the Operator returned to it and did not finish.
+            self.backup.require_spare_copy()?;
             self.remove_journal()?;
-            self.backup.discard()?;
             return self.begin();
         }
         if !record.release.ends_with(PAUSED) {
@@ -1392,6 +1399,48 @@ mod tests {
         assert_eq!(realm.made_by(), "0.1.1");
         assert_eq!(realm.saved("previous"), "played with 0.1.0");
         assert!(!realm.state_dir().join("backups/failed").exists());
+    }
+
+    /// The steps in docs/commands.md for a Realm that the new Release cannot start.
+    #[test]
+    fn the_operator_can_return_to_the_copy_after_an_update_that_died() {
+        let realm = Realm::running(ClientBind::Loopback);
+        realm.played_after_an_update_that_died("0.1.1", Publish::KillsTheUpdate);
+        realm.update("0.1.1", Publish::Fails).unwrap_err();
+        let state = realm.state_dir();
+        let copy = state.join("backups/update");
+        let runner = realm.stack.runner();
+        let inspector = realm.stack.inspector();
+        let _ = realm.dev("0.1.1").down(&runner, &inspector, false);
+        let given_up = state.join("backups/given-up");
+        fs::create_dir(&given_up).unwrap();
+        fs::rename(copy.join("project.json"), state.join("project.json")).unwrap();
+        fs::rename(state.join("native-data"), given_up.join("native-data")).unwrap();
+
+        // Half of the steps, and then an update: the copy is the only one now.
+        let error = realm.update("0.1.1", Publish::Works).unwrap_err();
+        assert!(error.to_string().contains("no record"), "{error}");
+        assert_eq!(realm.saved("update"), "old data");
+
+        fs::rename(copy.join("native-data"), state.join("native-data")).unwrap();
+        fs::remove_file(state.join("update.json")).unwrap();
+        require_finished(&realm.project("0.1.0")).unwrap();
+        realm
+            .dev("0.1.0")
+            .up(
+                &runner,
+                &inspector,
+                &FakeHttp::new(),
+                ClientBind::Loopback,
+                Topology::Single,
+            )
+            .unwrap();
+        assert_eq!(realm.made_by(), "0.1.0");
+        assert_eq!(fs::read_to_string(realm.data()).unwrap(), "old data");
+
+        realm.update("0.1.1", Publish::Works).unwrap();
+        realm.assert_updated("0.1.1");
+        assert!(given_up.join("native-data").exists());
     }
 
     #[test]
