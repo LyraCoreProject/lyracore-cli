@@ -16,6 +16,8 @@ use rustix::fs::FlockOperation;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+const RETURN_URL: &str =
+    "https://github.com/LyraCoreProject/lyracore-cli/blob/main/docs/commands.md#return-to-the-copy";
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 /// For the history and the snapshot that the publish and the first start write.
@@ -414,8 +416,8 @@ impl Update<'_> {
             "the update to LyraCore {} did not finish: {error}\nThe data stays as it is, because \
              players can have used the new Release since the interruption. The logs are in {}. When \
              you have solved the problem, run `lyracore update` again, with this Release or a later \
-             one of its line. The data from before the update is still in {}. The command reference \
-             says how to return to it.",
+             one of its line. The data from before the update is still in {}. To return to it, \
+             read {RETURN_URL}",
             journal.to,
             self.project.logs_dir.display(),
             self.backup.copy().display()
