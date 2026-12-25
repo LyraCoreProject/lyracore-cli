@@ -144,6 +144,7 @@ Package's client content: `client sync` needs a Source Checkout.
 ```text
 lyracore help [--all | COMMAND ...]
 lyracore version
+lyracore triage
 lyracore doctor
 lyracore build [--version VERSION] [--out DIR] [--editor DIR]
 lyracore init FOLDER [--http-port PORT]
@@ -204,6 +205,26 @@ part of the module. Those scripts carry post-ETL assertions tuned against real d
 `import` is a façade that adds ordering, a consent gate and per-stage diagnosis on top of them, on
 the same path `publish` took before it was absorbed into Rust. A checkout without
 `importer/scripts/` gets a named prerequisite error, not a silent no-op.
+
+## `triage` — the facts for an agent or a bug report
+
+```bash
+lyracore triage
+```
+
+Prints the version, the kind of install, the system and its memory, the project folder's Release or the
+checkout's commit, the Packages, the imported maps and the World Source commit. Then it adds the output of
+`status` and `logs`, or of `doctor`, `dev status` and `dev logs spacetime` in a Source Checkout. It ends with
+the sentence that gives a coding agent the
+[triage playbook](https://github.com/LyraCoreProject/LyraCore/blob/main/docs/triage.md).
+
+It only reads, sends nothing, and works outside a project folder and when the Realm does not start. A fact
+that it cannot get becomes the error text in its place. When `start` or `import` fails, the error names this
+command.
+
+It replaces home folders with `~` or `<user>`, addresses other than loopback with `<address>`, and tokens in
+the logs with `<token>`. It says whether a client folder is set, and not which. It cannot recognize the names
+of Accounts and Characters in the logs, so read the text before you post it.
 
 ## `import` — the real world, on your machine
 
