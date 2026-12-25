@@ -174,8 +174,8 @@ lyracore account password USER [--password-stdin]
 lyracore character gm NAME true|false
 lyracore sql QUERY
 lyracore editor
-lyracore import [--accept] [--client-data PATH] [--world-profile NAME] [--pinned] [--no-vmap-approval] [--profile-shard PROFILE=SHARD ...]
-lyracore import world [--accept] [--client-data PATH] [--world-profile NAME] [--pinned] [--no-vmap-approval] [--profile-shard PROFILE=SHARD ...]
+lyracore import [--accept] [--client-data PATH] [--world-profile NAME] [--latest] [--no-vmap-approval] [--profile-shard PROFILE=SHARD ...]
+lyracore import world [--accept] [--client-data PATH] [--world-profile NAME] [--latest] [--no-vmap-approval] [--profile-shard PROFILE=SHARD ...]
 lyracore import check [--profile-shard PROFILE=SHARD ...]
 lyracore import vmaps [--client-data PATH] [--profile-shard PROFILE=SHARD ...]
 lyracore config
@@ -243,16 +243,20 @@ The importer arms gather pools in batches during world content loading. The full
 loads the curated class trainer offerings after talents. Long modes and Verification print
 their name and elapsed time every 30 seconds.
 
-The fetch runs `python3 importer/scripts/pull-vmangos.py` and verifies the SQLite archive
-from the current vmangos `db_latest` release against GitHub's SHA-256 digest. The CLI prints
+The fetch runs `python3 importer/scripts/pull-vmangos.py --locked`. It takes the snapshot in
+`vmangos.lock`, which this version was tested with, and verifies its SHA-256 digests. The CLI prints
 the commit and keeps the SQLite path and commit from that fetch for every stage and Shard.
 A concurrent fetch cannot change this selection. If new values fall outside the Source Profile, the
 importer skips affected content. Read the `World Source findings` summary at the end for
 counts and affected tables. Missing tables or columns and incompatible types stop the import.
 
-Use `--pinned` to try the older snapshot in `vmangos.lock`. The GitHub Actions artifact
-can expire. If it is unavailable, omit the option or set `LYRACORE_VMANGOS_SQLITE` to
-a local copy and use `--pinned`. The copy must match the pinned SHA-256 digest.
+GitHub deletes the artifact 90 days after vmangos built it. The verified copy in `.import/vmangos/`
+stays. To use that copy in another project folder, set `LYRACORE_VMANGOS_SQLITE` to its path and run
+`import` there. The copy must match the locked SHA-256 digest.
+
+`--latest` takes the SQLite archive of the current vmangos `db_latest` release and verifies it against
+GitHub's SHA-256 digest. That snapshot is not tested with this version. `--pinned` selected the locked
+snapshot in 0.1.0. It is still accepted and changes nothing. The two options together are refused.
 
 Package spell reimports and the Datascript Base Snapshot read the last successful fetch
 from `.import/vmangos/current.json`. Run `import` before those commands if no

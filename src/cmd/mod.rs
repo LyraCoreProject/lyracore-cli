@@ -1020,6 +1020,7 @@ fn parse_dev_up(args: &[&str]) -> Result<Command> {
 
 fn parse_import_world(args: &[&str]) -> Result<Command> {
     let mut options = ImportOptions::default();
+    let mut pinned = false;
     let mut rest = args;
     while let Some((head, tail)) = rest.split_first() {
         match *head {
@@ -1027,8 +1028,13 @@ fn parse_import_world(args: &[&str]) -> Result<Command> {
                 options.no_vmap_approval = true;
                 rest = tail;
             }
+            "--latest" => {
+                options.latest = true;
+                rest = tail;
+            }
+            // Commands written for 0.1.0 can carry this flag. The locked snapshot is now the default.
             "--pinned" => {
-                options.pinned = true;
+                pinned = true;
                 rest = tail;
             }
             "--world-profile" => match tail.split_first() {
@@ -1078,7 +1084,7 @@ fn parse_import_world(args: &[&str]) -> Result<Command> {
             other if other.starts_with('-') => {
                 return Err(Error::Usage(format!(
                     "unknown `import` option '{other}' — the options are --accept, --client-data \
-                     PATH, --pinned, --no-vmap-approval, --world-profile NAME, and --profile-shard PROFILE=SHARD"
+                     PATH, --latest, --no-vmap-approval, --world-profile NAME, and --profile-shard PROFILE=SHARD"
                 )))
             }
             other => {
@@ -1088,6 +1094,13 @@ fn parse_import_world(args: &[&str]) -> Result<Command> {
                 )))
             }
         }
+    }
+    if pinned && options.latest {
+        return Err(Error::Usage(
+            "`import` takes --pinned or --latest, not both. --pinned selects the tested snapshot, \
+             which is the default. --latest selects the newest one"
+                .to_string(),
+        ));
     }
     Ok(Command::ImportWorld(options))
 }
@@ -1602,12 +1615,21 @@ mod tests {
             parse("import --pinned --world-profile alliance-single").unwrap(),
             Command::ImportWorld(ImportOptions {
                 world_profile: Some("alliance-single".into()),
-                pinned: true,
                 ..Default::default()
             })
         );
         assert!(parse("import --world-profile instances").is_err());
-        assert!(parse("import --latest").is_err());
+        assert_eq!(parse("import --pinned").unwrap(), parse("import").unwrap());
+        for both in ["import --pinned --latest", "import world --latest --pinned"] {
+            assert!(matches!(parse(both), Err(Error::Usage(_))), "{both}");
+        }
+        assert_eq!(
+            parse("import --latest").unwrap(),
+            Command::ImportWorld(ImportOptions {
+                latest: true,
+                ..Default::default()
+            })
+        );
         for command in ["import", "import world"] {
             assert_eq!(
                 parse(&format!("{command} --no-vmap-approval")).unwrap(),
@@ -1631,7 +1653,7 @@ mod tests {
             Command::ImportWorld(import::ImportOptions {
                 accept: true,
                 world_profile: None,
-                pinned: false,
+                latest: false,
                 no_vmap_approval: false,
                 client_data: None,
                 profile_shards: vec![],
@@ -1642,7 +1664,7 @@ mod tests {
             Command::ImportWorld(import::ImportOptions {
                 accept: true,
                 world_profile: None,
-                pinned: false,
+                latest: false,
                 no_vmap_approval: false,
                 client_data: Some("/games/wow/Data".to_string()),
                 profile_shards: vec![],
@@ -1653,7 +1675,7 @@ mod tests {
             Command::ImportWorld(import::ImportOptions {
                 accept: true,
                 world_profile: None,
-                pinned: false,
+                latest: false,
                 no_vmap_approval: false,
                 client_data: Some("/games/wow/Data".to_string()),
                 profile_shards: vec![],
@@ -1673,7 +1695,7 @@ mod tests {
             Command::ImportWorld(import::ImportOptions {
                 accept: false,
                 world_profile: None,
-                pinned: false,
+                latest: false,
                 no_vmap_approval: false,
                 client_data: None,
                 profile_shards: profile_shards.clone(),
@@ -1776,7 +1798,7 @@ mod tests {
             USAGE_ALL.contains("Eastern Kingdoms and Kalimdor"),
             "{USAGE_ALL}"
         );
-        for option in ["full-world", "--world-profile alliance-single", "--pinned"] {
+        for option in ["full-world", "--world-profile alliance-single", "--latest"] {
             assert!(USAGE_ALL.contains(option), "{USAGE_ALL}");
         }
         assert!(USAGE_ALL.contains("populated World Shard"), "{USAGE_ALL}");
