@@ -101,7 +101,7 @@ arguments. So a new Release changes nothing for a folder until [`lyracore
 update`](#update-a-project-folder) runs there, and `lyracore --version` in a folder says which Release
 runs it. `update`, `init` and `help` always run in the Release that the link names. If the folder's
 Release is not installed, only `update`, `stop`, `status` and `logs` run there, and every other command
-says what to do.
+says what to do. An earlier Release refuses the commands and options that came after it.
 
 #### Update a project folder
 
