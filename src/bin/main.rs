@@ -61,6 +61,30 @@ fn command_name(args: &[String]) -> String {
         .join(" ")
 }
 
+/// The installed Release that the current project folder names, if it is not this one. A new Release
+/// thus changes nothing for a folder until `lyracore update` runs there.
+fn release_of_the_folder(command: &Command, release: &Release) -> Option<Release> {
+    let wanted = match command {
+        Command::Update { .. } => false,
+        Command::Version => true,
+        _ => command.place() != cmd::Place::Anywhere,
+    };
+    if !wanted {
+        return None;
+    }
+    // The command itself reports a folder that cannot be read.
+    let project = ProjectLayout::discover().ok()?;
+    cmd::init::other_release_of(&project, release)
+}
+
+/// Becomes the other Release's `lyracore`, with the same arguments. Returns only a failure.
+fn hand_over(release: &Release, args: &[String]) -> lyracore_cli::Error {
+    use std::os::unix::process::CommandExt;
+    let launcher = release.dir.join(Release::LAUNCHER);
+    let error = std::process::Command::new(&launcher).args(args).exec();
+    lyracore_cli::Error::Process(format!("cannot run {}: {error}", launcher.display()))
+}
+
 /// Refuse a command in the wrong kind of folder, and a project folder another Release made.
 /// The result keeps an update of the folder out while the command runs.
 fn check_place(
@@ -104,6 +128,9 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
     let http = LoopbackHttpClient;
     let release = Release::current()?;
     if let Some(release) = &release {
+        if let Some(other) = release_of_the_folder(&command, release) {
+            return Err(hand_over(&other, args));
+        }
         release.put_tools_first_on_path();
     }
     let _in_use = check_place(&command, args, release.as_ref())?;

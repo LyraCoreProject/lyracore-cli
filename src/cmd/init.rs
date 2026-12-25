@@ -138,7 +138,18 @@ fn next_steps(folder: &Path) -> String {
     )
 }
 
-/// Refuse a project folder that another Release made, and name the way on.
+/// The installed Release that the folder names, if it is not `release`. During an unfinished update
+/// there is none, because only `lyracore update` may go on.
+pub fn other_release_of(project: &ProjectLayout, release: &Release) -> Option<Release> {
+    super::update::project::require_finished(project).ok()?;
+    let record = ProjectRecord::read(&project.root).ok()?;
+    if record.names(release) {
+        return None;
+    }
+    release.installed_beside(&record.release, &record.core_commit)
+}
+
+/// Refuse a project folder whose Release is not installed, and name the way on.
 pub fn require_made_by(project: &ProjectLayout, release: &Release) -> Result<()> {
     let record = ProjectRecord::read(&project.root)?;
     match record.fit(release) {
@@ -150,25 +161,23 @@ pub fn require_made_by(project: &ProjectLayout, release: &Release) -> Result<()>
 pub(crate) fn refusal(record: &ProjectRecord, release: &Release, fit: Fit) -> Error {
     let made_by = &record.release;
     let this = &release.manifest.version;
-    let way_on = match fit {
-        Fit::Runs | Fit::Updates => {
-            "Run `lyracore update` in this folder to move the Realm to this Release. Accounts, \
-             Characters and the imported world stay."
-                .to_owned()
-        }
+    Error::ProjectLayout(match fit {
+        Fit::Runs | Fit::Updates => format!(
+            "LyraCore {made_by}, which runs this project folder, is not installed: run `lyracore \
+             update` to move the Realm to LyraCore {this} with its Accounts, Characters and world."
+        ),
         Fit::FolderIsNewer => format!(
-            "A Realm cannot go back to an earlier Release. Install LyraCore {made_by} or a later \
-             release of its line."
+            "this project folder needs LyraCore {made_by}, and this is LyraCore {this}. A Realm \
+             cannot go back to an earlier Release. Install LyraCore {made_by} or a later release of \
+             its line."
         ),
         Fit::OtherLine => format!(
-            "A Realm moves only to a later release of its own line, such as from 0.1.0 to 0.1.1. \
-             The migration guide for {this} says what you can carry over: {RELEASES_URL}. LyraCore \
-             {made_by} still runs this folder."
+            "this project folder needs LyraCore {made_by}, and this is LyraCore {this}. A Realm moves \
+             only to a later release of its own line, such as from 0.1.0 to 0.1.1. The migration \
+             guide for {this} says what you can carry over: {RELEASES_URL}. LyraCore {made_by} still \
+             runs this folder when it is installed."
         ),
-    };
-    Error::ProjectLayout(format!(
-        "this project folder was made by LyraCore {made_by}, and this is LyraCore {this}. {way_on}"
-    ))
+    })
 }
 
 #[cfg(test)]
@@ -250,8 +259,8 @@ mod tests {
     #[test]
     fn a_folder_from_another_release_names_the_way_on() {
         for (made_by, this, expected) in [
-            ("0.1.0", "0.1.1", "Run `lyracore update`"),
-            ("0.1.0", "0.1.3", "Run `lyracore update`"),
+            ("0.1.0", "0.1.1", "run `lyracore update`"),
+            ("0.1.0", "0.1.3", "run `lyracore update`"),
             ("0.1.2", "0.1.1", "cannot go back"),
             ("0.1.1", "0.1.1-rc.1", "cannot go back"),
             ("0.1.0", "0.2.0", "migration guide"),
@@ -275,15 +284,9 @@ mod tests {
             let folder = run(&tmp.path().join("realm"), Some(&old)).unwrap();
             let project = ProjectLayout::discover_from(&folder, Some(new.clone())).unwrap();
             let message = require_made_by(&project, &new).unwrap_err().to_string();
-            assert!(
-                message.contains(&format!("made by LyraCore {made_by}")),
-                "{message}"
-            );
-            assert!(
-                message.contains(&format!("this is LyraCore {this}")),
-                "{message}"
-            );
-            assert!(message.contains(expected), "{message}");
+            for expected in [made_by, this, expected] {
+                assert!(message.contains(expected), "{message}");
+            }
         }
     }
 

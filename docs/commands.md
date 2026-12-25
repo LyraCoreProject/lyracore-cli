@@ -93,10 +93,15 @@ which the Native Host also links; every glibc distribution from the same era shi
 `lyracore init FOLDER [--http-port PORT]` makes a project folder: `packages/` and `.lyracore/`, plus `.import/` once
 `import` runs. That is exactly what a Source Checkout git-ignores, so a project folder can later be
 copied into a checkout. Keys, the publisher identity and the Realm's data live in `.lyracore/`;
-`.lyracore/project.json` names the Release that runs the folder. After you install a later release
-of the same line, [`lyracore update`](#update-a-project-folder) moves the folder to it. Until then,
-only `update`, `stop`, `status` and `logs` run there. A folder that a newer release or another line
-made is refused.
+`.lyracore/project.json` names the Release that runs the folder.
+
+`lyracore` is a link to the Release that you installed last. In a folder that names another Release, it
+looks for that Release beside itself, in `releases/`, and runs its `bin/lyracore` with the same
+arguments. So a new Release changes nothing for a folder until [`lyracore
+update`](#update-a-project-folder) runs there, and `lyracore --version` in a folder says which Release
+runs it. `update`, `init` and `help` always run in the Release that the link names. If the folder's
+Release is not installed, only `update`, `stop`, `status` and `logs` run there, and every other command
+says what to do. An earlier Release refuses the commands and options that came after it.
 
 #### Update a project folder
 
