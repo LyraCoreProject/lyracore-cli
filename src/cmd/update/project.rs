@@ -9,7 +9,7 @@ use crate::cmd::packages::{self, apply::ApplyOptions, PackageState};
 use crate::http::HttpClient;
 use crate::proc::{CommandSpec, ProcessInspector, ProcessRunner};
 use crate::project::{ClientBind, Component, ProjectLayout, Topology};
-use crate::release::{Release, Version};
+use crate::release::Release;
 use crate::state::RuntimeState;
 use crate::{Error, Result};
 use rustix::fs::FlockOperation;
