@@ -413,7 +413,7 @@ impl Command {
                             let value = flags.next().ok_or_else(|| {
                                 Error::Usage("`update --version` needs a Release version, such as 0.1.1".into())
                             })?;
-                            version = Some((*value).to_string());
+                            version = Some(value.strip_prefix('v').unwrap_or(value).to_string());
                         }
                         other => return Err(Error::Usage(format!("`update` accepts --prerelease, --check and --version VERSION in a project folder, and --prerelease and --reset-mirror in a Source Checkout (got '{other}')"))),
                     }
@@ -2473,7 +2473,7 @@ mod tests {
             }
         );
         assert_eq!(
-            parse("update --version 0.1.2 --check").unwrap(),
+            parse("update --version v0.1.2 --check").unwrap(),
             Command::Update {
                 reset_mirror: false,
                 prerelease: false,
