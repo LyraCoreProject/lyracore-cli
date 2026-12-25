@@ -110,10 +110,18 @@ A checkout's own CLI refuses a project folder, and a Release's CLI refuses a che
 
 | In a project folder | In a Source Checkout |
 | --- | --- |
-| `start [--lan IP]` | `dev up [--lan IP]` |
+| `start [--lan IP] [--foreground]` | `dev up [--lan IP]` |
 | `stop [--forget]` | `dev down [--forget]` |
 | `status` | `dev status` |
 | `logs [--all]` | `dev logs` |
+
+`start --foreground` is for a service manager. It starts the Realm in the same way, then stays until
+the Native Host ends. It returns 0 if the Host saved every Character, for example after
+`lyracore stop`, and 1 after a crash or a failed start. Stop a service with its service manager. A
+`lyracore stop` in the first moments of a start can end the Host before it can confirm the stop, and
+the service manager then starts the Realm again. In a systemd service of `Type=notify`, it
+reports that the service is ready when the Realm is ready. It refuses a Realm that already runs.
+Ctrl+C ends only this command and leaves the Host running; use `stop`.
 
 `start` runs the Release's Native Host and publishes `share/module.wasm` with the Release's
 `spacetime`; it builds and preflights nothing. Then it claims the operator, runs
@@ -147,7 +155,7 @@ lyracore version
 lyracore doctor
 lyracore build [--version VERSION] [--out DIR] [--editor DIR]
 lyracore init FOLDER [--http-port PORT]
-lyracore start [--lan IP]
+lyracore start [--lan IP] [--foreground]
 lyracore stop [--forget]
 lyracore status
 lyracore logs [--all]
@@ -1638,10 +1646,10 @@ fix — never a failure, because a client is only needed for `lyracore import`, 
 `lyracore logs --all` to print the complete current console log and all retained tracing logs.
 Tracing rolls daily (UTC) in `.lyracore/logs/realm/host.YYYY-MM-DD.log` and keeps up to seven
 files. That is a file-count limit. The current day's file has no byte limit.
-Starting a new Host replaces `.lyracore/logs/spacetime.log.1` with the previous console log
-and opens a fresh `spacetime.log`. Console output can still grow during a run. Older duplicate
-files under `.lyracore/native-data/logs/` can still be present. Startup replaces
-`.lyracore/logs/publish.log` when it publishes again.
+Starting a new Host moves the previous console log to `.lyracore/logs/spacetime.log.1` and opens a
+fresh `spacetime.log`. The five previous logs stay, and `.5` is the oldest. Console output can still
+grow during a run. Older duplicate files under `.lyracore/native-data/logs/` can still be present.
+Startup replaces `.lyracore/logs/publish.log` when it publishes again.
 
 The Host logs at INFO by default. To collect more detail, stop the Realm, set
 `level = "debug"` in the `[logs]` section of `.lyracore/native-data/config.toml`, and start it

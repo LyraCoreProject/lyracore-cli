@@ -82,6 +82,31 @@ pub fn stop_action(recorded: Option<(&ProcessRecord, RecordedProcess)>) -> StopA
     }
 }
 
+/// Tells systemd that a service of `Type=notify` is ready. Does nothing outside one.
+fn notify_ready() -> Result<()> {
+    std::env::var_os("NOTIFY_SOCKET").map_or(Ok(()), |socket| notify(&socket))
+}
+
+fn notify(socket: &std::ffi::OsStr) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::{ffi::OsStrExt, net};
+    let address = match socket.as_bytes().strip_prefix(b"@") {
+        #[cfg(target_os = "linux")]
+        Some(name) => net::SocketAddr::from_abstract_name(name)?,
+        _ => net::SocketAddr::from_pathname(socket)?,
+    };
+    net::UnixDatagram::unbound()?.send_to_addr(b"READY=1", &address)?;
+    Ok(())
+}
+
+enum ReleaseStart {
+    Started(LoggedChild),
+    AlreadyRan,
+    /// Another command stopped the new Host before the Realm was ready, and the Host saved.
+    Stopped,
+}
+
 /// Tells the operator now and then what a wait is for.
 struct Progress {
     since: Instant,
@@ -219,13 +244,43 @@ impl DevManager {
 
     // ---- up ----
 
-    fn start_release(
+    /// Starts the Realm and stays until its Host ends. Fails unless the Host saved every Character.
+    pub fn run_in_foreground(
         &mut self,
         runner: &dyn ProcessRunner,
         inspector: &dyn ProcessInspector,
         http: &dyn HttpClient,
         bind: ClientBind,
     ) -> Result<()> {
+        match self.start_release(runner, inspector, http, bind)? {
+            ReleaseStart::Started(host) => {
+                notify_ready()?;
+                self.wait_for_end(host)
+            }
+            ReleaseStart::AlreadyRan => Err(Error::Process(format!(
+                "the Realm already runs, so this command cannot watch its Host. Run `{}` first",
+                self.project.stop_command()
+            ))),
+            // systemd starts a service again if it ends before it is ready, even with exit code 0.
+            ReleaseStart::Stopped => notify_ready(),
+        }
+    }
+
+    fn wait_for_end(&self, host: LoggedChild) -> Result<()> {
+        let ended = host.wait()?;
+        self.previous_native_stop()
+            .map_err(|error| Error::Process(format!("{error}. It ended with {ended}")))?;
+        println!("The Realm stopped cleanly.");
+        Ok(())
+    }
+
+    fn start_release(
+        &mut self,
+        runner: &dyn ProcessRunner,
+        inspector: &dyn ProcessInspector,
+        http: &dyn HttpClient,
+        bind: ClientBind,
+    ) -> Result<ReleaseStart> {
         // A second start must not rotate the log while the first is launching its Host.
         let _lock = RealmStartLock::acquire(&self.project.state_dir)?;
         let mut spawned = None;
@@ -238,12 +293,18 @@ impl DevManager {
             &mut spawned,
         );
         let Err(error) = result else {
-            return Ok(());
+            return Ok(spawned.map_or(ReleaseStart::AlreadyRan, ReleaseStart::Started));
         };
         let Some(child) = spawned else {
             return Err(error);
         };
-        eprintln!("Startup failed. Stopping the Native Host launched by this start.");
+        // Read this before the cleanup below sends a signal of its own.
+        let stopped = self.stop_was_logged();
+        if stopped {
+            eprintln!("The Realm was stopped before it was ready.");
+        } else {
+            eprintln!("Startup failed. Stopping the Native Host launched by this start.");
+        }
         if let Err(cleanup) = child.stop(self.shutdown_timeout) {
             return Err(Error::Process(format!(
                 "{error}\nNative Host cleanup: {cleanup}"
@@ -258,7 +319,11 @@ impl DevManager {
                 "{error}\nNative Host cleanup: {cleanup}"
             )));
         }
-        Err(error)
+        if stopped {
+            Ok(ReleaseStart::Stopped)
+        } else {
+            Err(error)
+        }
     }
 
     pub fn up(
@@ -270,7 +335,12 @@ impl DevManager {
         topology: Topology,
     ) -> Result<()> {
         if self.project.release().is_some() {
-            return self.start_release(runner, inspector, http, bind);
+            return match self.start_release(runner, inspector, http, bind)? {
+                ReleaseStart::Started(_) | ReleaseStart::AlreadyRan => Ok(()),
+                ReleaseStart::Stopped => Err(Error::Process(
+                    "the Realm does not run, because another command stopped it".into(),
+                )),
+            };
         }
         if self.project.has_native_host() {
             return self
