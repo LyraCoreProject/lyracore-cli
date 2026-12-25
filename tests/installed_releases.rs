@@ -275,3 +275,46 @@ fn a_download_that_cannot_be_used_changes_nothing() {
         assert!(record.contains("0.1.1"));
     }
 }
+
+#[test]
+fn a_command_and_an_update_of_one_folder_keep_each_other_out() {
+    use rustix::fs::{flock, FlockOperation};
+    let machine = Machine::new();
+    let folder = machine.folder_of("0.1.1", "b");
+    let state = folder.join(".lyracore");
+    let update = std::fs::File::create(state.join("update.lock")).unwrap();
+
+    flock(&update, FlockOperation::NonBlockingLockExclusive).unwrap();
+    for args in [&["import"][..], &["packages", "apply"], &["editor"]] {
+        let error = text(&machine.run(&folder, args).stderr);
+        assert!(
+            error.contains("`lyracore update` runs"),
+            "{args:?}: {error}"
+        );
+    }
+    flock(&update, FlockOperation::Unlock).unwrap();
+
+    // The command holds its lock until it ends: this `spacetime` waits for the file `go`.
+    std::fs::write(state.join("native-cli.toml"), "").unwrap();
+    let tool = machine.releases().join("lyracore-0.1.1/libexec/spacetime");
+    std::fs::write(
+        &tool,
+        "#!/bin/sh\n: > .lyracore/started\nwhile [ ! -e .lyracore/go ]; do sleep 0.05; done\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut sql = Command::new(machine.releases().join("lyracore-0.1.1/libexec/lyracore"))
+        .args(["sql", "SELECT 1"])
+        .current_dir(&folder)
+        .spawn()
+        .unwrap();
+    while !state.join("started").exists() {
+        assert!(sql.try_wait().unwrap().is_none(), "the command ended early");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let held = flock(&update, FlockOperation::NonBlockingLockExclusive).is_err();
+    std::fs::write(state.join("go"), "").unwrap();
+    assert!(sql.wait().unwrap().success());
+    assert!(held, "an update could begin while the command ran");
+    flock(&update, FlockOperation::NonBlockingLockExclusive).unwrap();
+}

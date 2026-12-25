@@ -16,6 +16,8 @@ use rustix::fs::FlockOperation;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+const RETURN_URL: &str =
+    "https://github.com/LyraCoreProject/lyracore-cli/blob/main/docs/commands.md#return-to-the-copy";
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 /// For the history and the snapshot that the publish and the first start write.
@@ -159,9 +161,15 @@ pub struct Lock(std::fs::File);
 
 impl Lock {
     pub(super) fn acquire(file: &Path, operation: FlockOperation, held: &str) -> Result<Self> {
-        let file = std::fs::File::create(file)?;
-        rustix::fs::flock(&file, operation).map_err(|_| Error::Process(held.into()))?;
-        Ok(Self(file))
+        let opened = std::fs::File::create(file)?;
+        rustix::fs::flock(&opened, operation).map_err(|error| {
+            Error::Process(if error == rustix::io::Errno::WOULDBLOCK {
+                held.into()
+            } else {
+                format!("cannot lock {}: {error}", file.display())
+            })
+        })?;
+        Ok(Self(opened))
     }
 }
 
@@ -249,9 +257,10 @@ impl Update<'_> {
         }
         let record = ProjectRecord::read(&self.project.root)?;
         if record.same_release(&journal.from) {
-            // The new Release did not run since, but the old one can have changed the data.
+            // The new Release did not run since, but the old one can have changed the data. The copy can
+            // still be the only one, if the Operator returned to it and did not finish.
+            self.backup.require_spare_copy()?;
             self.remove_journal()?;
-            self.backup.discard()?;
             return self.begin();
         }
         if !record.release.ends_with(PAUSED) {
@@ -432,7 +441,8 @@ impl Update<'_> {
              players can have used the new Release since the interruption. The logs are in {}. When \
              you have solved the problem, run `lyracore update` again. `lyracore update --version \
              VERSION` takes a later release of the line. The data from before the update is still in \
-             {}. The command reference says how to return to it.",
+             {}. To return to it, read \
+             {RETURN_URL}",
             journal.to,
             self.project.logs_dir.display(),
             self.backup.copy().display()
@@ -1406,6 +1416,48 @@ mod tests {
         assert_eq!(realm.made_by(), "0.1.1");
         assert_eq!(realm.saved("previous"), "played with 0.1.0");
         assert!(!realm.state_dir().join("backups/failed").exists());
+    }
+
+    /// The steps in docs/commands.md for a Realm that the new Release cannot start.
+    #[test]
+    fn the_operator_can_return_to_the_copy_after_an_update_that_died() {
+        let realm = Realm::running(ClientBind::Loopback);
+        realm.played_after_an_update_that_died("0.1.1", Publish::KillsTheUpdate);
+        realm.update("0.1.1", Publish::Fails).unwrap_err();
+        let state = realm.state_dir();
+        let copy = state.join("backups/update");
+        let runner = realm.stack.runner();
+        let inspector = realm.stack.inspector();
+        let _ = realm.dev("0.1.1").down(&runner, &inspector, false);
+        let given_up = state.join("backups/given-up");
+        fs::create_dir(&given_up).unwrap();
+        fs::rename(copy.join("project.json"), state.join("project.json")).unwrap();
+        fs::rename(state.join("native-data"), given_up.join("native-data")).unwrap();
+
+        // Half of the steps, and then an update: the copy is the only one now.
+        let error = realm.update("0.1.1", Publish::Works).unwrap_err();
+        assert!(error.to_string().contains("no record"), "{error}");
+        assert_eq!(realm.saved("update"), "old data");
+
+        fs::rename(copy.join("native-data"), state.join("native-data")).unwrap();
+        fs::remove_file(state.join("update.json")).unwrap();
+        require_finished(&realm.project("0.1.0")).unwrap();
+        realm
+            .dev("0.1.0")
+            .up(
+                &runner,
+                &inspector,
+                &FakeHttp::new(),
+                ClientBind::Loopback,
+                Topology::Single,
+            )
+            .unwrap();
+        assert_eq!(realm.made_by(), "0.1.0");
+        assert_eq!(fs::read_to_string(realm.data()).unwrap(), "old data");
+
+        realm.update("0.1.1", Publish::Works).unwrap();
+        realm.assert_updated("0.1.1");
+        assert!(given_up.join("native-data").exists());
     }
 
     #[test]
