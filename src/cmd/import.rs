@@ -20,7 +20,8 @@ pub struct ImportOptions {
     /// `--accept`: the consent above was given non-interactively.
     pub accept: bool,
     pub world_profile: Option<String>,
-    pub pinned: bool,
+    /// `--latest`: take the newest vmangos snapshot instead of the one in `vmangos.lock`.
+    pub latest: bool,
     pub no_vmap_approval: bool,
     /// `--client-data PATH`: where the 1.12.1 client's `Data/` directory is.
     pub client_data: Option<String>,
@@ -426,16 +427,19 @@ pub fn run_world(
     stage(
         1,
         total,
-        if options.pinned {
-            "verifying the pinned vmangos SQLite snapshot"
+        if options.latest {
+            "fetching the newest vmangos SQLite snapshot"
         } else {
-            "fetching the latest vmangos SQLite snapshot"
+            "verifying the tested vmangos SQLite snapshot"
         },
     );
+    if options.latest {
+        println!("   {UNTESTED_SNAPSHOT}");
+    }
     // Another fetch can replace current.json, even before this process gets to read it.
     // Use this fetch's own report for all destinations and modes.
     let report = timed_stage("vmangos snapshot", || {
-        runner.run_and_wait(&pull_command(project, options.pinned))
+        runner.run_and_wait(&pull_command(project, options.latest))
     })
     .map_err(|e| {
         stage_failure(
@@ -1171,16 +1175,20 @@ pub fn inspect_client_data(path: &Path) -> Result<Vec<String>> {
     Ok(notes)
 }
 
-fn pull_command(project: &ProjectLayout, pinned: bool) -> CommandSpec {
+const UNTESTED_SNAPSHOT: &str =
+    "This snapshot is not tested with this version of LyraCore. Parts of \
+     the world can be broken. Run `lyracore import` without --latest for the tested one.";
+
+fn pull_command(project: &ProjectLayout, latest: bool) -> CommandSpec {
     let command = CommandSpec::new("python3")
         .arg(project.pull_vmangos_script().display().to_string())
         .arg("--output")
         .arg(project.world_source_dir().display().to_string())
         .cwd(project.root.clone());
-    if pinned {
-        command.arg("--locked")
-    } else {
+    if latest {
         command
+    } else {
+        command.arg("--locked")
     }
 }
 
@@ -2754,7 +2762,7 @@ pub(crate) mod tests {
         ImportOptions {
             accept: true,
             world_profile: None,
-            pinned: false,
+            latest: false,
             no_vmap_approval: false,
             client_data: Some(path.to_string_lossy().to_string()),
             profile_shards: vec![],
@@ -3063,7 +3071,7 @@ pub(crate) mod tests {
             let options = ImportOptions {
                 accept: false,
                 world_profile: None,
-                pinned: false,
+                latest: false,
                 no_vmap_approval: false,
                 client_data: Some(data.to_string_lossy().to_string()),
                 profile_shards: vec![],
@@ -3096,7 +3104,7 @@ pub(crate) mod tests {
             let options = ImportOptions {
                 accept: false,
                 world_profile: None,
-                pinned: false,
+                latest: false,
                 no_vmap_approval: false,
                 client_data: Some(data.to_string_lossy().to_string()),
                 profile_shards: vec![],
@@ -3546,7 +3554,7 @@ pub(crate) mod tests {
         let options = ImportOptions {
             accept: false,
             world_profile: None,
-            pinned: false,
+            latest: false,
             no_vmap_approval: false,
             client_data: Some(data.to_string_lossy().to_string()),
             profile_shards: vec![],
@@ -3573,7 +3581,7 @@ pub(crate) mod tests {
         let options = ImportOptions {
             accept: false,
             world_profile: None,
-            pinned: false,
+            latest: false,
             no_vmap_approval: false,
             client_data: Some(data.to_string_lossy().to_string()),
             profile_shards: vec![],
@@ -3619,7 +3627,6 @@ pub(crate) mod tests {
         let stack = healthy();
         let mut options = accepted(&client_data(&tmp));
         options.world_profile = Some("alliance-single".into());
-        options.pinned = true;
         run_world(
             &project,
             &stack.runner(),
@@ -3640,6 +3647,29 @@ pub(crate) mod tests {
         assert!(rendered(&checks)
             .iter()
             .any(|c| c.ends_with("check_world_content [0,1,36,369]")));
+    }
+
+    #[test]
+    fn only_latest_leaves_the_locked_snapshot() {
+        for latest in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let project = checkout(&tmp);
+            set_topology(&project, Topology::Single);
+            let stack = healthy();
+            let mut options = accepted(&client_data(&tmp));
+            options.latest = latest;
+            run_world(
+                &project,
+                &stack.runner(),
+                &FakeHttp::new(),
+                &ScriptedPrompt::new(&[]),
+                &options,
+            )
+            .unwrap();
+            let calls = rendered(&stack);
+            let fetch = &calls[pos(&calls, "pull-vmangos.py")];
+            assert_eq!(fetch.contains("--locked"), !latest, "{fetch}");
+        }
     }
 
     #[test]
@@ -4302,7 +4332,7 @@ pub(crate) mod tests {
     // ---- the client path ----
 
     #[test]
-    fn pinned_import_keeps_its_fetch_report_across_the_client_prompt() {
+    fn an_import_keeps_its_fetch_report_across_the_client_prompt() {
         struct ConcurrentFetch<'a>(&'a ProjectLayout, PathBuf);
         impl Prompt for ConcurrentFetch<'_> {
             fn ask(&self, _: &str) -> Result<String> {
@@ -4313,13 +4343,13 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         set_topology(&project, Topology::Single);
-        let pinned = ".import/vmangos/pinned.sqlite";
+        let fetched = ".import/vmangos/fetched.sqlite";
         let commit = "a".repeat(40);
-        std::fs::write(project.root.join(pinned), b"pinned").unwrap();
+        std::fs::write(project.root.join(fetched), b"fetched").unwrap();
         let stack = healthy().with_stdout(
             "pull-vmangos.py",
             &serde_json::json!({
-                "sqlite_path": pinned, "commit": commit,
+                "sqlite_path": fetched, "commit": commit,
             })
             .to_string(),
         );
@@ -4330,14 +4360,13 @@ pub(crate) mod tests {
             &ConcurrentFetch(&project, client_data(&tmp)),
             &ImportOptions {
                 accept: true,
-                pinned: true,
                 ..Default::default()
             },
         )
         .unwrap();
         let calls = rendered(&stack);
         for mode in ["--print-scope-maps", "--source-sha", "--go-models"] {
-            assert!(calls[pos(&calls, mode)].contains(pinned), "{mode}");
+            assert!(calls[pos(&calls, mode)].contains(fetched), "{mode}");
         }
         assert!(calls[pos(&calls, "--source-sha")].contains(&commit));
     }
@@ -4396,7 +4425,7 @@ pub(crate) mod tests {
         let options = ImportOptions {
             accept: true,
             world_profile: None,
-            pinned: false,
+            latest: false,
             no_vmap_approval: false,
             client_data: Some(tmp.path().join("nope").to_string_lossy().to_string()),
             profile_shards: vec![],
