@@ -104,11 +104,12 @@ made is refused.
 Characters, the imported world, Packages and World Editor edits stay. `lyracore update --check` prints
 the steps and changes nothing.
 
-1. It checks that the Realm can be moved: the release line, the free disk, and that no systemd service
-   runs the Realm. If a service does, it prints the three commands to use instead.
+1. It checks that the Realm can be moved: the release line, the free disk, that the data holds no link
+   and is on the disk of the project folder, and that no systemd service runs the Realm. If a service
+   does, it prints the three commands to use instead.
 2. It stops the Realm, which saves every Character.
 3. It copies `native-data`, `native-jwt`, `native-owner-token` and `project.json` from `.lyracore/` to
-   `.lyracore/backups/update/`, and syncs the copy to the disk. On Btrfs and XFS the copy shares its
+   `.lyracore/backups/update/`, and syncs the copy to the disk. No Host can start meanwhile. On Btrfs and XFS the copy shares its
    blocks with the original and takes almost no space. Elsewhere the check in step 1 asks for the size
    of the data plus 2 GiB.
 4. It starts the Realm with the new Release. That publishes the Module and then calls
@@ -119,24 +120,34 @@ the steps and changes nothing.
    leaves the Realm running or stopped as it was.
 
 If step 4, 5 or 6 fails, the update stops the Host, puts the copy back and starts the old Release if the
-Realm ran before. The data that the update left goes to `.lyracore/backups/failed/`, until the next
-successful update. A restore only renames folders, so it also works on a full disk.
+Realm ran before. The data that the update left goes to `.lyracore/backups/failed/`, or `failed-2/` and so
+on if that exists. No update deletes it, because players can have been in it. Delete it yourself. A restore
+only renames folders, so it also works on a full disk.
 
 An update can also die, for example in a power failure. `.lyracore/update.json` exists from the end of
-step 3 to the end of step 7, and other commands refuse to run while it does.
+step 3 to the end of step 7, and other commands refuse to run while it does. From step 4 to step 6,
+`project.json` names no Release, so the CLI of 0.1.0, which does not know `update.json`, refuses the
+folder too.
 
-| The update died | What is on the disk | What to run |
+| The update died | What is on the disk | What `lyracore update` does then |
 | --- | --- | --- |
-| Before or in step 2 | The data is untouched | `lyracore start` with the old Release, or `lyracore update` |
-| In step 3 | The data is untouched, with an incomplete copy | The same. The next update deletes the incomplete copy |
-| In step 4, between the publish and the repair | Data of the new Release that is not repaired, and the complete copy | `lyracore update` publishes again and repairs. If that fails, it puts the copy back |
-| Elsewhere in step 4 or 5 | Data that the new Release can have changed, and the complete copy | `lyracore update` goes on from step 4. If that fails, it puts the copy back |
-| In step 6 | The same, and `project.json` names the old or the new Release, never half of one | `lyracore update` goes on from step 4 or step 7 |
-| In step 7 | The updated Realm, with the copy under one of its two names | `lyracore update` finishes the step |
-| While it put the copy back | Each part is in `.lyracore/` or still in the copy | `lyracore update` puts the rest back |
+| Before or in step 2 | The data is untouched | It begins again. `lyracore start` with the old Release works too |
+| In step 3 | The data is untouched, with an incomplete copy | The same. It deletes the incomplete copy first |
+| In step 4, before the repair succeeded | Data that the new Release can have changed, and the complete copy | It does step 4 again. If a step fails, it puts the copy back |
+| In step 5, or before step 6 is complete | Data that the new Release opened to players, and the complete copy | It goes on from step 4. If a step fails, the data stays as it is |
+| In step 7 | The updated Realm, with the copy under one of its two names | It finishes the step |
+| While it put the copy back | Each part is in `.lyracore/` or still in the copy | It puts the rest back |
 
-An interrupted update goes on instead of back, because the new Release can have run since, with players in
-it. If you run it with an earlier Release than the one that began it, it goes back.
+The Host outlives an update that dies, so players can go on in the new Release for hours. Once the publish
+and the repair have succeeded, a later run therefore never puts the copy back. If Packages or `import check`
+fail then, the folder moves to the new Release, and the update names the step to repeat. If the start fails,
+the folder stays between the Releases until `lyracore update` succeeds. An earlier Release than the one that
+began the update changes nothing then. Before the repair has succeeded, an earlier Release puts the copy
+back.
+
+To give up that play and return to the copy yourself, stop the Realm. Move `native-data`, `native-jwt` and
+`native-owner-token` out of `.lyracore/`. Move the same three and `project.json` from
+`.lyracore/backups/update/` into it, and delete `.lyracore/update.json`.
 
 To return to the data from before a successful update, stop the Realm. Then replace the three data parts
 and `project.json` in `.lyracore/` with those in `.lyracore/backups/previous/`, and start the Realm with

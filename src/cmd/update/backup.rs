@@ -10,6 +10,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 pub(super) const DATA: &str = "native-data";
+const RECORD: &str = "project.json";
 
 /// The parts of `.lyracore/` that nothing can make again. The data comes first: a restore moves it
 /// first, and `restore_begun` reads that.
@@ -54,34 +55,75 @@ impl Backup {
         self.dir().join("previous")
     }
 
-    /// What a failed update left.
-    pub(super) fn failed(&self) -> PathBuf {
-        self.dir().join("failed")
+    /// Where a restore puts what the update left, until the restore is complete.
+    fn set_aside(&self) -> PathBuf {
+        self.copy().join("failed")
+    }
+
+    /// What failed updates left, the oldest first. Players can have been in it, so only the Operator
+    /// deletes it.
+    pub(super) fn failed(&self) -> Result<Vec<PathBuf>> {
+        let mut found = Vec::new();
+        for number in 1.. {
+            let path = self.failed_dir(number);
+            if !exists(&path)? {
+                break;
+            }
+            found.push(path);
+        }
+        Ok(found)
+    }
+
+    fn failed_dir(&self, number: usize) -> PathBuf {
+        self.dir().join(match number {
+            1 => "failed".to_owned(),
+            _ => format!("failed-{number}"),
+        })
     }
 
     pub(super) fn has_data(&self) -> Result<bool> {
         exists(&self.state_dir.join(DATA))
     }
 
-    /// Refuses parts that a rename inside `.lyracore/` could not put back.
-    pub(super) fn require_movable(&self) -> Result<()> {
-        let device = fs::metadata(&self.state_dir)?.dev();
-        for part in PARTS {
-            let path = self.state_dir.join(part);
-            if !exists(&path)? {
-                continue;
-            }
-            let metadata = fs::symlink_metadata(&path)?;
-            if metadata.file_type().is_symlink() || metadata.dev() != device {
-                return Err(Error::State(format!(
-                    "{} is a link or is on another disk, so an update could not put it back after a \
-                     failure. Move it into {} first. Nothing was changed.",
-                    path.display(),
-                    self.state_dir.display()
-                )));
-            }
+    /// Without a journal, a copy is from an update that stopped before it changed anything. Refuses if
+    /// the folder shows otherwise.
+    pub(super) fn require_spare_copy(&self) -> Result<()> {
+        let only_copy = exists(&self.copy().join(DATA))? && !self.has_data()?;
+        if only_copy || exists(&self.set_aside().join(DATA))? {
+            return Err(Error::State(format!(
+                "{} holds data of this Realm, but there is no record of the update that put it there. \
+                 Move it out of {} or put it back yourself first. Nothing was changed.",
+                self.copy().display(),
+                self.dir().display()
+            )));
         }
         Ok(())
+    }
+
+    /// Refuses what a rename inside `.lyracore/` could not put back, and any link in the data: its
+    /// copy would lead to the same file, which the new Release changes.
+    pub(super) fn require_movable(&self) -> Result<()> {
+        let device = fs::metadata(&self.state_dir)?.dev();
+        let mut unmovable = None;
+        if exists(&self.dir())? {
+            let backups = fs::symlink_metadata(self.dir())?;
+            if !backups.is_dir() || backups.dev() != device {
+                unmovable = Some(self.dir());
+            }
+        }
+        for part in PARTS {
+            if unmovable.is_none() {
+                unmovable = find_unmovable(&self.state_dir.join(part), device)?;
+            }
+        }
+        match unmovable {
+            Some(path) => Err(Error::State(format!(
+                "{} is a link, a special file or on another disk, so an update could not put it back \
+                 after a failure. Put the real file or folder in its place first. Nothing was changed.",
+                path.display()
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// The bytes that a full copy takes.
@@ -97,9 +139,16 @@ impl Backup {
         Ok(total)
     }
 
+    /// Makes the lock file as the Host does, so that a Host that starts later finds it locked.
     pub(super) fn lock_data(&self) -> Result<DataLock> {
-        let file = match File::open(self.state_dir.join(DATA).join("spacetime.pid")) {
+        let opened = File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(self.state_dir.join(DATA).join("spacetime.pid"));
+        let file = match opened {
             Ok(file) => file,
+            // A restore that was interrupted has moved the whole folder away.
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(DataLock(None)),
             Err(error) => return Err(error.into()),
         };
@@ -120,7 +169,7 @@ impl Backup {
         let copy = self.copy();
         create_private_dir(&copy)?;
         // A restore on a full disk must not need to make it.
-        create_private_dir(&self.failed())?;
+        create_private_dir(&self.set_aside())?;
         let mut copied = Vec::new();
         let mut links = Links::new();
         for part in PARTS {
@@ -130,11 +179,7 @@ impl Backup {
                 copied.push(part.to_owned());
             }
         }
-        // For an Operator who puts this copy back by hand. A restore never needs it.
-        fs::copy(
-            self.state_dir.join("project.json"),
-            copy.join("project.json"),
-        )?;
+        fs::copy(self.state_dir.join(RECORD), copy.join(RECORD))?;
         sync_tree(&copy)?;
         sync_dir(&self.dir())?;
         sync_dir(&self.state_dir)?;
@@ -156,52 +201,60 @@ impl Backup {
         Ok(false)
     }
 
-    /// Puts the copy back with renames, so it needs no disk space. It deletes neither the copy nor
-    /// what the update left. After an interruption, a second call does the rest.
-    pub(super) fn put_back(&self, copied: &[String]) -> Result<()> {
-        let failed = self.failed();
-        if !self.restore_begun(copied)? {
-            for part in PARTS {
-                remove(&failed.join(part))?;
-            }
-        }
-        create_private_dir(&failed)?;
+    /// Puts the copy back with renames, so it needs no disk space, and returns where the data that the
+    /// update left is. After an interruption, a second call does the rest.
+    pub(super) fn put_back(&self, copied: &[String]) -> Result<Option<PathBuf>> {
+        let set_aside = self.set_aside();
         for part in PARTS {
             let live = self.state_dir.join(part);
             let saved = self.copy().join(part);
-            let set_aside = failed.join(part);
+            let aside = set_aside.join(part);
             let in_copy = copied.iter().any(|copied| copied == part);
             if in_copy && !exists(&saved)? {
                 continue;
             }
             if exists(&live)? {
-                if exists(&set_aside)? {
+                if exists(&aside)? {
                     return Err(Error::State(format!(
                         "both {} and {} exist. Move the one that you do not need out of {}.",
                         live.display(),
-                        set_aside.display(),
+                        aside.display(),
                         self.state_dir.display()
                     )));
                 }
-                fs::rename(&live, &set_aside)?;
-                sync_dir(&failed)?;
+                create_private_dir(&set_aside)?;
+                fs::rename(&live, &aside)?;
+                sync_dir(&set_aside)?;
             }
             if in_copy {
                 fs::rename(&saved, &live)?;
             }
             sync_dir(&self.state_dir)?;
         }
-        self.discard()
+        // The record is last, so the folder names the old Release only when its data is complete.
+        let record = self.copy().join(RECORD);
+        if exists(&record)? {
+            fs::rename(record, self.state_dir.join(RECORD))?;
+            sync_dir(&self.state_dir)?;
+        }
+        if exists(&set_aside.join(DATA))? {
+            fs::rename(&set_aside, self.failed_dir(self.failed()?.len() + 1))?;
+            sync_dir(&self.dir())?;
+        }
+        self.discard()?;
+        Ok(self.failed()?.pop())
     }
 
     /// Keeps the copy of a successful update as the one backup.
     pub(super) fn keep(&self) -> Result<()> {
         if exists(&self.copy())? {
+            // Fails if it holds anything, and then the backup keeps it.
+            let _ = fs::remove_dir(self.set_aside());
             remove(&self.previous())?;
             fs::rename(self.copy(), self.previous())?;
             sync_dir(&self.dir())?;
         }
-        remove(&self.failed())
+        Ok(())
     }
 }
 
@@ -245,11 +298,40 @@ fn at(path: &Path, what: &str, error: &std::io::Error) -> Error {
     Error::State(format!("{what} {}: {error}", path.display()))
 }
 
+/// `None` for something that is gone: a Host that still runs deletes its old history.
+fn if_present<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn find_unmovable(path: &Path, device: u64) -> Result<Option<PathBuf>> {
+    let Some(metadata) = if_present(fs::symlink_metadata(path))? else {
+        return Ok(None);
+    };
+    let kind = metadata.file_type();
+    if metadata.dev() != device || !(kind.is_dir() || kind.is_file()) {
+        return Ok(Some(path.to_owned()));
+    }
+    if kind.is_dir() {
+        for entry in if_present(fs::read_dir(path))?.into_iter().flatten() {
+            if let Some(found) = find_unmovable(&entry?.path(), device)? {
+                return Ok(Some(found));
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn size_of(path: &Path, seen: &mut Links) -> Result<u64> {
-    let metadata = fs::symlink_metadata(path)?;
+    let Some(metadata) = if_present(fs::symlink_metadata(path))? else {
+        return Ok(0);
+    };
     if metadata.is_dir() {
         let mut total = 0;
-        for entry in fs::read_dir(path)? {
+        for entry in if_present(fs::read_dir(path))?.into_iter().flatten() {
             total += size_of(&entry?.path(), seen)?;
         }
         return Ok(total);
@@ -271,10 +353,6 @@ fn copy_tree(from: &Path, to: &Path, clone: bool, links: &mut Links) -> Result<(
             copy_tree(&entry.path(), &to.join(entry.file_name()), clone, links)?;
         }
         fs::set_permissions(to, metadata.permissions())?;
-        return Ok(());
-    }
-    if kind.is_symlink() {
-        std::os::unix::fs::symlink(fs::read_link(from)?, to)?;
         return Ok(());
     }
     if !kind.is_file() {
@@ -380,14 +458,13 @@ mod tests {
     fn a_copy_holds_every_part_and_keeps_shared_objects_shared() {
         let tmp = TempDir::new().unwrap();
         let backup = backup(&tmp);
-        std::os::unix::fs::symlink("log", tmp.path().join("native-data/link")).unwrap();
         let log = tmp.path().join("native-data/log");
         let mut permissions = fs::metadata(&log).unwrap().permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o600);
         fs::set_permissions(&log, permissions).unwrap();
 
-        // "log" is 3 bytes for the link itself, and the shared object counts once.
-        assert_eq!(backup.size().unwrap(), 7 + 3 + 6 + 3 + 5);
+        // The shared object counts once.
+        assert_eq!(backup.size().unwrap(), 7 + 6 + 3 + 5);
         for clone in [false, true] {
             let copied = backup.make(clone).unwrap();
             assert_eq!(copied, PARTS);
@@ -397,10 +474,6 @@ mod tests {
             assert_eq!(read(copy.join("native-jwt/id_ecdsa")), "key");
             assert_eq!(read(copy.join("native-owner-token")), "token");
             assert_eq!(read(copy.join("project.json")), "{}");
-            assert_eq!(
-                fs::read_link(copy.join("native-data/link")).unwrap(),
-                Path::new("log")
-            );
             let mode = fs::metadata(copy.join("native-data/log")).unwrap().mode();
             assert_eq!(mode & 0o777, 0o600);
             let shared = fs::metadata(copy.join("native-data/snapshots/a")).unwrap();
@@ -417,52 +490,59 @@ mod tests {
         let copied = backup.make(false).unwrap();
         fs::write(tmp.path().join("native-data/log"), "new log").unwrap();
         fs::create_dir(tmp.path().join("native-jwt")).unwrap();
-        let older = backup.failed().join("native-data/older");
-        fs::create_dir_all(older.parent().unwrap()).unwrap();
-        fs::write(&older, "").unwrap();
+        fs::write(tmp.path().join("project.json"), "paused").unwrap();
+        // An earlier failed update.
+        fs::create_dir_all(backup.failed_dir(1).join(DATA)).unwrap();
+        fs::write(backup.failed_dir(1).join("native-data/log"), "older log").unwrap();
 
-        backup.put_back(&copied).unwrap();
+        let left = backup.put_back(&copied).unwrap().unwrap();
 
         assert_eq!(read(tmp.path().join("native-data/log")), "old log");
         assert_eq!(read(tmp.path().join("native-owner-token")), "token");
+        assert_eq!(read(tmp.path().join("project.json")), "{}");
         assert!(!tmp.path().join("native-jwt").exists());
-        assert_eq!(read(backup.failed().join("native-data/log")), "new log");
-        assert!(backup.failed().join("native-jwt").is_dir());
-        assert!(!older.exists());
+        assert_eq!(left, backup.failed_dir(2));
+        assert_eq!(read(left.join("native-data/log")), "new log");
+        assert!(left.join("native-jwt").is_dir());
+        assert_eq!(
+            read(backup.failed_dir(1).join("native-data/log")),
+            "older log"
+        );
         assert!(!backup.copy().exists());
+        // The step after the last rename can be interrupted too.
+        assert_eq!(backup.put_back(&copied).unwrap(), Some(left));
     }
 
     #[test]
     fn a_restore_that_stops_between_any_two_renames_can_finish() {
-        // Each step is one rename of the data and the token, in the order that a restore makes them.
-        for done in 1..=4 {
+        // Each step is one rename, in the order that a restore makes them.
+        for done in 1..=6 {
             let tmp = TempDir::new().unwrap();
             let backup = backup(&tmp);
             fs::remove_dir_all(tmp.path().join("native-jwt")).unwrap();
             let copied = backup.make(false).unwrap();
             fs::write(tmp.path().join("native-data/log"), "new log").unwrap();
             fs::write(tmp.path().join("native-owner-token"), "new token").unwrap();
-            fs::create_dir_all(backup.failed()).unwrap();
-            let steps = ["native-data", "native-owner-token"].map(|part| {
-                [
-                    (tmp.path().join(part), backup.failed().join(part)),
-                    (backup.copy().join(part), tmp.path().join(part)),
-                ]
-            });
-            for (from, to) in steps.iter().flatten().take(done) {
+            let mut steps = Vec::new();
+            for part in ["native-data", "native-owner-token"] {
+                steps.push((tmp.path().join(part), backup.set_aside().join(part)));
+                steps.push((backup.copy().join(part), tmp.path().join(part)));
+            }
+            steps.push((backup.copy().join(RECORD), tmp.path().join(RECORD)));
+            steps.push((backup.set_aside(), backup.failed_dir(1)));
+            for (from, to) in steps.iter().take(done) {
                 fs::rename(from, to).unwrap();
             }
             assert!(backup.restore_begun(&copied).unwrap(), "after {done}");
 
-            backup.put_back(&copied).unwrap();
+            let left = backup.put_back(&copied).unwrap().unwrap();
 
             assert_eq!(read(tmp.path().join("native-data/log")), "old log");
             assert_eq!(read(tmp.path().join("native-owner-token")), "token");
-            assert_eq!(read(backup.failed().join("native-data/log")), "new log");
-            assert_eq!(
-                read(backup.failed().join("native-owner-token")),
-                "new token"
-            );
+            assert_eq!(read(tmp.path().join(RECORD)), "{}");
+            assert_eq!(left, backup.failed_dir(1));
+            assert_eq!(read(left.join("native-data/log")), "new log");
+            assert_eq!(read(left.join("native-owner-token")), "new token");
             assert!(!backup.copy().exists());
         }
     }
@@ -472,10 +552,9 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let backup = backup(&tmp);
         let copied = backup.make(false).unwrap();
-        fs::create_dir_all(backup.failed()).unwrap();
         fs::rename(
             tmp.path().join("native-data"),
-            backup.failed().join("native-data"),
+            backup.set_aside().join("native-data"),
         )
         .unwrap();
         fs::remove_file(backup.copy().join("native-owner-token")).unwrap();
@@ -493,14 +572,15 @@ mod tests {
         let backup = backup(&tmp);
         for text in ["first", "second"] {
             fs::write(tmp.path().join("native-data/log"), text).unwrap();
+            fs::create_dir_all(backup.failed_dir(1)).unwrap();
             backup.make(false).unwrap();
-            fs::create_dir_all(backup.failed()).unwrap();
             // The second call is the one after an interruption.
             backup.keep().unwrap();
             backup.keep().unwrap();
             assert_eq!(read(backup.previous().join("native-data/log")), text);
             assert!(!backup.copy().exists());
-            assert!(!backup.failed().exists());
+            assert!(!backup.previous().join("failed").exists());
+            assert!(backup.failed_dir(1).exists());
         }
     }
 
@@ -508,11 +588,16 @@ mod tests {
     fn data_that_a_host_uses_cannot_be_locked() {
         let tmp = TempDir::new().unwrap();
         let backup = backup(&tmp);
-        drop(backup.lock_data().unwrap());
         let pid_file = tmp.path().join("native-data/spacetime.pid");
+        let exclusive = rustix::fs::FlockOperation::NonBlockingLockExclusive;
+        // A Host that starts during the copy finds the lock, although no Host made the file.
+        let lock = backup.lock_data().unwrap();
+        let host = File::open(&pid_file).unwrap();
+        assert!(rustix::fs::flock(&host, exclusive).is_err());
+        drop(lock);
         fs::write(&pid_file, "42").unwrap();
         drop(backup.lock_data().unwrap());
-        let host = File::open(&pid_file).unwrap();
+        assert_eq!(read(pid_file), "42");
         rustix::fs::flock(&host, rustix::fs::FlockOperation::LockExclusive).unwrap();
         let error = backup.lock_data().err().unwrap().to_string();
         assert!(error.contains("a Native Host uses the data"), "{error}");
@@ -526,6 +611,40 @@ mod tests {
         fs::rename(tmp.path().join("native-data"), tmp.path().join("elsewhere")).unwrap();
         std::os::unix::fs::symlink("elsewhere", tmp.path().join("native-data")).unwrap();
         let error = backup.require_movable().unwrap_err().to_string();
-        assert!(error.contains("is a link"), "{error}");
+        assert!(error.contains("native-data is a link"), "{error}");
+    }
+
+    #[test]
+    fn a_link_inside_the_data_or_for_the_backups_is_refused() {
+        for link in ["native-data/snapshots/c", "native-jwt/link", "backups"] {
+            let tmp = TempDir::new().unwrap();
+            let backup = backup(&tmp);
+            std::os::unix::fs::symlink("elsewhere", tmp.path().join(link)).unwrap();
+            let error = backup.require_movable().unwrap_err().to_string();
+            assert!(error.contains(&format!("{link} is a link")), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_the_host_deletes_meanwhile_does_not_count() {
+        let tmp = TempDir::new().unwrap();
+        let gone = tmp.path().join("gone");
+        assert_eq!(size_of(&gone, &mut Links::new()).unwrap(), 0);
+        assert_eq!(find_unmovable(&gone, 0).unwrap(), None);
+    }
+
+    #[test]
+    fn a_copy_that_can_be_the_only_one_is_not_spare() {
+        let tmp = TempDir::new().unwrap();
+        let backup = backup(&tmp);
+        backup.make(false).unwrap();
+        backup.require_spare_copy().unwrap();
+        let live = tmp.path().join(DATA);
+        fs::rename(&live, backup.set_aside().join(DATA)).unwrap();
+        assert!(backup.require_spare_copy().is_err());
+        fs::rename(backup.copy().join(DATA), &live).unwrap();
+        assert!(backup.require_spare_copy().is_err());
+        fs::rename(backup.set_aside().join(DATA), tmp.path().join("moved")).unwrap();
+        backup.require_spare_copy().unwrap();
     }
 }
