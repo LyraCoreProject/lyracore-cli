@@ -3,7 +3,7 @@ use std::process::Command;
 use tempfile::TempDir;
 
 #[test]
-fn status_repeats_the_low_disk_warning_of_the_running_log() {
+fn status_repeats_the_low_disk_warning_of_the_daily_host_log() {
     let tmp = TempDir::new().unwrap();
     let release = tmp.path().join("releases/lyracore-0.1.1");
     let cli = release.join("libexec/lyracore");
@@ -20,7 +20,7 @@ fn status_repeats_the_low_disk_warning_of_the_running_log() {
     )
     .unwrap();
     let state = tmp.path().join("realm/.lyracore");
-    std::fs::create_dir_all(state.join("logs")).unwrap();
+    std::fs::create_dir_all(state.join("logs/realm")).unwrap();
     std::fs::write(
         state.join("project.json"),
         // Port 1 keeps the test away from a Realm on this machine.
@@ -38,7 +38,7 @@ fn status_repeats_the_low_disk_warning_of_the_running_log() {
         shown
     };
     std::fs::write(
-        state.join("logs/spacetime.log"),
+        state.join("logs/realm/host.2026-12-26.log"),
         "WARN Replica 1 is low on disk space: 5 MiB free, 999999999999 MiB needed. Free some\n",
     )
     .unwrap();

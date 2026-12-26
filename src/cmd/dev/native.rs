@@ -279,6 +279,24 @@ fn low_disk_warning(needed: Option<u64>, free: Option<u64>) -> Option<String> {
 }
 
 impl DevManager {
+    fn needed_mib(&self) -> Option<u64> {
+        if self.project.release().is_none() {
+            return needed_mib(
+                &self.project.log_file(Component::Spacetime),
+                self.state.native_log_start.unwrap_or(0),
+            );
+        }
+        // The Host of a Release logs to a file for each day. Just after midnight the last warning
+        // can be in the file before the newest.
+        let directory = self.project.logs_dir.join(RELEASE_LOG_SUBDIR);
+        let files = crate::cmd::logs::rolling_files(&directory).ok()?;
+        files
+            .iter()
+            .rev()
+            .take(2)
+            .find_map(|log| needed_mib(log, 0))
+    }
+
     pub(super) fn stop_was_logged(&self) -> bool {
         let log = self.project.log_file(Component::Spacetime);
         self.state
@@ -665,10 +683,7 @@ impl DevManager {
         );
         let data_dir = self.project.state_dir.join("native-data");
         if let Some(warning) = low_disk_warning(
-            needed_mib(
-                &self.project.log_file(Component::Spacetime),
-                self.state.native_log_start.unwrap_or(0),
-            ),
+            self.needed_mib(),
             // The Host measures the volume of `replicas`, which it makes at its first start.
             free_mib(&data_dir.join("replicas")).or_else(|| free_mib(&data_dir)),
         ) {
@@ -742,6 +757,29 @@ mod tests {
         assert_eq!(low_disk_warning(Some(6250), Some(6250)), None);
         assert_eq!(low_disk_warning(None, Some(1)), None);
         assert!(free_mib(tmp.path()).is_some());
+    }
+
+    #[test]
+    fn a_release_reads_the_low_disk_warning_from_the_hosts_daily_log() {
+        let tmp = TempDir::new().unwrap();
+        let project = release_project(&tmp);
+        let directory = project.logs_dir.join(RELEASE_LOG_SUBDIR);
+        let dev = DevManager::new(project).unwrap();
+        assert_eq!(dev.needed_mib(), None);
+        fs::create_dir_all(&directory).unwrap();
+        let log = |day: u8, needed: u32| {
+            let line = format!(
+                "WARN Replica 1 is low on disk space: 1 MiB free, {needed} MiB needed. A\n"
+            );
+            fs::write(directory.join(format!("host.2026-12-{day}.log")), line).unwrap();
+        };
+        log(24, 6000);
+        log(25, 6250);
+        assert_eq!(dev.needed_mib(), Some(6250));
+        fs::write(directory.join("host.2026-12-26.log"), "INFO started\n").unwrap();
+        assert_eq!(dev.needed_mib(), Some(6250));
+        fs::write(directory.join("host.2026-12-27.log"), "INFO started\n").unwrap();
+        assert_eq!(dev.needed_mib(), None);
     }
 
     #[test]
