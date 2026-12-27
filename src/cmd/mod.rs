@@ -970,7 +970,7 @@ fn parse_import_check(args: &[&str]) -> Result<Command> {
     Ok(Command::ImportCheck { profile_shards })
 }
 
-/// `dev up [--single] [--lan <IP>]`, in either order.
+/// `dev up [--single] [--lan <IP> | --vpn <IP>]`, in either order.
 ///
 /// The two options are orthogonal — `--single` chooses how many databases, `--lan` chooses who can
 /// reach the two client-facing ports — so refusing to combine them would only mean a contributor
@@ -986,13 +986,17 @@ fn parse_start(args: &[&str]) -> Result<Command> {
                 foreground = true;
                 tail
             }
-            ["--lan", ip, tail @ ..] => {
+            ["--lan", ip, tail @ ..] if bind == ClientBind::Loopback => {
                 bind = ClientBind::parse_lan(ip)?;
+                tail
+            }
+            ["--vpn", ip, tail @ ..] if bind == ClientBind::Loopback => {
+                bind = ClientBind::parse_vpn(ip)?;
                 tail
             }
             _ => {
                 return Err(Error::Usage(
-                    "usage: lyracore start [--lan IP] [--foreground]".into(),
+                    "usage: lyracore start [--lan IP | --vpn IP] [--foreground]".into(),
                 ))
             }
         };
@@ -1009,6 +1013,24 @@ fn parse_dev_up(args: &[&str]) -> Result<Command> {
                 topology = Topology::Single;
                 rest = tail;
             }
+            "--lan" | "--vpn" if bind != ClientBind::Loopback => {
+                return Err(Error::Usage(
+                    "`dev up` takes one address, from either --lan or --vpn".to_string(),
+                ))
+            }
+            "--vpn" => match tail.split_first() {
+                Some((ip, after)) if !ip.starts_with('-') => {
+                    bind = ClientBind::parse_vpn(ip)?;
+                    rest = after;
+                }
+                _ => {
+                    return Err(Error::Usage(
+                        "`dev up --vpn` needs this machine's VPN address, e.g. \
+                         `dev up --vpn 100.101.102.103`"
+                            .to_string(),
+                    ))
+                }
+            },
             "--lan" => match tail.split_first() {
                 Some((ip, after)) if !ip.starts_with('-') => {
                     bind = ClientBind::parse_lan(ip)?;
@@ -1024,7 +1046,8 @@ fn parse_dev_up(args: &[&str]) -> Result<Command> {
             },
             other => {
                 return Err(Error::Usage(format!(
-                    "unknown `dev up` option '{other}' — the only ones are --single and --lan <IP>"
+                    "unknown `dev up` option '{other}' — the only ones are --single, --lan <IP> \
+                     and --vpn <IP>"
                 )))
             }
         }
@@ -1424,6 +1447,35 @@ mod tests {
         }
         for line in ["start --lan", "start --lan 8.8.8.8", "start now"] {
             assert!(parse(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn vpn_takes_a_shared_range_address_and_excludes_lan() {
+        let host = |line: &str| match parse(line) {
+            Ok(Command::Start { bind, .. } | Command::DevUp { bind, .. }) => bind.host(),
+            other => panic!("`{line}`: {other:?}"),
+        };
+        for line in [
+            "start --vpn 100.101.102.103",
+            "start --foreground --vpn 100.101.102.103",
+            "dev up --vpn 100.101.102.103",
+        ] {
+            assert_eq!(host(line), "100.101.102.103", "{line}");
+        }
+        for start in ["start", "dev up"] {
+            for options in [
+                "--vpn",
+                "--vpn 0.0.0.0",
+                "--vpn 203.0.113.7",
+                "--lan 100.101.102.103",
+                "--lan 192.168.1.50 --vpn 100.101.102.103",
+                "--vpn 100.101.102.103 --lan 192.168.1.50",
+            ] {
+                let line = format!("{start} {options}");
+                let error = parse(&line).unwrap_err();
+                assert_eq!(error.exit_code(), crate::error::EXIT_USAGE, "{line}");
+            }
         }
     }
 

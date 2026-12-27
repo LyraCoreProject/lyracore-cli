@@ -545,8 +545,8 @@ impl Update<'_> {
         let mut command = CommandSpec::new(launcher.to_string_lossy())
             .arg("start")
             .cwd(&self.project.root);
-        if let ClientBind::Lan(ip) = ClientBind::from_recorded(client_host) {
-            command = command.arg("--lan").arg(ip.to_string());
+        if let Some((option, ip)) = ClientBind::from_recorded(client_host).option() {
+            command = command.arg(option).arg(ip.to_string());
         }
         match self.tools.runner.run_streaming(&command) {
             Ok(()) => format!("The Realm runs again with LyraCore {}.", from.release),
@@ -1278,6 +1278,19 @@ mod tests {
         assert_eq!(realm.spawns(), 2);
         assert_eq!(realm.stack.terminated().len(), 1);
         assert!(realm.old_starts().is_empty());
+    }
+
+    #[test]
+    fn a_realm_on_a_vpn_address_keeps_it_through_an_update_and_a_return() {
+        const VPN: &str = "100.101.102.103";
+        let realm = Realm::running(ClientBind::parse_vpn(VPN).unwrap());
+
+        realm.update("0.1.1", Publish::Fails).unwrap_err();
+        assert_eq!(realm.old_starts(), [format!("start --vpn {VPN}")]);
+
+        let realm = Realm::running(ClientBind::parse_vpn(VPN).unwrap());
+        realm.update("0.1.1", Publish::Works).unwrap();
+        assert_eq!(realm.state().client_host, VPN);
     }
 
     #[test]

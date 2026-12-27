@@ -226,7 +226,8 @@ user who owns it. If a service runs the Realm, stop the service first.
    Solve that, then paste them again. They go on where they stopped.
 
 4. Start the Realm with the old Release, which must be installed. Give the same options as before the
-   update, such as `--lan IP`, or start the service. You can delete the `given-up-…` folders later.
+   update, such as `--lan IP` or `--vpn IP`, or start the service. You can delete the `given-up-…` folders
+   later.
 
 <!-- return-to-the-copy:end -->
 
@@ -246,7 +247,7 @@ A checkout's own CLI refuses a project folder, and a Release's CLI refuses a che
 
 | In a project folder | In a Source Checkout |
 | --- | --- |
-| `start [--lan IP] [--foreground]` | `dev up [--lan IP]` |
+| `start [--lan IP \| --vpn IP] [--foreground]` | `dev up [--lan IP \| --vpn IP]` |
 | `stop [--forget]` | `dev down [--forget]` |
 | `status` | `dev status` |
 | `logs [--all]` | `dev logs` |
@@ -291,14 +292,14 @@ lyracore version
 lyracore doctor
 lyracore build [--version VERSION] [--out DIR] [--editor DIR]
 lyracore init FOLDER [--http-port PORT]
-lyracore start [--lan IP] [--foreground]
+lyracore start [--lan IP | --vpn IP] [--foreground]
 lyracore stop [--forget]
 lyracore status
 lyracore logs [--all]
 lyracore bindings [--check]
 lyracore preflight
 lyracore publish [DATABASE ...] [--skip-preflight] [--server URL]
-lyracore dev up [--single] [--lan IP]
+lyracore dev up [--single] [--lan IP | --vpn IP]
 lyracore dev watch [--whole]
 lyracore dev status
 lyracore dev logs [spacetime|gateway] [--all]
@@ -1235,8 +1236,8 @@ Runtime files live in the git-ignored `.lyracore/` — `state.json` for the proc
 
 A Core checkout with `native-host/prepare-host.py` selects the native runtime. `dev up` builds
 that pinned host, starts its HTTP endpoint on `127.0.0.1:3000`, and opens the logon and world
-listeners on ports 3724 and 8085. `--lan` changes only the two game listener addresses. The host
-owns all three listeners. No Gateway process starts.
+listeners on ports 3724 and 8085. `--lan` and `--vpn` change only the two game listener
+addresses. The host owns all three listeners. No Gateway process starts.
 
 Startup runs preflight, publishes one Shard named `lyracore`, claims the Operator, installs its
 GUID range and sets the Realm address. It checks for an actual WoW world authentication
@@ -1557,10 +1558,20 @@ Other devices on this network can reach the Realm. Keep LyraCore 0.1 off the int
 
 **SpacetimeDB stays on loopback.** Its default address is `127.0.0.1:3000`. The LAN address must be
 private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`); a public address or `0.0.0.0` is a usage
-error, not a wildcard bind. A running gateway cannot be rebound — switching modes is refused, with
+error, not a wildcard bind. An address that this machine does not have is refused before anything
+starts. A running gateway cannot be rebound — switching modes is refused, with
 the `dev down` to run first, rather than reported as "already up".
 
 LAN mode supports local development. It uses the Accounts and passwords you provision.
+
+### `--vpn <IP>` — let the machines in your VPN in
+
+Tailscale and some other VPNs give each machine an address in `100.64.0.0/10`. `--vpn` accepts only that
+range and otherwise works as `--lan` does. `--lan` refuses the range, because some internet providers use
+it between the router and the internet. For a VPN with addresses in the three private ranges, use `--lan`.
+One start takes one of the two options.
+
+Everybody in the VPN can reach the Realm. Connect the VPN before you start the Realm.
 
 ### `dev smoke`
 
@@ -1581,7 +1592,7 @@ It performs no fixture restoration or automatic Account provisioning.
 
 `LYRACORE_WIRE_HARNESS_DIR=/path/to/wire-harness` selects a local checkout. The CLI reports the
 override each time. Smoke requires running local processes and uses the recorded client
-address, including LAN mode.
+address, including a `--lan` or `--vpn` address.
 
 ### Sharded out of the box, on purpose
 
@@ -1760,7 +1771,7 @@ Three things that fail independently:
 
 - **process identity** — the recorded PID is still the process this CLI started (its start
   time too, not just "a PID exists");
-- **the endpoint** — it answers where it was bound, which in `--lan` mode is the LAN address, not
+- **the endpoint** — it answers where it was bound, which with `--lan` or `--vpn` is that address, not
   loopback;
 - **the databases** — **every** fixture database is actually published on the node
   (`spacetime describe`: schema only, no rows, no writes) — all four in the default topology, just

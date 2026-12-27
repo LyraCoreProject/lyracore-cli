@@ -25,6 +25,14 @@ pub enum ClientBind {
     Loopback,
     /// A private-LAN IPv4 address of this machine, from `dev up --lan <IP>`.
     Lan(Ipv4Addr),
+    /// An address of this machine in `100.64.0.0/10`, from `--vpn <IP>`.
+    Vpn(Ipv4Addr),
+}
+
+/// `100.64.0.0/10` (RFC 6598). Tailscale uses it, and so do some internet providers.
+fn is_shared(ip: Ipv4Addr) -> bool {
+    let [first, second, ..] = ip.octets();
+    first == 100 && (64..128).contains(&second)
 }
 
 impl ClientBind {
@@ -32,7 +40,16 @@ impl ClientBind {
     pub fn host(&self) -> String {
         match self {
             ClientBind::Loopback => Ipv4Addr::LOCALHOST.to_string(),
-            ClientBind::Lan(ip) => ip.to_string(),
+            ClientBind::Lan(ip) | ClientBind::Vpn(ip) => ip.to_string(),
+        }
+    }
+
+    /// The option and address that select this bind, or `None` for the default.
+    pub fn option(&self) -> Option<(&'static str, Ipv4Addr)> {
+        match self {
+            ClientBind::Loopback => None,
+            ClientBind::Lan(ip) => Some(("--lan", *ip)),
+            ClientBind::Vpn(ip) => Some(("--vpn", *ip)),
         }
     }
 
@@ -48,6 +65,12 @@ impl ClientBind {
                 "--lan needs a private IPv4 address of this machine, got '{raw}'"
             ))
         })?;
+        if is_shared(ip) {
+            return Err(Error::Usage(format!(
+                "--lan refuses {ip}: some VPNs use this range, but some internet providers do too. \
+                 If it is this machine's address in a private VPN such as Tailscale, use `--vpn {ip}`."
+            )));
+        }
         if !ip.is_private() {
             return Err(Error::Usage(format!(
                 "--lan refuses {ip}: it is not a private-LAN address. Use one of this machine's \
@@ -59,11 +82,26 @@ impl ClientBind {
         Ok(ClientBind::Lan(ip))
     }
 
-    /// A restored `client_host` from `state.json`. Anything that is not a private address — a
-    /// hand-edited state file, or the loopback default — reads back as loopback.
+    /// Parse `--vpn <IP>`. Only `100.64.0.0/10` is accepted.
+    pub fn parse_vpn(raw: &str) -> Result<Self> {
+        match raw.trim().parse() {
+            Ok(ip) if is_shared(ip) => Ok(ClientBind::Vpn(ip)),
+            Ok(ip) if ip.is_private() => Err(Error::Usage(format!(
+                "--vpn accepts only addresses in 100.64.0.0/10. For {ip}, use `--lan {ip}`, also in a VPN."
+            ))),
+            _ => Err(Error::Usage(format!(
+                "--vpn needs this machine's VPN address in 100.64.0.0/10, got '{raw}'. LyraCore must \
+                 never be published to a public address."
+            ))),
+        }
+    }
+
+    /// A restored `client_host` from `state.json`. Anything that neither `--lan` nor `--vpn`
+    /// accepts reads back as loopback.
     pub fn from_recorded(host: &str) -> Self {
         match host.parse::<Ipv4Addr>() {
             Ok(ip) if ip.is_private() => ClientBind::Lan(ip),
+            Ok(ip) if is_shared(ip) => ClientBind::Vpn(ip),
             _ => ClientBind::Loopback,
         }
     }
@@ -449,7 +487,7 @@ impl ProjectLayout {
     pub const EDITOR_PIN: &'static str = ".lyracore-editor-rev";
 
     // The database is loopback in every mode. Only the two client-facing ports follow the
-    // `ClientBind` chosen by `dev up [--lan IP]`.
+    // `ClientBind` chosen by `dev up [--lan IP | --vpn IP]`.
     pub const STDB_PORT: u16 = 3000;
     pub const LOGON_PORT: u16 = 3724;
     pub const WORLD_PORT: u16 = 8085;
@@ -930,6 +968,35 @@ mod tests {
                 "--lan {refused} must be a usage error"
             );
         }
+    }
+
+    #[test]
+    fn vpn_accepts_the_shared_range_only() {
+        for ok in ["100.64.0.0", "100.101.102.103", "100.127.255.255"] {
+            let vpn = ClientBind::parse_vpn(ok).unwrap();
+            assert_eq!(vpn.host(), ok);
+            assert_eq!(ClientBind::from_recorded(ok), vpn);
+            let refusal = ClientBind::parse_lan(ok).unwrap_err().to_string();
+            assert!(refusal.contains(&format!("`--vpn {ok}`")), "{refusal}");
+        }
+        for refused in [
+            "100.63.255.255",
+            "100.128.0.0",
+            "99.64.0.1",
+            "101.64.0.1",
+            "203.0.113.7",
+            "0.0.0.0",
+            "127.0.0.1",
+            "fd7a:115c:a1e0::1",
+            "",
+        ] {
+            let error = ClientBind::parse_vpn(refused).unwrap_err();
+            assert_eq!(error.exit_code(), crate::error::EXIT_USAGE, "{refused}");
+            assert!(ClientBind::parse_lan(refused).is_err(), "{refused}");
+            assert_eq!(ClientBind::from_recorded(refused), ClientBind::Loopback);
+        }
+        let refusal = ClientBind::parse_vpn("10.8.0.2").unwrap_err().to_string();
+        assert!(refusal.contains("`--lan 10.8.0.2`"), "{refusal}");
     }
 
     #[test]

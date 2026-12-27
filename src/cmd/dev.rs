@@ -373,6 +373,9 @@ impl DevManager {
             return self.status(runner, inspector);
         }
 
+        if gateway != ComponentStatus::Healthy {
+            self.require_local_address(inspector)?;
+        }
         self.ensure_spacetime(runner, inspector, &spacetime)?;
         self.build_gateway(runner)?;
         self.publish(runner)?;
@@ -411,10 +414,10 @@ impl DevManager {
         self.verify_topology()?;
         println!("✓ the Realm is up for Account provisioning and world import.");
         println!("  Before play, run `lyracore import`, then `lyracore dev check`.");
-        if let ClientBind::Lan(ip) = &self.bind {
+        if let Some((_, ip)) = self.bind.option() {
             println!(
-                "  LAN mode: clients on this network use realmlist {ip}. SpacetimeDB stays on \
-                 127.0.0.1 — only the logon and world ports are reachable from the LAN."
+                "  Clients on this network use realmlist {ip}. SpacetimeDB stays on 127.0.0.1 — \
+                 only the logon and world ports are reachable from the network."
             );
         }
         self.status(runner, inspector)
@@ -462,11 +465,21 @@ impl DevManager {
             "the running gateway is bound to {} and a running process cannot be rebound; \
              `lyracore dev down` first, then start it the way you want ({}).",
             ProjectLayout::world_bind(&self.bind),
-            match wanted {
-                ClientBind::Loopback => "lyracore dev up".to_string(),
-                ClientBind::Lan(ip) => format!("lyracore dev up --lan {ip}"),
+            match wanted.option() {
+                None => "lyracore dev up".to_string(),
+                Some((option, ip)) => format!("lyracore dev up {option} {ip}"),
             }
         )))
+    }
+
+    fn require_local_address(&self, inspector: &dyn ProcessInspector) -> Result<()> {
+        match self.bind.option() {
+            Some((option, ip)) if !inspector.has_address(ip) => Err(Error::Process(format!(
+                "{option}: {ip} is not an address of this machine now. Compare it with `ip addr` \
+                 (Linux) or `ifconfig` (macOS). If it is a VPN address, connect the VPN first."
+            ))),
+            _ => Ok(()),
+        }
     }
 
     fn ensure_spacetime(
@@ -982,8 +995,11 @@ impl DevManager {
             };
             println!("  {:<10} {}", component.as_str(), line);
         }
-        if let ClientBind::Lan(ip) = &self.bind {
-            println!("  {:<10} LAN — clients connect to realmlist {ip}", "bind");
+        if let Some((option, ip)) = self.bind.option() {
+            println!(
+                "  {:<10} {option} — clients connect to realmlist {ip}",
+                "bind"
+            );
         }
         // The third thing that can be wrong, independently of every PID and every port: a database
         // the stack is supposed to be serving was never published (or was published to another
