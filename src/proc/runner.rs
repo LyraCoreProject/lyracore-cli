@@ -20,6 +20,15 @@ impl LoggedChild {
         }
     }
 
+    /// Waits for the process to end and says how it ended.
+    pub(crate) fn wait(self) -> Result<String> {
+        match self {
+            Self::Real(mut child) => Ok(child.wait()?.to_string()),
+            #[cfg(test)]
+            Self::Fake(..) => Ok("signal: 9 (SIGKILL)".into()),
+        }
+    }
+
     /// During startup we can still prove ownership without ps. An unreaped child holds its PID
     /// until we wait for it. Never signal after a startup probe has reaped it.
     pub(crate) fn stop(self, timeout: std::time::Duration) -> Result<()> {

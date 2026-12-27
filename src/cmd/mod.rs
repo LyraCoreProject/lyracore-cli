@@ -21,7 +21,7 @@ pub mod update;
 
 use crate::project::{ClientBind, Component, ProjectLayout, Topology};
 use crate::{Error, Result};
-use account::PasswordSource;
+use account::{AccountChange, PasswordSource};
 use import::{ImportOptions, VmapOptions};
 
 pub mod help;
@@ -71,7 +71,8 @@ pub enum Command {
     DevDown {
         forget: bool,
     },
-    AccountCreate {
+    Account {
+        change: AccountChange,
         user: String,
         source: PasswordSource,
     },
@@ -133,6 +134,10 @@ pub enum Command {
     Update {
         reset_mirror: bool,
         prerelease: bool,
+        /// Print the steps of a project folder update and change nothing.
+        check: bool,
+        /// The Release to move a project folder to.
+        version: Option<String>,
     },
     Build(build::BuildOptions),
     Init {
@@ -141,6 +146,7 @@ pub enum Command {
     },
     Start {
         bind: ClientBind,
+        foreground: bool,
     },
     Stop {
         forget: bool,
@@ -190,13 +196,7 @@ impl Command {
                 })?)?,
             }),
             ["init", ..] => Err(Error::Usage("usage: lyracore init FOLDER [--http-port PORT]".into())),
-            ["start"] => Ok(Command::Start {
-                bind: ClientBind::Loopback,
-            }),
-            ["start", "--lan", ip] => Ok(Command::Start {
-                bind: ClientBind::parse_lan(ip)?,
-            }),
-            ["start", ..] => Err(Error::Usage("usage: lyracore start [--lan IP]".into())),
+            ["start", rest @ ..] => parse_start(rest),
             ["stop"] => Ok(Command::Stop { forget: false }),
             ["stop", "--forget"] => Ok(Command::Stop { forget: true }),
             ["stop", ..] => Err(Error::Usage("usage: lyracore stop [--forget]".into())),
@@ -284,20 +284,9 @@ impl Command {
                 "unknown `dev` subcommand '{other}'. Expected up, watch, status, check, logs, smoke, or down"
             ))),
 
-            ["account", "create", user] => Ok(Command::AccountCreate {
-                user: (*user).to_string(),
-                source: PasswordSource::Tty,
-            }),
-            ["account", "create", user, "--password-stdin"] => Ok(Command::AccountCreate {
-                user: (*user).to_string(),
-                source: PasswordSource::Stdin,
-            }),
-            ["account", "create"] => Err(Error::Usage(
-                "`account create` needs a username".to_string(),
-            )),
-            ["account", ..] => Err(Error::Usage(
-                "`account` supports: create USER [--password-stdin]".to_string(),
-            )),
+            ["account", "create", rest @ ..] => parse_account(AccountChange::Create, rest),
+            ["account", "password", rest @ ..] => parse_account(AccountChange::Password, rest),
+            ["account", ..] => Err(Error::Usage(ACCOUNT_USAGE.into())),
 
             // Two verbs since #104: `world` (the full import) and `vmaps` (collision only). Bare
             // `import` is an ALIAS of `import world` rather than a separate arm: this parser is
@@ -403,14 +392,24 @@ impl Command {
             ["update", flags @ ..] => {
                 let mut reset_mirror = false;
                 let mut prerelease = false;
-                for flag in flags {
+                let mut check = false;
+                let mut version = None;
+                let mut flags = flags.iter();
+                while let Some(flag) = flags.next() {
                     match *flag {
                         "--reset-mirror" if !reset_mirror => reset_mirror = true,
                         "--prerelease" if !prerelease => prerelease = true,
-                        other => return Err(Error::Usage(format!("`update` accepts --reset-mirror and --prerelease (got '{other}')"))),
+                        "--check" if !check => check = true,
+                        "--version" if version.is_none() => {
+                            let value = flags.next().ok_or_else(|| {
+                                Error::Usage("`update --version` needs a Release version, such as 0.1.1".into())
+                            })?;
+                            version = Some(value.strip_prefix('v').unwrap_or(value).to_string());
+                        }
+                        other => return Err(Error::Usage(format!("`update` accepts --prerelease, --check and --version VERSION in a project folder, and --prerelease and --reset-mirror in a Source Checkout (got '{other}')"))),
                     }
                 }
-                Ok(Command::Update { reset_mirror, prerelease })
+                Ok(Command::Update { reset_mirror, prerelease, check, version })
             }
 
             [other, ..] => Err(Error::Usage(format!("unknown command '{other}'"))),
@@ -474,7 +473,7 @@ impl Command {
             Command::Stop { .. } => Place::ProjectFolder("lyracore dev down"),
             Command::Status => Place::ProjectFolder("lyracore dev status"),
             Command::Logs { .. } => Place::ProjectFolder("lyracore dev logs"),
-            Command::AccountCreate { .. }
+            Command::Account { .. }
             | Command::CharacterGm { .. }
             | Command::Sql { .. }
             | Command::ImportWorld(_)
@@ -492,7 +491,8 @@ impl Command {
             | Command::PackagesDisable { .. }
             | Command::PackagesRemove { .. }
             | Command::PackagesApply(_)
-            | Command::PackagesConfig(_) => Place::Either,
+            | Command::PackagesConfig(_)
+            | Command::Update { .. } => Place::Either,
             Command::Doctor
             | Command::Preflight
             | Command::Bindings { .. }
@@ -507,9 +507,25 @@ impl Command {
             | Command::ClientSync
             | Command::ClientPack { .. }
             | Command::PackagesNew { .. }
-            | Command::Update { .. }
             | Command::Build(_) => Place::SourceCheckout,
         }
+    }
+
+    /// Whether this command does nothing without the project's Realm, and always sends it the
+    /// Operator's token. Commands that find the Realm themselves are not here.
+    pub fn needs_the_realm(&self) -> bool {
+        matches!(
+            self,
+            Command::Sql { .. }
+                | Command::Account { .. }
+                | Command::CharacterGm { .. }
+                | Command::ImportWorld(_)
+                | Command::ImportCheck { .. }
+                | Command::ImportVmaps { .. }
+                | Command::DevCheck
+                | Command::DevSmoke { .. }
+                | Command::PackagesConfig(_)
+        )
     }
 
     /// Refuse a command run in the wrong kind of folder, naming the command that fits.
@@ -944,6 +960,22 @@ fn parse_packages_name_and_yes(verb: &str, args: &[&str]) -> Result<(String, boo
     })
 }
 
+const ACCOUNT_USAGE: &str =
+    "`account` supports: create USER [--password-stdin], password USER [--password-stdin]";
+
+fn parse_account(change: AccountChange, args: &[&str]) -> Result<Command> {
+    let (user, source) = match args {
+        [user] => (user, PasswordSource::Tty),
+        [user, "--password-stdin"] => (user, PasswordSource::Stdin),
+        _ => return Err(Error::Usage(ACCOUNT_USAGE.into())),
+    };
+    Ok(Command::Account {
+        change,
+        user: (*user).to_string(),
+        source,
+    })
+}
+
 fn parse_import_check(args: &[&str]) -> Result<Command> {
     let mut profile_shards = Vec::new();
     let mut rest = args;
@@ -967,6 +999,30 @@ fn parse_import_check(args: &[&str]) -> Result<Command> {
 /// The two options are orthogonal — `--single` chooses how many databases, `--lan` chooses who can
 /// reach the two client-facing ports — so refusing to combine them would only mean a contributor
 /// debugging a sharded realm from a LAN client had to go back to hand-rolling the launch.
+fn parse_start(args: &[&str]) -> Result<Command> {
+    let mut bind = ClientBind::Loopback;
+    let mut foreground = false;
+    let mut rest = args;
+    loop {
+        rest = match rest {
+            [] => return Ok(Command::Start { bind, foreground }),
+            ["--foreground", tail @ ..] => {
+                foreground = true;
+                tail
+            }
+            ["--lan", ip, tail @ ..] => {
+                bind = ClientBind::parse_lan(ip)?;
+                tail
+            }
+            _ => {
+                return Err(Error::Usage(
+                    "usage: lyracore start [--lan IP] [--foreground]".into(),
+                ))
+            }
+        };
+    }
+}
+
 fn parse_dev_up(args: &[&str]) -> Result<Command> {
     let mut bind = ClientBind::Loopback;
     let mut topology = Topology::Sharded;
@@ -1002,6 +1058,7 @@ fn parse_dev_up(args: &[&str]) -> Result<Command> {
 
 fn parse_import_world(args: &[&str]) -> Result<Command> {
     let mut options = ImportOptions::default();
+    let mut pinned = false;
     let mut rest = args;
     while let Some((head, tail)) = rest.split_first() {
         match *head {
@@ -1009,8 +1066,13 @@ fn parse_import_world(args: &[&str]) -> Result<Command> {
                 options.no_vmap_approval = true;
                 rest = tail;
             }
+            "--latest" => {
+                options.latest = true;
+                rest = tail;
+            }
+            // Commands written for 0.1.0 can carry this flag. The locked snapshot is now the default.
             "--pinned" => {
-                options.pinned = true;
+                pinned = true;
                 rest = tail;
             }
             "--world-profile" => match tail.split_first() {
@@ -1060,7 +1122,7 @@ fn parse_import_world(args: &[&str]) -> Result<Command> {
             other if other.starts_with('-') => {
                 return Err(Error::Usage(format!(
                     "unknown `import` option '{other}' — the options are --accept, --client-data \
-                     PATH, --pinned, --no-vmap-approval, --world-profile NAME, and --profile-shard PROFILE=SHARD"
+                     PATH, --latest, --no-vmap-approval, --world-profile NAME, and --profile-shard PROFILE=SHARD"
                 )))
             }
             other => {
@@ -1070,6 +1132,13 @@ fn parse_import_world(args: &[&str]) -> Result<Command> {
                 )))
             }
         }
+    }
+    if pinned && options.latest {
+        return Err(Error::Usage(
+            "`import` takes --pinned or --latest, not both. --pinned selects the tested snapshot, \
+             which is the default. --latest selects the newest one"
+                .to_string(),
+        ));
     }
     Ok(Command::ImportWorld(options))
 }
@@ -1163,6 +1232,7 @@ mod tests {
             &["account", "create", "ALICE"],
             &["editor"],
             &["packages", "apply"],
+            &["update"],
         ] {
             command(args).check_place(&project, args[0]).unwrap();
         }
@@ -1307,7 +1377,8 @@ mod tests {
         );
         assert_eq!(
             parse("account create TEST --password-stdin").unwrap(),
-            Command::AccountCreate {
+            Command::Account {
+                change: AccountChange::Create,
                 user: "TEST".to_string(),
                 source: PasswordSource::Stdin,
             }
@@ -1318,11 +1389,33 @@ mod tests {
     fn account_create_without_the_flag_prompts_instead() {
         assert_eq!(
             parse("account create TEST").unwrap(),
-            Command::AccountCreate {
+            Command::Account {
+                change: AccountChange::Create,
                 user: "TEST".to_string(),
                 source: PasswordSource::Tty,
             }
         );
+    }
+
+    #[test]
+    fn account_password_is_its_own_command() {
+        for (line, source) in [
+            ("account password TEST", PasswordSource::Tty),
+            (
+                "account password TEST --password-stdin",
+                PasswordSource::Stdin,
+            ),
+        ] {
+            assert_eq!(
+                parse(line).unwrap(),
+                Command::Account {
+                    change: AccountChange::Password,
+                    user: "TEST".to_string(),
+                    source,
+                }
+            );
+        }
+        assert!(parse("account password TEST hunter2").is_err());
     }
 
     #[test]
@@ -1335,6 +1428,27 @@ mod tests {
             }
         );
         assert!(parse("dev logs realm-core").is_err());
+    }
+
+    #[test]
+    fn start_takes_lan_and_foreground_in_any_order() {
+        let lan = || ClientBind::parse_lan("192.168.1.50").unwrap();
+        for (line, bind, foreground) in [
+            ("start", ClientBind::Loopback, false),
+            ("start --foreground", ClientBind::Loopback, true),
+            ("start --lan 192.168.1.50", lan(), false),
+            ("start --lan 192.168.1.50 --foreground", lan(), true),
+            ("start --foreground --lan 192.168.1.50", lan(), true),
+        ] {
+            assert_eq!(
+                parse(line).unwrap(),
+                Command::Start { bind, foreground },
+                "{line}"
+            );
+        }
+        for line in ["start --lan", "start --lan 8.8.8.8", "start now"] {
+            assert!(parse(line).is_err(), "{line}");
+        }
     }
 
     #[test]
@@ -1540,12 +1654,21 @@ mod tests {
             parse("import --pinned --world-profile alliance-single").unwrap(),
             Command::ImportWorld(ImportOptions {
                 world_profile: Some("alliance-single".into()),
-                pinned: true,
                 ..Default::default()
             })
         );
         assert!(parse("import --world-profile instances").is_err());
-        assert!(parse("import --latest").is_err());
+        assert_eq!(parse("import --pinned").unwrap(), parse("import").unwrap());
+        for both in ["import --pinned --latest", "import world --latest --pinned"] {
+            assert!(matches!(parse(both), Err(Error::Usage(_))), "{both}");
+        }
+        assert_eq!(
+            parse("import --latest").unwrap(),
+            Command::ImportWorld(ImportOptions {
+                latest: true,
+                ..Default::default()
+            })
+        );
         for command in ["import", "import world"] {
             assert_eq!(
                 parse(&format!("{command} --no-vmap-approval")).unwrap(),
@@ -1569,7 +1692,7 @@ mod tests {
             Command::ImportWorld(import::ImportOptions {
                 accept: true,
                 world_profile: None,
-                pinned: false,
+                latest: false,
                 no_vmap_approval: false,
                 client_data: None,
                 profile_shards: vec![],
@@ -1580,7 +1703,7 @@ mod tests {
             Command::ImportWorld(import::ImportOptions {
                 accept: true,
                 world_profile: None,
-                pinned: false,
+                latest: false,
                 no_vmap_approval: false,
                 client_data: Some("/games/wow/Data".to_string()),
                 profile_shards: vec![],
@@ -1591,7 +1714,7 @@ mod tests {
             Command::ImportWorld(import::ImportOptions {
                 accept: true,
                 world_profile: None,
-                pinned: false,
+                latest: false,
                 no_vmap_approval: false,
                 client_data: Some("/games/wow/Data".to_string()),
                 profile_shards: vec![],
@@ -1611,7 +1734,7 @@ mod tests {
             Command::ImportWorld(import::ImportOptions {
                 accept: false,
                 world_profile: None,
-                pinned: false,
+                latest: false,
                 no_vmap_approval: false,
                 client_data: None,
                 profile_shards: profile_shards.clone(),
@@ -1714,7 +1837,7 @@ mod tests {
             USAGE_ALL.contains("Eastern Kingdoms and Kalimdor"),
             "{USAGE_ALL}"
         );
-        for option in ["full-world", "--world-profile alliance-single", "--pinned"] {
+        for option in ["full-world", "--world-profile alliance-single", "--latest"] {
             assert!(USAGE_ALL.contains(option), "{USAGE_ALL}");
         }
         assert!(USAGE_ALL.contains("populated World Shard"), "{USAGE_ALL}");
@@ -1728,6 +1851,7 @@ mod tests {
             "dev sideways",
             "account",
             "account create",
+            "account password",
         ] {
             let error = parse(line).unwrap_err();
             assert_eq!(
@@ -2442,6 +2566,8 @@ mod tests {
             Command::Update {
                 reset_mirror: false,
                 prerelease: false,
+                check: false,
+                version: None,
             }
         );
         assert_eq!(
@@ -2449,8 +2575,31 @@ mod tests {
             Command::Update {
                 reset_mirror: true,
                 prerelease: true,
+                check: false,
+                version: None,
             }
         );
+        assert_eq!(
+            parse("update --check").unwrap(),
+            Command::Update {
+                reset_mirror: false,
+                prerelease: false,
+                check: true,
+                version: None,
+            }
+        );
+        assert_eq!(
+            parse("update --version v0.1.2 --check").unwrap(),
+            Command::Update {
+                reset_mirror: false,
+                prerelease: false,
+                check: true,
+                version: Some("0.1.2".into()),
+            }
+        );
+        assert!(parse("update --version").is_err());
+        assert!(parse("update --version 0.1.1 --version 0.1.2").is_err());
+        assert!(parse("update --check --check").is_err());
         assert!(parse("update origin").is_err());
     }
 

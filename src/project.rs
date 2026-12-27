@@ -792,6 +792,16 @@ impl ProjectLayout {
         self.state_dir.join("editor").join(rev)
     }
 
+    /// The per-Realm project Meld opens and creates on first use.
+    pub fn editor_project(&self) -> Result<PathBuf> {
+        let path = if self.release.is_some() {
+            self.root.join("editor")
+        } else {
+            self.state_dir.join("editor-project")
+        };
+        Ok(std::path::absolute(path)?)
+    }
+
     pub fn ensure_dirs(&self) -> Result<()> {
         #[cfg(unix)]
         {
@@ -848,6 +858,26 @@ mod tests {
         assert_eq!(
             layout.config_file(),
             tmp.path().join(".lyracore/config.json")
+        );
+    }
+
+    #[test]
+    fn the_editor_project_path_is_absolute_even_for_a_relative_checkout_root() {
+        let root = PathBuf::from("relative-realm");
+        let state_dir = root.join(".lyracore");
+        let project = ProjectLayout {
+            root,
+            logs_dir: state_dir.join("logs"),
+            state_dir,
+            http_port: ProjectLayout::STDB_PORT,
+            release: None,
+        };
+
+        assert_eq!(
+            project.editor_project().unwrap(),
+            std::env::current_dir()
+                .unwrap()
+                .join("relative-realm/.lyracore/editor-project")
         );
     }
 

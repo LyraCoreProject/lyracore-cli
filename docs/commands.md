@@ -93,9 +93,146 @@ which the Native Host also links; every glibc distribution from the same era shi
 `lyracore init FOLDER [--http-port PORT]` makes a project folder: `packages/` and `.lyracore/`, plus `.import/` once
 `import` runs. That is exactly what a Source Checkout git-ignores, so a project folder can later be
 copied into a checkout. Keys, the publisher identity and the Realm's data live in `.lyracore/`;
-`.lyracore/project.json` names the Release that made the folder. A project folder runs only with
-that Release. This early release has no update command. A new Release means a new project folder
-and a new import.
+`.lyracore/project.json` names the Release that runs the folder.
+
+`lyracore` is a link to the Release that you installed last. In a folder that names another Release, it
+looks for that Release beside itself, in `releases/`, and runs its `bin/lyracore` with the same
+arguments. So a new Release changes nothing for a folder until [`lyracore
+update`](#update-a-project-folder) runs there, and `lyracore --version` in a folder says which Release
+runs it. `init` and `help` always run in the Release that the link names, and `update` starts there. If the folder's
+Release is not installed, only `update`, `stop`, `status` and `logs` run there, and every other command
+says what to do. An earlier Release refuses the commands and options that came after it.
+
+#### Update a project folder
+
+`lyracore update` moves a Realm to a later release of its line, such as from 0.1.0 to 0.1.1. Accounts,
+Characters, the imported world, Packages and World Editor edits stay. `lyracore update --check` prints
+the steps and the free disk that they need, and changes nothing. It fails if the disk has less.
+
+##### Get the newer Release
+
+The update first selects a Release:
+
+- An installed one, if it is a later release of the folder's line. The newest one wins. This needs no
+  network.
+- Otherwise the newest full release of the line on GitHub.
+- `--version VERSION` selects that Release of the line. `--prerelease` also considers prereleases.
+
+A Release of a later line is only named, with the address of its migration guide. If the last update of
+the folder did not finish, the update goes on with the Release that began it, and downloads it if it is
+not installed. `--version` can name a later one of the line, such as one that repairs what stopped the
+update.
+
+A Release that is not installed is downloaded to `releases/.download/`, beside the installed ones. The
+update compares its SHA-256 with the published one, unpacks it, runs its `bin/lyracore --help`, which
+refuses an unsuitable machine, and syncs it to the disk. Only then does it move to
+`releases/lyracore-VERSION-OS-ARCH/`. If a step fails, the update deletes the download, and the Realm goes
+on running. If the update dies, the next download deletes what is left. As in the installer,
+`LYRACORE_DOWNLOAD_URL` replaces the folder on GitHub that holds the archive and its `.sha256`.
+
+The link `~/.local/bin/lyracore` moves to the selected Release if it leads to an earlier one, or to a
+deleted one, in the same `releases/`. Any other link or file stays as it is. Then the selected Release does the
+rest. With `--check`, a Release that is not installed is named and not downloaded, and the free disk for the
+copy and the start is still checked. The download needs space too.
+
+##### Move the Realm
+
+1. It checks that the Realm can be moved: that you own the project folder, the release line, the free
+   disk, that the data holds no link and is on the disk of the project folder, and that no systemd
+   service runs the Realm. If a service does, it prints the three commands to use instead.
+2. It stops the Realm, which saves every Character.
+3. It copies `native-data`, `native-jwt`, `native-owner-token` and `project.json` from `.lyracore/` to
+   `.lyracore/backups/update/`, and syncs the copy to the disk. No Host can start meanwhile. On Btrfs and
+   XFS the copy shares its blocks with the original and takes almost no space. Elsewhere the check in
+   step 1 asks for the size of the data plus 2 GiB.
+4. It starts the Realm with the new Release. That publishes the Module and then calls
+   `debug_repair_after_publish`, as every `start` does. If the repair fails, the update fails. The Host
+   gets the environment of the update, not of your service. If you set variables for the Host, such as
+   `LYRACORE_MODULE_LOG_DAYS`, set them for the update too.
+5. If a world is imported, it applies the enabled Packages and runs `import check`.
+6. It writes the new Release to `project.json`. From here on, the folder belongs to the new Release.
+7. It keeps the copy as `.lyracore/backups/previous/`, which replaces the one from the update before, and
+   leaves the Realm running or stopped as it was.
+
+If step 4, 5 or 6 fails, the update stops the Host, puts the copy back and starts the old Release if the
+Realm ran before. The data that the update left goes to `.lyracore/backups/failed/`, or to `failed-2/` and
+so on if such a folder exists. No update deletes it, because players can have been in it. The next update
+and `--check` name these folders. Delete them yourself. A restore only renames folders, so it also works
+on a full disk.
+
+An update can also die, for example in a power failure. `.lyracore/update.json` exists from the end of
+step 3 to the end of step 7, and other commands refuse to run while it does. From the end of step 3 to
+step 6, `project.json` names no Release, so the CLI of 0.1.0, which does not know `update.json`, refuses
+the folder too.
+
+| The update died | What is on the disk | What `lyracore update` does then |
+| --- | --- | --- |
+| Before or in step 2 | The data is untouched | It begins again. `lyracore start` with the old Release works too |
+| In step 3 | The data is untouched, with a copy | The same. It deletes that copy and makes a new one |
+| In step 4 or 5, or before step 6 is complete | Data that the new Release and players can have changed, and the complete copy | It goes on from step 4. If a step fails, the data stays as it is |
+| In step 7 | The updated Realm, with the copy under one of its two names | It finishes the step |
+| While it put the copy back | Each part is in `.lyracore/` or still in the copy | It puts the rest back |
+
+The Host outlives an update that dies, and it takes players in from the moment that it starts. They can go
+on in the new Release for hours. A later run therefore never puts the copy back by itself, unless the
+update had already begun to do so. If Packages or `import check` fail in that run, the folder moves to the
+new Release, and the update names the commands to repeat. If the start fails, the folder stays between the
+Releases until `lyracore update` succeeds. The Release that began the update can finish it, or a later one
+of its line. An earlier one changes nothing.
+
+While another command uses the folder, such as `import`, `packages apply` or `editor`, the update refuses
+to begin. Those commands refuse to run during an update. The CLI of 0.1.0 has no such lock, so let its
+commands end before the first update.
+
+##### Return to the copy
+
+If the new Release cannot start and no later one repairs that, return to the copy yourself. This gives
+up everything that players did since the update began. Run these commands in the project folder, as the
+user who owns it. If a service runs the Realm, stop the service first.
+
+1. Stop the Realm. The command can report that the Host did not confirm its last save. Go on if
+   `lyracore status` does not show a Host that runs.
+
+   ```bash
+   lyracore stop
+   lyracore status
+   ```
+
+   If something killed the update while it started the Host, `lyracore status` does not know that Host.
+   `cat .lyracore/native-data/spacetime.pid` prints the PID of the last Host. If `ps -p PID -o args=`
+   shows `spacetimedb-standalone` for that PID, run `kill PID` and wait until `ps` shows nothing.
+
+2. Paste all of this into `bash` or `zsh`. It moves the data that the new Release changed to a new folder
+   `.lyracore/backups/given-up-…`, moves the copy back and deletes the record of the update. It skips a
+   part that the Realm never had.
+
+   ```bash
+   (
+     set -e
+     cd .lyracore/backups/update
+     away=$(mktemp -d ../given-up-XXXXXX)
+     for part in native-data native-jwt native-owner-token; do
+       if [ -e "$part" ]; then
+         if [ -e "../../$part" ]; then mv "../../$part" "$away/"; fi
+         mv "$part" ../../
+       fi
+     done
+     if [ -e project.json ]; then mv project.json ../../; fi
+     rm -f ../../update.json
+     echo "The data from before the update is back."
+   )
+   ```
+
+3. Go on only if the last line says that the data is back. If not, the commands stopped at the first error.
+   Solve that, then paste them again. They go on where they stopped.
+
+4. Start the Realm with the old Release, which must be installed. Give the same options as before the
+   update, such as `--lan IP`, or start the service. You can delete the `given-up-…` folders later.
+
+<!-- return-to-the-copy:end -->
+
+To return to the data from before a successful update, do the same steps, with `backups/previous` in place
+of `backups/update`. This loses everything that happened since the update.
 
 The project file also stores the HTTP port. It defaults to 3000. Use
 `lyracore init my-realm --http-port 13001` to choose another port. HTTP always listens on loopback.
@@ -110,19 +247,27 @@ A checkout's own CLI refuses a project folder, and a Release's CLI refuses a che
 
 | In a project folder | In a Source Checkout |
 | --- | --- |
-| `start [--lan IP]` | `dev up [--lan IP]` |
+| `start [--lan IP] [--foreground]` | `dev up [--lan IP]` |
 | `stop [--forget]` | `dev down [--forget]` |
 | `status` | `dev status` |
 | `logs [--all]` | `dev logs` |
 
+`start --foreground` is for a service manager. It starts the Realm in the same way, then stays until
+the Native Host ends. It returns 0 if the Host saved every Character, for example after
+`lyracore stop`, and 1 after a crash or a failed start. Stop a service with its service manager. A
+`lyracore stop` in the first moments of a start can end the Host before it can confirm the stop, and
+the service manager then starts the Realm again. In a systemd service of `Type=notify`, it
+reports that the service is ready when the Realm is ready. It refuses a Realm that already runs.
+Ctrl+C ends only this command and leaves the Host running; use `stop`.
+
 `start` runs the Release's Native Host and publishes `share/module.wasm` with the Release's
 `spacetime`; it builds and preflights nothing. Then it claims the operator, runs
-`debug_repair_after_publish`, provisions the Realm and checks that the world listener answers
+`debug_repair_after_publish`, sets the Realm address and checks that the world listener answers
 with an authentication challenge, as `dev up` does. It uses the Operator's token that the Host
 writes at its first start, and never your own `spacetime login`. It prints one line saying the
 Module runs with `debug_reducers`. Like `dev up`, it needs `openssl` to make the Native Host's signing keys.
 
-`account create`, `character gm`, `sql`, `config` and the `import` and `packages` commands work in a
+`account create`, `account password`, `character gm`, `sql`, `config` and the `import` and `packages` commands work in a
 project folder too. Every other command needs a Source Checkout, and `dev …` names its
 project-folder equivalent.
 
@@ -148,7 +293,7 @@ lyracore triage
 lyracore doctor
 lyracore build [--version VERSION] [--out DIR] [--editor DIR]
 lyracore init FOLDER [--http-port PORT]
-lyracore start [--lan IP]
+lyracore start [--lan IP] [--foreground]
 lyracore stop [--forget]
 lyracore status
 lyracore logs [--all]
@@ -163,11 +308,12 @@ lyracore dev check
 lyracore dev smoke ACCOUNT CHARACTER [--password-stdin]
 lyracore dev down [--forget]
 lyracore account create USER [--password-stdin]
+lyracore account password USER [--password-stdin]
 lyracore character gm NAME true|false
 lyracore sql QUERY
 lyracore editor
-lyracore import [--accept] [--client-data PATH] [--world-profile NAME] [--pinned] [--no-vmap-approval] [--profile-shard PROFILE=SHARD ...]
-lyracore import world [--accept] [--client-data PATH] [--world-profile NAME] [--pinned] [--no-vmap-approval] [--profile-shard PROFILE=SHARD ...]
+lyracore import [--accept] [--client-data PATH] [--world-profile NAME] [--latest] [--no-vmap-approval] [--profile-shard PROFILE=SHARD ...]
+lyracore import world [--accept] [--client-data PATH] [--world-profile NAME] [--latest] [--no-vmap-approval] [--profile-shard PROFILE=SHARD ...]
 lyracore import check [--profile-shard PROFILE=SHARD ...]
 lyracore import vmaps [--client-data PATH] [--profile-shard PROFILE=SHARD ...]
 lyracore config
@@ -186,7 +332,7 @@ lyracore packages check
 lyracore packages list
 lyracore packages new NAME [--from RUNG]
 lyracore production status --server URI --gateway-log PATH --realm-core DB DATABASE ...
-lyracore update [--reset-mirror] [--prerelease]
+lyracore update [--check] [--version VERSION] [--prerelease] [--reset-mirror]
 ```
 <!-- command-reference:end -->
 
@@ -255,16 +401,20 @@ The importer arms gather pools in batches during world content loading. The full
 loads the curated class trainer offerings after talents. Long modes and Verification print
 their name and elapsed time every 30 seconds.
 
-The fetch runs `python3 importer/scripts/pull-vmangos.py` and verifies the SQLite archive
-from the current vmangos `db_latest` release against GitHub's SHA-256 digest. The CLI prints
+The fetch runs `python3 importer/scripts/pull-vmangos.py --locked`. It takes the snapshot in
+`vmangos.lock`, which this version was tested with, and verifies its SHA-256 digests. The CLI prints
 the commit and keeps the SQLite path and commit from that fetch for every stage and Shard.
 A concurrent fetch cannot change this selection. If new values fall outside the Source Profile, the
 importer skips affected content. Read the `World Source findings` summary at the end for
 counts and affected tables. Missing tables or columns and incompatible types stop the import.
 
-Use `--pinned` to try the older snapshot in `vmangos.lock`. The GitHub Actions artifact
-can expire. If it is unavailable, omit the option or set `LYRACORE_VMANGOS_SQLITE` to
-a local copy and use `--pinned`. The copy must match the pinned SHA-256 digest.
+GitHub deletes the artifact 90 days after vmangos built it. The verified copy in `.import/vmangos/`
+stays. To use that copy in another project folder, set `LYRACORE_VMANGOS_SQLITE` to its path and run
+`import` there. The copy must match the locked SHA-256 digest.
+
+`--latest` takes the SQLite archive of the current vmangos `db_latest` release and verifies it against
+GitHub's SHA-256 digest. That snapshot is not tested with this version. `--pinned` selected the locked
+snapshot in 0.1.0. It is still accepted and changes nothing. The two options together are refused.
 
 Package spell reimports and the Datascript Base Snapshot read the last successful fetch
 from `.import/vmangos/current.json`. Run `import` before those commands if no
@@ -707,14 +857,13 @@ into a Package Delta; `packages apply`, below, is what applies it to a Shard.
 
 A **Runtime Script** is the opposite kind of code: Lua the Module runs *on the realm*, inside the
 Runtime Script Host, with a Fuel Budget and no access to anything the Host did not hand it. Write
-one in TypeScript or in Lua:
+it in TypeScript, and the toolchain compiles it to Lua:
 
 ```text
 packages/fire_nova/
   script-ids.json          stable IDs assigned by the Runtime Script Toolchain
   scripts/
     ember_echo.ts    compiled by the Runtime Script Toolchain
-    bonus.lua        compiled for the author who writes Lua
   data/.generated/
     fire_nova.script.json   the Script Artifact. Committed in the Official Package Collection
 ```
@@ -732,15 +881,8 @@ function welcome(event: PlayerLoginEvent): void {
 events.player.onLogin(welcome);
 ```
 
-Lua uses the same authoring shape:
-
-```lua
-local function welcome(event)
-  send_chat(event.player, "Welcome to the realm.")
-end
-
-events.player.onLogin(welcome)
-```
+In 0.1, `scripts/*.lua` files with the same registration still build. LyraCore 0.2 removes them, so
+write new scripts in TypeScript.
 
 Each file has one Event Binding. Registration selects the function the Invocation calls with its
 typed event. The toolchain captures registration in a local wrapper. It does not add Event Bindings
@@ -752,8 +894,8 @@ sources and the Script Artifact. Removed entries stay in the ledger so a later s
 reuse their IDs. The Runtime Script name is `<package>.<file stem>`, so renaming the handler keeps
 its name and ID.
 
-The builder still accepts legacy `@event` and `@id` Script Directives for migration. It preserves
-IDs from those directives or an existing Script Artifact with the same Runtime Script name. New
+The builder still accepts legacy `@event` and `@id` Script Directives for migration, until 0.2. It
+preserves IDs from those directives or an existing Script Artifact with the same Runtime Script name. New
 sources use typed registration and let the toolchain manage IDs. Optional `@priority` and
 `@enabled` directives default to 0 and true. Use `//` comments in TypeScript and `--` in Lua.
 
@@ -1079,10 +1221,19 @@ upgrade checks. To target a separate native node on the same machine, use:
 HTTP, a numeric loopback address and a nonzero port. It cannot include credentials or a path.
 Without this option, native publishing targets `http://127.0.0.1:3000`. All native publishes
 require the private publisher configuration before any command runs. Publishing to port 3000
-requires a recorded Native Host with a matching live process identity and an answering endpoint.
+requires a recorded Native Host with a matching live process identity that holds the port.
 A stale `native_runtime` flag is insufficient. Stop recorded legacy processes with `dev down`,
 then use `dev up` to create the native Realm. An explicit target on another port can use an isolated
 native node while the legacy runtime remains recorded.
+
+`account`, `character`, `sql`, `import`, `dev check`, `dev smoke`, `packages config` and `packages
+disable` of a compiled Package need the recorded Native Host too, because they send it the Operator's
+token. The CLI checks again before each request and each tool that gets the token. `publish --server`
+to another port is the exception: the CLI sends the token to the node that you name.
+
+A Host that runs as a service of its own has no record here. On Linux these commands use it if it runs
+as the same user as the CLI and no Host is recorded. `publish` to port 3000, `packages apply`, `dev
+watch` and `editor` still need the recorded Host.
 
 [`docs/danger-zones.md`](https://github.com/LyraCoreProject/LyraCore/blob/main/docs/danger-zones.md)
 remains authoritative for deployment and data migrations.
@@ -1119,8 +1270,8 @@ listeners on ports 3724 and 8085. `--lan` changes only the two game listener add
 owns all three listeners. No Gateway process starts.
 
 Startup runs preflight, publishes one Shard named `lyracore`, claims the Operator, installs its
-GUID range and provisions the Realm address. It checks for an actual WoW world authentication
-challenge before reporting success.
+GUID range and sets the Realm address. It checks for an actual WoW world authentication
+challenge before reporting success. A restart keeps the Realm's name, type and time zone.
 
 The Host answers HTTP a while before the Realm is up. The Module first puts back every Creature of
 an imported world, which takes the Host up to a minute on a cold disk. `start` and `dev up` wait for
@@ -1403,7 +1554,7 @@ The credential reaches a child as an environment variable, never argv, and the n
 `state.json`. Its only on-disk copy is the `0600` file above.
 
 A fresh Module creates configuration and runtime schedules. `dev up` claims the Operator on
-each Shard, repairs schedules, provisions the Realm advertisement on the default World Shard,
+each Shard, repairs schedules, sets the Realm address on the default World Shard,
 and starts the Gateway. It creates no Accounts, Characters, or playable content.
 
 Provision your Account, import your world, and check content before play:
@@ -1431,8 +1582,8 @@ profile floors, and dependency checks pass. A failed import stays unavailable fo
 ```
 
 In an Official Release, use `lyracore start --lan 192.168.1.50`. Both commands bind the logon
-(3724) and world (8085) listeners to the chosen address. The CLI provisions `game_realm` with
-that address. Older Gateways read it from `LYRACORE_REALM_ADDRESS` in `gateway/src/config.rs`.
+(3724) and world (8085) listeners to the chosen address. The CLI sets that address in
+`game_realm`. Older Gateways read it from `LYRACORE_REALM_ADDRESS` in `gateway/src/config.rs`.
 Other devices on this network can reach the Realm. Keep LyraCore 0.1 off the internet.
 
 **SpacetimeDB stays on loopback.** Its default address is `127.0.0.1:3000`. The LAN address must be
@@ -1617,7 +1768,11 @@ The CLI sets these variables for Meld.
 | `MELD_LYRACORE_URL` | The Realm's loopback HTTP address, using its configured port |
 | `MELD_LYRACORE_DATABASE` | `lyracore` |
 | `MELD_LYRACORE_TOKEN_FILE` | the absolute path of `.lyracore/native-owner-token`, the retained Owner Token |
+| `MELD_LYRACORE_PROJECT` | Absolute path to `editor/` in a Release Project Folder or `.lyracore/editor-project/` in a Source Checkout |
 | `MELD_WOW_PATH` | the client folder holding the configured client-data `Data/` folder |
+
+Maps you save go in this Realm's editor project folder. Meld reopens the same folder the next
+time you start the editor.
 
 The token stays in its file. The CLI passes the file's path, never the token itself.
 The CLI sets `MELD_WOW_PATH` when client data is configured. Otherwise, Meld uses the
@@ -1634,9 +1789,9 @@ the editor still opens and tells you to run `lyracore import` before editing spe
 
 Three things that fail independently:
 
-- **process identity** — the recorded PID is still the process this CLI started (start time +
-  command name, not just "a PID exists");
-- **the endpoint** — it answers where it was bound, which in `--lan` mode is the LAN address, not
+- **process identity** — the recorded PID is still the process this CLI started (its start
+  time too, not just "a PID exists");
+- **the endpoint** — the recorded process holds the port where it was bound, which in `--lan` mode is the LAN address, not
   loopback;
 - **the databases** — **every** fixture database is actually published on the node
   (`spacetime describe`: schema only, no rows, no writes) — all four in the default topology, just
@@ -1644,7 +1799,8 @@ Three things that fail independently:
   nothing was ever published to the node it is pointed at, and that is the one state the other two
   checks cannot see. Checking only the default would miss the *partial* publish, which is worse:
   it presents as an unrelated mid-session hang rather than a loud failure
-  (`docs/danger-zones.md` §3).
+  (`docs/danger-zones.md` §3). A Native Host answers only its Operator, so there the check uses
+  `.lyracore/native-cli.toml` and not your own `spacetime login`.
 
 `doctor` checks a Source Checkout. An Official Release needs no build tools.
 In a checkout, `doctor` checks the project layout, `rustc` and SpacetimeDB against the checkout's
@@ -1662,25 +1818,46 @@ fix — never a failure, because a client is only needed for `lyracore import`, 
 `lyracore logs --all` to print the complete current console log and all retained tracing logs.
 Tracing rolls daily (UTC) in `.lyracore/logs/realm/host.YYYY-MM-DD.log` and keeps up to seven
 files. That is a file-count limit. The current day's file has no byte limit.
-Starting a new Host replaces `.lyracore/logs/spacetime.log.1` with the previous console log
-and opens a fresh `spacetime.log`. Console output can still grow during a run. Older duplicate
-files under `.lyracore/native-data/logs/` can still be present. Startup replaces
-`.lyracore/logs/publish.log` when it publishes again.
+Starting a new Host moves the previous console log to `.lyracore/logs/spacetime.log.1` and opens a
+fresh `spacetime.log`. The five previous logs stay, and `.5` is the oldest. Console output can still
+grow during a run. Older duplicate files under `.lyracore/native-data/logs/` can still be present.
+Startup replaces `.lyracore/logs/publish.log` when it publishes again.
 
 The Host logs at INFO by default. To collect more detail, stop the Realm, set
 `level = "debug"` in the `[logs]` section of `.lyracore/native-data/config.toml`, and start it
 again. Restore `level = "info"` for normal operation. Existing custom log directives continue to
 apply. Source Checkouts keep their existing logging settings.
 
+## Disk space
+
+The Native Host logs a warning each hour while its disk is low on space. `status` then shows a
+warning too, with the space that is free now. It disappears when enough space is free again. Host 0.1.0
+does not log this warning, so `status` cannot show it.
+
+The Host keeps the Module's logs for 14 days. To keep them for another number of days, set
+`LYRACORE_MODULE_LOG_DAYS` when you start the Realm. `start` and `dev up` pass their environment to
+the Host:
+
+```bash
+LYRACORE_MODULE_LOG_DAYS=30 lyracore start
+```
+
+In a systemd service, add `Environment=LYRACORE_MODULE_LOG_DAYS=30` to `[Service]`.
+
 ## Stopping things safely
 
 A bare PID is not an identity — PIDs get reused, and signalling a recycled one kills a stranger's
-process. Each recorded PID is stored with the process start time and command name (read via POSIX
-`ps`; no `/proc`, no GNU-only flags, so Linux and macOS behave the same).
+process. On Linux, each recorded PID is stored with the boot ID and the start time of the process in
+clock ticks. Elsewhere it is stored with the start time in UTC and the command name, read via `ps`.
+Neither depends on the time zone or language of the terminal.
 
-`dev down` compares that identity before signalling anything. If the PID now belongs to something
-else it **refuses and kills nothing**, telling you to run `dev down --forget`, which drops the
-record without signalling.
+`stop` and `dev down` compare that identity before signalling anything, and never signal another
+process. On Linux, a mismatch proves that the recorded process ended, for example in a reboot. The
+commands then treat it as gone, and `start` clears the record. Elsewhere, and for a record that CLI
+0.1.0 made, a mismatch is a **refusal**. The same process can show another start time in another time
+zone or language, or after a clock correction. The message shows both texts. If it is still the Host,
+stop it with `kill PID`, wait until it ends, and run `stop` again. The Host saves on that signal. If it
+is another program, `--forget` drops the record without signalling.
 
 When the Native Host is already gone, `stop` and native `dev down` report that the Realm
 already stopped cleanly and return 0 if the latest run logged a planned stop and the Host
@@ -1690,10 +1867,16 @@ started by a CLI that did not record where its log begins can have an unconfirme
 
 ## Passwords
 
-`account create` reads the password from a hidden terminal prompt, or from one bounded stdin line
-with `--password-stdin`. It is handed to `gateway provision USER --password-stdin` over the child's
-stdin and never becomes a command-line argument, so `ps` shows only the username. It is held in a
-zeroized buffer, and is absent from rendered commands, logs, error messages, and `state.json`.
+`account create` makes a new Account and refuses a name that exists. `account password` sets a new
+password and refuses a name that does not exist. The client uppercases names, so `alice` and `ALICE`
+are the same Account. The Module checks the name and writes the row in one transaction, so of two
+`account create` commands at once, only one can succeed. Both commands need a running Realm whose
+Module has them. After an update of a Source Checkout, restart the Realm first.
+
+Both read the password from a hidden terminal prompt, or from one bounded stdin line with
+`--password-stdin`. The password never becomes a command-line argument, so `ps` shows only the
+username. It is held in a zeroized buffer, and is absent from rendered commands, logs, error
+messages, and `state.json`. Only the SRP salt and verifier go to the Realm.
 
 ```bash
 printf 'hunter2' | ./lyracore account create ALICE --password-stdin
@@ -1706,6 +1889,9 @@ See [Host operations](operations.md) for installation and the reconciliation con
 It does not fetch or reset the Core checkout.
 
 ## `update` — update Core and print restart instructions
+
+This section is about a Source Checkout. In a project folder, `update` [moves the
+Realm](#update-a-project-folder) to the newest release of its line.
 
 ```bash
 ./lyracore update

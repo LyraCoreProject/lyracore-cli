@@ -168,14 +168,33 @@ fn prepare_release_host_logs(data_dir: &Path, log: &Path) -> Result<()> {
         Err(error) => return Err(error.into()),
     }
 
-    match fs::rename(log, log.with_extension("log.1")) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(Error::Process(format!(
-            "could not keep the previous Host log {}: {error}",
-            log.display()
-        ))),
+    if !log.exists() {
+        return Ok(());
     }
+    for number in (1..=KEPT_CONSOLE_LOGS).rev() {
+        let from = match number {
+            1 => log.to_path_buf(),
+            _ => previous_log(log, number - 1),
+        };
+        match fs::rename(&from, previous_log(log, number)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(Error::Process(format!(
+                    "could not keep the previous Host log {}: {error}",
+                    from.display()
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Enough for each start that a service tries after a crash, so that the first crash stays.
+const KEPT_CONSOLE_LOGS: u32 = 5;
+
+fn previous_log(log: &Path, number: u32) -> PathBuf {
+    log.with_extension(format!("log.{number}"))
 }
 
 /// `prepare-host.py`: patch the pinned SpacetimeDB checkout and, with `build`, build the Host.
@@ -224,7 +243,67 @@ fn logged_native_stop(log: &Path, start: u64) -> std::io::Result<bool> {
     Ok(false)
 }
 
+/// The space that the Host asked for in its last low disk warning since `start`. It repeats a warning
+/// each hour.
+fn needed_mib(log: &Path, start: u64) -> Option<u64> {
+    let mut log = BufReader::new(fs::File::open(log).ok()?);
+    log.seek(SeekFrom::Start(start)).ok()?;
+    let mut needed = None;
+    for line in log.split(b'\n') {
+        let line = line.ok()?;
+        let line = String::from_utf8_lossy(&line);
+        if let Some((_, numbers)) = line.split_once(" is low on disk space: ") {
+            needed = numbers
+                .split_once(" MiB free, ")
+                .and_then(|(_, rest)| rest.split_once(" MiB needed"))
+                .and_then(|(mib, _)| mib.parse().ok());
+        }
+    }
+    needed
+}
+
+fn free_mib(directory: &Path) -> Option<u64> {
+    let volume = rustix::fs::statvfs(directory).ok()?;
+    Some(volume.f_bavail.saturating_mul(volume.f_frsize) >> 20)
+}
+
+/// Compares the logged need with the space that is free now, so an old warning disappears.
+fn low_disk_warning(needed: Option<u64>, free: Option<u64>) -> Option<String> {
+    let (needed, free) = (needed?, free?);
+    (free < needed).then(|| {
+        format!(
+            "WARNING: low disk space: {free} MiB free, {needed} MiB needed. A full disk stops the \
+             Realm. Free some space now."
+        )
+    })
+}
+
 impl DevManager {
+    fn needed_mib(&self) -> Option<u64> {
+        if self.project.release().is_none() {
+            return needed_mib(
+                &self.project.log_file(Component::Spacetime),
+                self.state.native_log_start.unwrap_or(0),
+            );
+        }
+        // The Host of a Release logs to a file for each day. Just after midnight the last warning
+        // can be in the file before the newest.
+        let directory = self.project.logs_dir.join(RELEASE_LOG_SUBDIR);
+        let files = crate::cmd::logs::rolling_files(&directory).ok()?;
+        files
+            .iter()
+            .rev()
+            .take(2)
+            .find_map(|log| needed_mib(log, 0))
+    }
+
+    pub(super) fn stop_was_logged(&self) -> bool {
+        let log = self.project.log_file(Component::Spacetime);
+        self.state
+            .native_log_start
+            .is_some_and(|start| logged_native_stop(&log, start).unwrap_or(false))
+    }
+
     pub(super) fn previous_native_stop(&self) -> Result<()> {
         let log = self.project.log_file(Component::Spacetime);
         match self
@@ -237,14 +316,7 @@ impl DevManager {
                 "the Native Host is gone and did not confirm that it saved every Character. See {}",
                 log.display()
             ))),
-            Ok(false)
-                if self
-                    .state
-                    .native_log_start
-                    .is_some_and(|start| logged_native_stop(&log, start).unwrap_or(false)) =>
-            {
-                Ok(())
-            }
+            Ok(false) if self.stop_was_logged() => Ok(()),
             _ => Err(Error::Process(format!(
                 "the Native Host is gone without a record of a clean stop. See {}",
                 log.display()
@@ -275,10 +347,19 @@ impl DevManager {
     ) -> Result<Option<Credential>> {
         self.project.ensure_dirs()?;
         for component in Component::ALL {
-            if let Some(record) = self.state.record(component) {
-                if inspector.identity(record.pid)?.is_none() {
+            if let Some((record, process)) = self.recorded(component, inspector)? {
+                let pid = record.pid;
+                if process == RecordedProcess::Gone {
                     self.state.set(component, None);
                     continue;
+                }
+                let legacy = !crate::proc::is_exact(&record.identity);
+                if legacy && process == RecordedProcess::Ours {
+                    if let Some(identity) = inspector.identity(pid)? {
+                        self.state
+                            .set(component, Some(ProcessRecord { pid, identity }));
+                        self.state.save(&self.project.state_file())?;
+                    }
                 }
                 if component == Component::Gateway || !self.state.native_runtime {
                     return Err(Error::Process(
@@ -600,6 +681,14 @@ impl DevManager {
             ProjectLayout::DATABASE,
             self.database_health(runner, &host, ProjectLayout::DATABASE, None)
         );
+        let data_dir = self.project.state_dir.join("native-data");
+        if let Some(warning) = low_disk_warning(
+            self.needed_mib(),
+            // The Host measures the volume of `replicas`, which it makes at its first start.
+            free_mib(&data_dir.join("replicas")).or_else(|| free_mib(&data_dir)),
+        ) {
+            println!("{warning}");
+        }
         Ok(())
     }
 }
@@ -608,6 +697,7 @@ impl DevManager {
 mod tests {
     use super::*;
     use crate::http::fake::FakeHttp;
+    use crate::own_host::OwnHost;
     use crate::proc::fake::{Call, FakeStack, FAKE_RUST_VERSION, FAKE_SPACETIME_VERSION};
     use tempfile::TempDir;
 
@@ -635,6 +725,62 @@ mod tests {
         )
         .unwrap();
         ProjectLayout::from_root(root).unwrap()
+    }
+
+    #[test]
+    fn the_last_low_disk_warning_counts_while_the_space_is_still_low() {
+        let tmp = TempDir::new().unwrap();
+        let log = tmp.path().join("spacetime.log");
+        assert_eq!(needed_mib(&log, 0), None);
+        let mut lines = b"INFO started\n\xff\n".to_vec();
+        fs::write(&log, &lines).unwrap();
+        assert_eq!(needed_mib(&log, 0), None);
+        for needed in [6000, 6250] {
+            lines.extend_from_slice(
+                format!(
+                    "WARN lifecycle.rs:7: Replica 1 is low on disk space: 5120 MiB free, \
+                     {needed} MiB needed. A full disk stops the Realm. Free some space now\n"
+                )
+                .as_bytes(),
+            );
+        }
+        lines.extend_from_slice(b"INFO Captured snapshot\n");
+        fs::write(&log, &lines).unwrap();
+        assert_eq!(needed_mib(&log, 0), Some(6250));
+        // A Source Checkout keeps the runs before this one in the same log.
+        assert_eq!(needed_mib(&log, lines.len() as u64), None);
+
+        let warning = low_disk_warning(Some(6250), Some(5000)).unwrap();
+        assert!(
+            warning.contains("5000 MiB free, 6250 MiB needed"),
+            "{warning}"
+        );
+        assert_eq!(low_disk_warning(Some(6250), Some(6250)), None);
+        assert_eq!(low_disk_warning(None, Some(1)), None);
+        assert!(free_mib(tmp.path()).is_some());
+    }
+
+    #[test]
+    fn a_release_reads_the_low_disk_warning_from_the_hosts_daily_log() {
+        let tmp = TempDir::new().unwrap();
+        let project = release_project(&tmp);
+        let directory = project.logs_dir.join(RELEASE_LOG_SUBDIR);
+        let dev = DevManager::new(project).unwrap();
+        assert_eq!(dev.needed_mib(), None);
+        fs::create_dir_all(&directory).unwrap();
+        let log = |day: u8, needed: u32| {
+            let line = format!(
+                "WARN Replica 1 is low on disk space: 1 MiB free, {needed} MiB needed. A\n"
+            );
+            fs::write(directory.join(format!("host.2026-12-{day}.log")), line).unwrap();
+        };
+        log(24, 6000);
+        log(25, 6250);
+        assert_eq!(dev.needed_mib(), Some(6250));
+        fs::write(directory.join("host.2026-12-26.log"), "INFO started\n").unwrap();
+        assert_eq!(dev.needed_mib(), Some(6250));
+        fs::write(directory.join("host.2026-12-27.log"), "INFO started\n").unwrap();
+        assert_eq!(dev.needed_mib(), None);
     }
 
     #[test]
@@ -773,6 +919,33 @@ mod tests {
             .calls()
             .iter()
             .any(|call| matches!(call, Call::Spawn { .. } | Call::Stream(_))));
+    }
+
+    /// `up` as the program runs it, with the check before each send of the token.
+    fn guarded_up(dev: &mut DevManager, stack: &FakeStack, http: &FakeHttp) -> Result<()> {
+        let (root, release) = (dev.project.root.clone(), dev.project.release().cloned());
+        let project = || match &release {
+            Some(release) => ProjectLayout::from_project_folder(&root, release.clone()),
+            None => ProjectLayout::from_root(&root),
+        };
+        let inspector = stack.inspector();
+        dev.up(
+            &OwnHost {
+                inner: &stack.runner(),
+                inspector: &inspector,
+                project: &project,
+                any_port: false,
+            },
+            &inspector,
+            &OwnHost {
+                inner: http,
+                inspector: &inspector,
+                project: &project,
+                any_port: false,
+            },
+            ClientBind::Loopback,
+            Topology::Single,
+        )
     }
 
     fn up(dev: &mut DevManager, stack: &FakeStack) -> Result<Option<crate::token::Credential>> {
@@ -1038,14 +1211,7 @@ mod tests {
         let mut dev = DevManager::new(project(&tmp)).unwrap();
         let stack = FakeStack::new().fail_on("login show", "no login");
         let http = FakeHttp::new();
-        dev.up(
-            &stack.runner(),
-            &stack.inspector(),
-            &http,
-            ClientBind::Loopback,
-            Topology::Single,
-        )
-        .unwrap();
+        guarded_up(&mut dev, &stack, &http).unwrap();
         assert_eq!(http.mints().len(), 1);
         let requests = http.requests();
         assert!(requests
@@ -1100,14 +1266,7 @@ mod tests {
         let stack = FakeStack::new();
         let http = FakeHttp::new();
 
-        dev.up(
-            &stack.runner(),
-            &stack.inspector(),
-            &http,
-            ClientBind::Loopback,
-            Topology::Single,
-        )
-        .unwrap();
+        guarded_up(&mut dev, &stack, &http).unwrap();
 
         let calls = stack.calls();
         let spawned = calls
@@ -1165,14 +1324,16 @@ mod tests {
     }
 
     #[test]
-    fn release_start_uses_info_and_keeps_one_previous_host_log() {
+    fn release_start_uses_info_and_keeps_the_previous_host_logs() {
         let tmp = TempDir::new().unwrap();
         let project = release_project(&tmp);
         project.ensure_dirs().unwrap();
         let log = project.log_file(Component::Spacetime);
         let previous = log.with_extension("log.1");
         fs::write(&log, "previous run").unwrap();
-        fs::write(&previous, "older run").unwrap();
+        for number in 1..=5 {
+            fs::write(previous_log(&log, number), format!("run {number}")).unwrap();
+        }
         let config = project.state_dir.join("native-data/config.toml");
         let mut dev = DevManager::new(project).unwrap();
         let stack = FakeStack::new();
@@ -1190,6 +1351,11 @@ mod tests {
         start();
         assert_eq!(fs::read_to_string(config).unwrap(), INFO_LOGS);
         assert_eq!(fs::read_to_string(&previous).unwrap(), "previous run");
+        for number in 2..=5 {
+            let kept = fs::read_to_string(previous_log(&log, number)).unwrap();
+            assert_eq!(kept, format!("run {}", number - 1));
+        }
+        assert!(!previous_log(&log, 6).exists());
         assert!(!log.exists());
         let calls = stack.calls();
         let host = calls
@@ -1347,6 +1513,71 @@ mod tests {
             .serving("127.0.0.1", ProjectLayout::STDB_PORT));
     }
 
+    fn recorded_host(tmp: &TempDir, pid: u32, identity: &str) -> DevManager {
+        let mut dev = DevManager::new(release_project(tmp)).unwrap();
+        dev.state.spacetime = Some(ProcessRecord {
+            pid,
+            identity: identity.into(),
+        });
+        dev.state.native_runtime = true;
+        dev.shutdown_timeout = Duration::from_millis(1);
+        dev
+    }
+
+    fn start(dev: &mut DevManager, stack: &FakeStack) -> Result<()> {
+        dev.up(
+            &stack.runner(),
+            &stack.inspector(),
+            &FakeHttp::new(),
+            ClientBind::Loopback,
+            Topology::Single,
+        )
+    }
+
+    #[test]
+    fn start_works_when_another_process_has_the_recorded_pid() {
+        let tmp = TempDir::new().unwrap();
+        let mut dev = recorded_host(&tmp, 42, "boot:before:100");
+        let stack = FakeStack::new().with_process(42, "boot:after:100");
+        start(&mut dev, &stack).unwrap();
+        assert!(stack.terminated().is_empty());
+        assert_ne!(dev.state.spacetime.unwrap().pid, 42);
+    }
+
+    #[test]
+    fn stop_never_signals_a_pid_reused_during_the_same_boot() {
+        let tmp = TempDir::new().unwrap();
+        let mut dev = recorded_host(&tmp, 42, "boot:now:100");
+        let stack = FakeStack::new().with_process(42, "boot:now:200");
+        dev.down(&stack.runner(), &stack.inspector(), false)
+            .unwrap_err();
+        assert!(stack.terminated().is_empty());
+        assert!(dev.state.spacetime.is_none());
+    }
+
+    #[test]
+    fn a_host_that_cli_0_1_0_started_is_adopted_and_can_be_stopped() {
+        let recorded = "Thu Aug 7 10:23:45 2026 spacetimedb-sta";
+        for start_first in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let mut dev = recorded_host(&tmp, 42, recorded);
+            let stack = FakeStack::new()
+                .with_process(42, "boot:now:100")
+                .with_legacy_identity(42, recorded)
+                .with_port(ProjectLayout::STDB_PORT)
+                .with_port(ProjectLayout::LOGON_PORT)
+                .with_port(ProjectLayout::WORLD_PORT);
+            if start_first {
+                start(&mut dev, &stack).unwrap();
+                let saved = RuntimeState::load(&dev.project.state_file()).unwrap();
+                assert_eq!(saved.spacetime.unwrap().identity, "boot:now:100");
+            }
+            dev.down(&stack.runner(), &stack.inspector(), false)
+                .unwrap();
+            assert_eq!(stack.terminated(), [42]);
+        }
+    }
+
     #[test]
     fn failed_publish_keeps_the_host_record_so_down_can_stop_it() {
         let tmp = TempDir::new().unwrap();
@@ -1368,6 +1599,130 @@ mod tests {
         dev.down(&stack.runner(), &stack.inspector(), false)
             .unwrap();
         assert_eq!(stack.terminated().len(), 1);
+    }
+
+    #[test]
+    fn a_foreground_start_fails_unless_the_host_ended_with_a_clean_stop() {
+        let tmp = TempDir::new().unwrap();
+        let mut dev = DevManager::new(release_project(&tmp)).unwrap();
+        let stack = FakeStack::new();
+        let error = dev
+            .run_in_foreground(
+                &stack.runner(),
+                &stack.inspector(),
+                &FakeHttp::new(),
+                ClientBind::Loopback,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("SIGKILL"), "{error}");
+        assert!(stack.terminated().is_empty());
+
+        let host = || crate::proc::LoggedChild::Fake(4001, stack.runner());
+        fs::write(dev.project.log_file(Component::Spacetime), PLANNED_STOP).unwrap();
+        dev.wait_for_end(host()).unwrap();
+        fs::write(dev.project.state_dir.join("native-data/unsaved"), "").unwrap();
+        dev.wait_for_end(host()).unwrap_err();
+    }
+
+    /// Another command stops the Host during the first request of the start.
+    struct StoppedMeanwhile(PathBuf);
+
+    impl HttpClient for StoppedMeanwhile {
+        fn post_json(&self, _: &str, _: Option<&str>, _: &str) -> Result<String> {
+            fs::write(&self.0, PLANNED_STOP)?;
+            Err(Error::Http("connection refused".into()))
+        }
+
+        fn publish_module(&self, _: &str, _: &str, _: &[u8]) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_foreground_start_succeeds_if_another_command_stopped_the_realm() {
+        let tmp = TempDir::new().unwrap();
+        let mut dev = DevManager::new(release_project(&tmp)).unwrap();
+        let stack = FakeStack::new();
+        let http = StoppedMeanwhile(dev.project.log_file(Component::Spacetime));
+        let mut start = || {
+            dev.run_in_foreground(
+                &stack.runner(),
+                &stack.inspector(),
+                &http,
+                ClientBind::Loopback,
+            )
+        };
+        start().unwrap();
+        fs::write(http.0.parent().unwrap().join("../native-data/unsaved"), "").unwrap();
+        start().unwrap_err();
+
+        fs::remove_file(dev.project.state_dir.join("native-data/unsaved")).unwrap();
+        let error = dev
+            .up(
+                &stack.runner(),
+                &stack.inspector(),
+                &http,
+                ClientBind::Loopback,
+                Topology::Single,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("another command stopped it"), "{error}");
+        assert!(dev.state.spacetime.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn readiness_reaches_a_socket_with_a_path_and_an_abstract_one() {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixDatagram};
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("notify");
+        let name = format!("lyracore-notify-{}", std::process::id());
+        let abstract_address = SocketAddr::from_abstract_name(&name).unwrap();
+        for (receiver, socket) in [
+            (UnixDatagram::bind(&path).unwrap(), path.into_os_string()),
+            (
+                UnixDatagram::bind_addr(&abstract_address).unwrap(),
+                format!("@{name}").into(),
+            ),
+        ] {
+            receiver
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            notify(&socket).unwrap();
+            let mut message = [0; 16];
+            let length = receiver.recv(&mut message).unwrap();
+            assert_eq!(&message[..length], b"READY=1");
+        }
+    }
+
+    #[test]
+    fn a_foreground_start_refuses_a_realm_that_already_runs() {
+        let tmp = TempDir::new().unwrap();
+        let mut dev = DevManager::new(release_project(&tmp)).unwrap();
+        let stack = FakeStack::new();
+        dev.up(
+            &stack.runner(),
+            &stack.inspector(),
+            &FakeHttp::new(),
+            ClientBind::Loopback,
+            Topology::Single,
+        )
+        .unwrap();
+        let error = dev
+            .run_in_foreground(
+                &stack.runner(),
+                &stack.inspector(),
+                &FakeHttp::new(),
+                ClientBind::Loopback,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("already runs"), "{error}");
+        assert!(stack.terminated().is_empty());
+        assert!(dev.state.spacetime.is_some());
     }
 
     fn started(tmp: &TempDir, stack: &FakeStack) -> DevManager {

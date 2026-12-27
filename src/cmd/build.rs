@@ -327,7 +327,6 @@ pub fn run(
                 std::env::var("CARGO_BUILD_JOBS").unwrap_or_else(|_| "3".into()),
             )
             .env("CARGO_PROFILE_RELEASE_DEBUG", "0")
-            .env("CARGO_PROFILE_RELEASE_LTO", "false")
             .cwd(&checkout),
     )?;
     let host_target = checkout.join("target/release");

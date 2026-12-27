@@ -34,16 +34,11 @@ pub enum Error {
     Http(String),
 
     /// `down` found the recorded PID belongs to something else. Never kill it.
-    #[error(
-        "refusing to stop {component}: PID {pid} is no longer the process this CLI started \
-         (recorded {expected:?}, found {found:?}). Clear it with `lyracore dev down --forget`, or \
-         `lyracore stop --forget` in a project folder."
-    )]
+    #[error("refusing to stop {component}: {explanation}")]
     ForeignProcess {
         component: &'static str,
         pid: u32,
-        expected: String,
-        found: String,
+        explanation: String,
     },
 
     #[error("{0}")]

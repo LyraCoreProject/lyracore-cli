@@ -35,6 +35,7 @@ USAGE:
   lyracore status          report the Realm's processes and Shard
   lyracore stop            stop the Realm
   lyracore triage          print facts for a coding agent or a bug report
+  lyracore update          move the Realm to the newest release of its line
 
 Run `lyracore help --all` to see every command.";
 
@@ -55,12 +56,12 @@ macro_rules! commands {
     }
 }
 commands! {
-    "version", "version", "Show the Release version and Core commit, or the CLI version and its pinned commit in a Source Checkout. Also accepts --version.";
+    "version", "version", "Show the Release version and Core commit, or the CLI version and its pinned commit in a Source Checkout. In a project folder, that is the Release that the folder names. Also accepts --version.";
     "triage", "triage", "Print facts about this install, the Realm and its newest logs for a coding agent or a bug report, without home folders and network addresses. Changes nothing and sends nothing. Works when the Realm does not start.";
     "doctor", "doctor", "Check prerequisites for dev up.";
     "build", "build [--version VERSION] [--out DIR] [--editor DIR]", "Make a Release for this machine from a Source Checkout: the Native Host, the Module with debug_reducers and the enabled Packages' Rust, the importer, Bun and a private SpacetimeDB CLI. Writes a .tar.gz under target/lyracore-release/ unless --out names another folder. --editor DIR includes a prebuilt Meld binary and its licences.";
     "init", "init FOLDER [--http-port PORT]", "Make a project folder for this Release. HTTP listens on loopback only (default port 3000). Run the Release commands inside it.";
-    "start", "start [--lan IP]", "Start a Release's Realm from its project folder, with the Release's prebuilt Native Host and Module. --lan serves game clients on a private address.";
+    "start", "start [--lan IP] [--foreground]", "Start a Release's Realm from its project folder, with the Release's prebuilt Native Host and Module. --lan serves game clients on a private address. --foreground stays until the Native Host ends, for a service.";
     "stop", "stop [--forget]", "Stop the Realm that start started. --forget drops the process records without signalling them.";
     "status", "status", "Report the Realm's Native Host, listeners and Shard.";
     "logs", "logs [--all]", "Show the last 100 lines (up to 64 KiB) of the Native Host log. --all streams the complete file.";
@@ -74,12 +75,13 @@ commands! {
     "dev check", "dev check", "Alias for import check using the recorded development topology.";
     "dev smoke", "dev smoke ACCOUNT CHARACTER [--password-stdin]", "Check content, then exercise login/world entry through the pinned Headless Client. Passwords use a hidden prompt or one stdin line.";
     "dev down", "dev down [--forget]", "Stop only processes this CLI owns. --forget drops their records without signalling them.";
-    "account create", "account create USER [--password-stdin]", "Provision an Account using a hidden password prompt or one stdin line; never a password argument.";
+    "account create", "account create USER [--password-stdin]", "Create an Account using a hidden password prompt or one stdin line; never a password argument. Refuses a name that exists.";
+    "account password", "account password USER [--password-stdin]", "Set a new password for an Account that exists, read the same way.";
     "character gm", "character gm NAME true|false", "Grant or revoke GM commands on the world shard holding the Character.";
     "sql", "sql QUERY", "Run SQL on the local Realm's database as its publisher. Reads private tables and changes rows in the live database.";
     "editor", "editor", "Run the Meld World Editor against the local Native Host. An Official Release ships Meld. A Custom Release can include it with build --editor. A Source Checkout builds the pinned Meld commit on first use with git, make, Go and Bun. Linux source builds also need a C compiler, pkg-config, GTK 3 and WebKitGTK 4.1 development files.";
-    "import", "import [--accept] [--client-data PATH] [--world-profile NAME] [--pinned] [--no-vmap-approval] [--profile-shard PROFILE=SHARD ...]", "Import full-world on one Shard. Use --world-profile alliance-single for a quick look. Downloads db_latest by default. --pinned tries the older snapshot while available. --no-vmap-approval leaves collision off on a new Release Realm.";
-    "import world", "import world [--accept] [--client-data PATH] [--world-profile NAME] [--pinned] [--no-vmap-approval] [--profile-shard PROFILE=SHARD ...]", "One Shard defaults to full-world, including Eastern Kingdoms and Kalimdor. --world-profile alliance-single selects the Alliance early game. Downloads db_latest by default. --pinned tries the older snapshot while available. --no-vmap-approval leaves collision off on a new Release Realm. --accept answers consent. Explicit profiles require a complete assignment; otherwise use the development topology.";
+    "import", "import [--accept] [--client-data PATH] [--world-profile NAME] [--latest] [--no-vmap-approval] [--profile-shard PROFILE=SHARD ...]", "Import full-world on one Shard. Use --world-profile alliance-single for a quick look. Uses the vmangos snapshot that this version was tested with. --latest takes the newest one, which is not tested. --no-vmap-approval leaves collision off on a new Release Realm.";
+    "import world", "import world [--accept] [--client-data PATH] [--world-profile NAME] [--latest] [--no-vmap-approval] [--profile-shard PROFILE=SHARD ...]", "One Shard defaults to full-world, including Eastern Kingdoms and Kalimdor. --world-profile alliance-single selects the Alliance early game. Uses the vmangos snapshot that this version was tested with. --latest takes the newest one, which is not tested. --no-vmap-approval leaves collision off on a new Release Realm. --accept answers consent. Explicit profiles require a complete assignment; otherwise use the development topology.";
     "import check", "import check [--profile-shard PROFILE=SHARD ...]", "Check content readiness at the import destinations without changing their content.";
     "import vmaps", "import vmaps [--client-data PATH] [--profile-shard PROFILE=SHARD ...]", "Refresh collision geometry on each populated World Shard. Reads your client archives; clears content readiness until a full world import completes.";
     "config", "config", "Show the persisted client-data path.";
@@ -98,7 +100,7 @@ commands! {
     "packages list", "packages list", "List enabled and disabled Packages, origins and source drift.";
     "packages new", "packages new NAME [--from RUNG]", "Scaffold a compatible Reference Package. Defaults to example-script; --from selects a different reference.";
     "production status", "production status --server URI --gateway-log PATH --realm-core DB DATABASE ...", "Read-only verification of the complete explicit topology and latest gateway startup. Include realm-core in DATABASE ...; gateway-log is a local file.";
-    "update", "update [--reset-mirror] [--prerelease]", "Check out the latest published Core Release. --prerelease includes prereleases when a full Release exists. --reset-mirror saves the old revision on a recovery branch before switching. This does not restart the Realm.";
+    "update", "update [--check] [--version VERSION] [--prerelease] [--reset-mirror]", "In a project folder: move the Realm to the newest release of its line, download it if it is not installed, and keep Accounts, Characters and world. A failed update puts the data back. --version selects one Release. --prerelease includes prereleases. --check prints what would happen and changes nothing. In a Source Checkout: check out the latest published Core Release. --prerelease includes prereleases when a full Release exists. --reset-mirror saves the old revision on a recovery branch before switching. This does not restart the Realm.";
 }
 
 pub fn topic(topic: &str) -> Result<String> {

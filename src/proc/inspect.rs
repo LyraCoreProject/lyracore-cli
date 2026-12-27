@@ -1,8 +1,8 @@
 //! Process identity and liveness, portably.
 //!
 //! A bare PID is not an identity: PIDs are reused, and stopping a recycled one kills a stranger's
-//! process. We pair the PID with the kernel's start time plus the command name, both read through
-//! POSIX `ps` — no `/proc` (absent on macOS), no `grep -P`, no GNU-only flags.
+//! process. Linux pairs the PID with the boot ID and the start time in clock ticks. Other systems
+//! have no `/proc`, so there it is the start time and command name that POSIX `ps` prints.
 
 use crate::{Error, Result};
 use std::io::Read;
@@ -12,6 +12,7 @@ use std::time::Duration;
 
 /// The portion of an `identity()` string that survives an `exec` in the same process.
 ///
+/// A Linux identity has no command name, so all of it survives. Elsewhere,
 /// `identity()` joins `lstart` and `comm` into one whitespace-separated string, with `comm` last
 /// (it is a single token — executable names never contain spaces). SpacetimeDB's version-manager
 /// shim keeps its PID and start time across the `exec` into the versioned binary, but that `exec`
@@ -24,9 +25,19 @@ pub fn start_signature(identity: &str) -> &str {
         .map_or(identity, |(start, _comm)| start)
 }
 
+const EXACT_PREFIX: &str = "boot:";
+
+/// Whether this identity can belong to only one process, so that a mismatch proves the end of it.
+pub fn is_exact(identity: &str) -> bool {
+    identity.starts_with(EXACT_PREFIX)
+}
+
 pub trait ProcessInspector {
     /// A stable identity for a live PID, or `None` if no such process exists.
     fn identity(&self, pid: u32) -> Result<Option<String>>;
+
+    /// The identity that CLI 0.1.0 recorded: `ps` in this terminal's time zone and language.
+    fn legacy_identity(&self, pid: u32) -> Result<Option<String>>;
 
     /// Reap a child that exited while this CLI was waiting for it to start.
     fn reap_exited(&self, pid: u32) -> bool;
@@ -34,6 +45,12 @@ pub trait ProcessInspector {
     /// Is something accepting connections on `host:port`? The host matters since `--lan`: a
     /// gateway bound to a LAN address does not answer on loopback.
     fn serving(&self, host: &str, port: u16) -> bool;
+
+    /// Whether process `pid` holds the listener that answers on `host:port`.
+    fn listens(&self, pid: u32, host: &str, port: u16) -> bool;
+
+    /// Whether this user holds the listener that answers on `host:port`. Always false off Linux.
+    fn this_user_listens(&self, host: &str, port: u16) -> bool;
 
     fn world_ready(&self, host: &str, port: u16) -> bool;
 }
@@ -92,8 +109,199 @@ fn read_identity(pid: u32, output: std::io::Result<Output>) -> Result<Option<Str
     Ok(Some(identity))
 }
 
+#[cfg(target_os = "linux")]
+fn current_identity(pid: u32) -> Result<Option<String>> {
+    use std::io::ErrorKind;
+    // Read first: without a mounted /proc, every process would look gone.
+    let path = "/proc/sys/kernel/random/boot_id";
+    let boot = std::fs::read_to_string(path)
+        .map_err(|error| Error::Process(format!("could not read {path}: {error}")))?;
+    let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        // `hidepid` hides only the processes of other users.
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::PermissionDenied
+            ) || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
+        {
+            return Ok(None)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let process = Stat::parse(&String::from_utf8_lossy(&stat))
+        .ok_or_else(|| Error::Process(format!("could not read /proc/{pid}/stat")))?;
+    // An ended process keeps its PID and start time until its parent reaps it.
+    Ok((!process.ended).then(|| format!("{EXACT_PREFIX}{}:{}", boot.trim(), process.start_ticks)))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn current_identity(pid: u32) -> Result<Option<String>> {
+    read_identity(pid, ps(pid).env("TZ", "UTC").env("LC_ALL", "C").output())
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+struct Stat {
+    ended: bool,
+    start_ticks: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl Stat {
+    /// Reads `/proc/<pid>/stat`. Field 2, the command name, can contain spaces and brackets.
+    fn parse(stat: &str) -> Option<Self> {
+        let (_, after_name) = stat.rsplit_once(')')?;
+        let fields: Vec<_> = after_name.split_whitespace().collect();
+        let field = |number: usize| fields.get(number - 3).copied();
+        // The first thread can end before the others, which still hold the files and the port.
+        let threads: u64 = field(20)?.parse().ok()?;
+        Some(Self {
+            ended: matches!(field(3)?, "Z" | "X") && threads <= 1,
+            start_ticks: field(22)?.parse().ok()?,
+        })
+    }
+}
+
+/// Finds the listener's socket in the kernel's tables, then the same socket among the files of `pid`.
+#[cfg(target_os = "linux")]
+fn holds_listener(pid: u32, address: std::net::SocketAddr) -> std::io::Result<bool> {
+    let sockets = answering(&all_listeners()?, address);
+    if sockets.is_empty() {
+        return Ok(false);
+    }
+    let held: Vec<_> = std::fs::read_dir(format!("/proc/{pid}/fd"))?
+        .filter_map(|file| std::fs::read_link(file.ok()?.path()).ok())
+        .collect();
+    Ok(sockets.iter().all(|Socket { inode, .. }| {
+        let socket = format!("socket:[{inode}]");
+        held.iter().any(|file| file.as_os_str() == socket.as_str())
+    }))
+}
+
+#[cfg(target_os = "linux")]
+fn user_holds_listener(user: u32, address: std::net::SocketAddr) -> std::io::Result<bool> {
+    let sockets = answering(&all_listeners()?, address);
+    Ok(!sockets.is_empty() && sockets.iter().all(|socket| socket.user == user))
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Socket {
+    user: u32,
+    inode: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn all_listeners() -> std::io::Result<Vec<(std::net::SocketAddr, Socket)>> {
+    let tables = [
+        std::fs::read_to_string("/proc/net/tcp")?,
+        // Absent on a machine without IPv6.
+        std::fs::read_to_string("/proc/net/tcp6").unwrap_or_default(),
+    ];
+    Ok(tables.iter().flat_map(|table| listeners(table)).collect())
+}
+
+/// Each listening socket in a `/proc/net/tcp` or `/proc/net/tcp6` table.
+#[cfg(target_os = "linux")]
+fn listeners(table: &str) -> impl Iterator<Item = (std::net::SocketAddr, Socket)> + '_ {
+    const LISTEN: &str = "0A";
+    table.lines().skip(1).filter_map(|line| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if *fields.get(3)? != LISTEN {
+            return None;
+        }
+        let (ip, port) = fields[1].split_once(':')?;
+        // The kernel prints each 32-bit word of the address in the byte order of the machine.
+        let bytes: Vec<u8> = (0..ip.len() / 8)
+            .filter_map(|word| u32::from_str_radix(ip.get(word * 8..word * 8 + 8)?, 16).ok())
+            .flat_map(u32::to_ne_bytes)
+            .collect();
+        let ip = match <[u8; 4]>::try_from(bytes.as_slice()) {
+            Ok(v4) => std::net::IpAddr::from(v4),
+            Err(_) => std::net::IpAddr::from(<[u8; 16]>::try_from(bytes).ok()?).to_canonical(),
+        };
+        let port = u16::from_str_radix(port, 16).ok()?;
+        let socket = Socket {
+            user: fields.get(7)?.parse().ok()?,
+            inode: fields.get(9)?.parse().ok()?,
+        };
+        Some(((ip, port).into(), socket))
+    })
+}
+
+/// The sockets that can answer on `address`: those bound to it, or else those bound to every address.
+#[cfg(target_os = "linux")]
+fn answering(
+    listeners: &[(std::net::SocketAddr, Socket)],
+    address: std::net::SocketAddr,
+) -> Vec<Socket> {
+    let matching = |accepts: &dyn Fn(std::net::IpAddr) -> bool| -> Vec<Socket> {
+        listeners
+            .iter()
+            .filter(|(bound, _)| bound.port() == address.port() && accepts(bound.ip()))
+            .map(|(_, socket)| *socket)
+            .collect()
+    };
+    let exact = matching(&|ip| ip == address.ip());
+    if exact.is_empty() {
+        matching(&|ip| ip.is_unspecified())
+    } else {
+        exact
+    }
+}
+
+/// macOS has no `/proc` and ships `lsof`.
+#[cfg(any(test, not(target_os = "linux")))]
+fn lsof_holds_listener(pid: u32, address: std::net::SocketAddr) -> std::io::Result<bool> {
+    // An absolute path first: `sbin` is not on every PATH.
+    let tool = ["/usr/sbin/lsof", "/usr/bin/lsof"]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).exists())
+        .unwrap_or("lsof");
+    let output = Command::new(tool)
+        .args(["-nP", "-a", "-p", &pid.to_string(), "-sTCP:LISTEN", "-Fn"])
+        .arg(format!("-iTCP:{}", address.port()))
+        .output()?;
+    let (exact, every) = (format!("n{address}"), format!("n*:{}", address.port()));
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line == exact || line == every))
+}
+
+#[cfg(not(target_os = "linux"))]
+use lsof_holds_listener as holds_listener;
+
 impl ProcessInspector for RealProcessInspector {
+    fn listens(&self, pid: u32, host: &str, port: u16) -> bool {
+        let Ok(mut addresses) = (host, port).to_socket_addrs() else {
+            return false;
+        };
+        addresses.any(|address| holds_listener(pid, address).unwrap_or(false))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn this_user_listens(&self, host: &str, port: u16) -> bool {
+        let user = rustix::process::geteuid().as_raw();
+        let Ok(mut addresses) = (host, port).to_socket_addrs() else {
+            return false;
+        };
+        addresses.any(|address| user_holds_listener(user, address).unwrap_or(false))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn this_user_listens(&self, _host: &str, _port: u16) -> bool {
+        false
+    }
+
     fn identity(&self, pid: u32) -> Result<Option<String>> {
+        if pid == 0 {
+            return Ok(None);
+        }
+        current_identity(pid)
+    }
+
+    fn legacy_identity(&self, pid: u32) -> Result<Option<String>> {
         if pid == 0 {
             return Ok(None);
         }
@@ -185,9 +393,9 @@ mod tests {
         let ours = std::process::id();
         assert!(
             inspector.identity(ours).unwrap().is_some(),
-            "the running test process must be visible to ps"
+            "the running test process must be visible"
         );
-        // PID 0 is never a real user process to `ps -p`.
+        // PID 0 is never a real user process.
         assert_eq!(inspector.identity(0).unwrap(), None);
     }
 
@@ -199,6 +407,69 @@ mod tests {
             inspector.identity(ours).unwrap(),
             inspector.identity(ours).unwrap()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_start_time_is_read_past_a_command_name_with_spaces_and_brackets() {
+        let stat = Stat::parse(&stat_line("S", 20)).unwrap();
+        assert_eq!(stat.start_ticks, 22);
+        assert_eq!(Stat::parse("42 (short) S 1 2"), None);
+    }
+
+    /// Each field after the state holds its own number, except the thread count.
+    #[cfg(target_os = "linux")]
+    fn stat_line(state: &str, threads: u32) -> String {
+        let after = (21..=52).map(|n| n.to_string()).collect::<Vec<_>>();
+        let before = (4..=19).map(|n| n.to_string()).collect::<Vec<_>>();
+        format!(
+            "42 (a b) R (c)) {state} {} {threads} {}\n",
+            before.join(" "),
+            after.join(" ")
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_has_ended_when_its_last_thread_has() {
+        for (state, threads, ended) in [
+            ("Z", 1, true),
+            ("X", 0, true),
+            ("Z", 2, false),
+            ("S", 1, false),
+            ("D", 1, false),
+        ] {
+            let stat = Stat::parse(&stat_line(state, threads)).unwrap();
+            assert_eq!(stat.ended, ended, "{state} with {threads} threads");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_ended_child_that_nobody_reaped_has_no_identity() {
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        assert!(RealProcessInspector.identity(child.id()).unwrap().is_some());
+        child.kill().unwrap();
+        // `child` reaps only in `wait`, so until then the kernel keeps the PID.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while RealProcessInspector.identity(child.id()).unwrap().is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(std::path::Path::new(&format!("/proc/{}/stat", child.id())).exists());
+        child.wait().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_identity_is_exact_and_survives_an_exec() {
+        let identity = RealProcessInspector
+            .identity(std::process::id())
+            .unwrap()
+            .unwrap();
+        assert!(is_exact(&identity), "{identity}");
+        assert_eq!(start_signature(&identity), identity);
+        assert!(!is_exact("Thu Aug 7 10:23:45 2026 spacetime"));
     }
 
     #[test]
@@ -228,6 +499,70 @@ mod tests {
         // as "not serving" rather than hanging or panicking.
         assert!(!inspector.serving("192.0.2.1", port));
         assert!(!inspector.serving("not a host", port));
+    }
+
+    #[test]
+    fn a_listener_belongs_to_the_process_that_holds_it() {
+        use std::net::TcpListener;
+        let ours = std::process::id();
+        let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+        for bind in ["127.0.0.1:0", "0.0.0.0:0"] {
+            let listener = TcpListener::bind(bind).unwrap();
+            let address: std::net::SocketAddr =
+                ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
+            assert!(RealProcessInspector.listens(ours, "127.0.0.1", address.port()));
+            assert!(!RealProcessInspector.listens(other.id(), "127.0.0.1", address.port()));
+            if Command::new("lsof").arg("-v").output().is_ok() {
+                assert!(lsof_holds_listener(ours, address).unwrap(), "{bind}");
+                assert!(!lsof_holds_listener(other.id(), address).unwrap(), "{bind}");
+            }
+            drop(listener);
+            assert!(!RealProcessInspector.listens(ours, "127.0.0.1", address.port()));
+        }
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_listener_belongs_to_the_user_that_opened_it() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let user = rustix::process::geteuid().as_raw();
+        assert!(RealProcessInspector.this_user_listens("127.0.0.1", address.port()));
+        assert!(!user_holds_listener(user + 1, address).unwrap());
+        drop(listener);
+        assert!(!RealProcessInspector.this_user_listens("127.0.0.1", address.port()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_socket_bound_to_the_address_answers_before_one_bound_to_every_address() {
+        // What the kernel prints for an address on this machine.
+        let word = |text: u32| format!("{:08X}", u32::from_ne_bytes(text.to_be_bytes()));
+        let row = |ip: String, state: &str, inode: u32| {
+            format!("   0: {ip}:0BB8 00000000:0000 {state} 0:0 00:0 0 1000 0 {inode} 1 x\n")
+        };
+        let v6 = |last: u32, mapped: u32| [0, 0, mapped, last].map(word).concat();
+        let table = [
+            "  sl  local_address\n".to_string(),
+            row(word(0x7f00_0001), "0A", 1),
+            row(word(0), "0A", 2),
+            row(word(0x7f00_0001), "01", 3),
+            row(v6(0, 0), "0A", 4),
+            row(v6(0x7f00_0002, 0xffff), "0A", 5),
+        ]
+        .concat();
+        let all: Vec<_> = listeners(&table).collect();
+        assert!(all.iter().all(|(_, socket)| socket.user == 1000));
+        let at = |address: &str| -> Vec<u64> {
+            let sockets = answering(&all, address.parse().unwrap());
+            sockets.iter().map(|socket| socket.inode).collect()
+        };
+        assert_eq!(at("127.0.0.1:3000"), [1]);
+        assert_eq!(at("127.0.0.2:3000"), [5]);
+        assert_eq!(at("127.0.0.3:3000"), [2, 4]);
+        assert!(at("127.0.0.1:3001").is_empty());
     }
 }
 

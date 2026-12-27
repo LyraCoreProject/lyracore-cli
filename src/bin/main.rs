@@ -1,6 +1,8 @@
+use lyracore_cli::cmd::update::project::{require_finished, use_folder, Lock};
 use lyracore_cli::cmd::{self, Command};
 use lyracore_cli::error::{EXIT_FAILURE, EXIT_OK};
 use lyracore_cli::http::LoopbackHttpClient;
+use lyracore_cli::own_host::OwnHost;
 use lyracore_cli::proc::{RealProcessInspector, RealProcessRunner};
 use lyracore_cli::project::ProjectLayout;
 use lyracore_cli::release::Release;
@@ -69,10 +71,39 @@ fn command_name(args: &[String]) -> String {
         .join(" ")
 }
 
+/// The installed Release that the current project folder names, if it is not this one. A new Release
+/// thus changes nothing for a folder until `lyracore update` runs there.
+fn release_of_the_folder(command: &Command, release: &Release) -> Option<Release> {
+    let wanted = match command {
+        Command::Update { .. } => false,
+        Command::Version => true,
+        _ => command.place() != cmd::Place::Anywhere,
+    };
+    if !wanted {
+        return None;
+    }
+    // The command itself reports a folder that cannot be read.
+    let project = ProjectLayout::discover().ok()?;
+    cmd::init::other_release_of(&project, release)
+}
+
+/// Becomes the other Release's `lyracore`, with the same arguments. Returns only a failure.
+fn hand_over(release: &Release, args: &[String]) -> lyracore_cli::Error {
+    use std::os::unix::process::CommandExt;
+    let launcher = release.dir.join(Release::LAUNCHER);
+    let error = std::process::Command::new(&launcher).args(args).exec();
+    lyracore_cli::Error::Process(format!("cannot run {}: {error}", launcher.display()))
+}
+
 /// Refuse a command in the wrong kind of folder, and a project folder another Release made.
-fn check_place(command: &Command, args: &[String], release: Option<&Release>) -> Result<()> {
+/// The result keeps an update of the folder out while the command runs.
+fn check_place(
+    command: &Command,
+    args: &[String],
+    release: Option<&Release>,
+) -> Result<Option<Lock>> {
     if command.place() == cmd::Place::Anywhere {
-        return Ok(());
+        return Ok(None);
     }
     if matches!(command, Command::Doctor) {
         if release.is_some() || ProjectLayout::discover().is_err() {
@@ -80,31 +111,55 @@ fn check_place(command: &Command, args: &[String], release: Option<&Release>) ->
                 "`lyracore doctor` checks a Source Checkout. An Official Release needs no build tools; see the quickstart for what it needs at run time.".into(),
             ));
         }
-        return Ok(());
+        return Ok(None);
     }
     let project = ProjectLayout::discover()?;
     command.check_place(&project, &command_name(args))?;
     if let Some(release) = release {
         if !matches!(
             command,
-            Command::Stop { .. } | Command::Status | Command::Logs { .. }
+            Command::Stop { .. } | Command::Status | Command::Logs { .. } | Command::Update { .. }
         ) {
+            let in_use = match command {
+                Command::Start { .. } => require_finished(&project).map(|()| None),
+                _ => use_folder(&project).map(Some),
+            }?;
             cmd::init::require_made_by(&project, release)?;
+            return Ok(in_use);
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn run(command: Command, args: &[String]) -> Result<i32> {
-    let runner = RealProcessRunner;
     let inspector = RealProcessInspector;
-    // Only ever pointed at the loopback node: minting an identity and claiming the operator as it.
-    let http = LoopbackHttpClient;
+    let any_port = matches!(
+        command,
+        Command::Publish {
+            server: Some(_),
+            ..
+        }
+    );
+    let runner = OwnHost {
+        inner: &RealProcessRunner,
+        inspector: &inspector,
+        project: &ProjectLayout::discover,
+        any_port,
+    };
+    let http = OwnHost {
+        inner: &LoopbackHttpClient,
+        inspector: &inspector,
+        project: &ProjectLayout::discover,
+        any_port,
+    };
     let release = Release::current()?;
     if let Some(release) = &release {
+        if let Some(other) = release_of_the_folder(&command, release) {
+            return Err(hand_over(&other, args));
+        }
         release.put_tools_first_on_path();
     }
-    check_place(&command, args, release.as_ref())?;
+    let _in_use = check_place(&command, args, release.as_ref())?;
     if matches!(
         command,
         Command::Start { .. }
@@ -114,8 +169,14 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
             | Command::DevDown { .. }
             | Command::DevStatus
             | Command::DevWatch { .. }
-    ) {
+    ) || (release.is_some() && matches!(command, Command::Update { .. }))
+    {
         lyracore_cli::proc::require_process_tools()?;
+    }
+
+    if command.needs_the_realm() {
+        let project = ProjectLayout::discover()?;
+        cmd::publish::require_own_realm(&project, &inspector, &project.stdb_uri())?;
     }
 
     match command {
@@ -126,7 +187,18 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
         Command::Build(options) => {
             cmd::build::run(&ProjectLayout::discover()?, &runner, &options).map(|_| EXIT_OK)
         }
-        Command::Start { bind } => {
+        Command::Start {
+            bind,
+            foreground: true,
+        } => {
+            let mut dev = cmd::dev::DevManager::new(ProjectLayout::discover()?)?;
+            dev.run_in_foreground(&runner, &inspector, &http, bind)
+                .map(|_| EXIT_OK)
+        }
+        Command::Start {
+            bind,
+            foreground: false,
+        } => {
             let mut dev = cmd::dev::DevManager::new(ProjectLayout::discover()?)?;
             dev.up(
                 &runner,
@@ -279,9 +351,13 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
             &options,
         )
         .map(|_| EXIT_OK),
-        Command::AccountCreate { user, source } => {
+        Command::Account {
+            change,
+            user,
+            source,
+        } => {
             let project = ProjectLayout::discover()?;
-            cmd::account::create(&project, &user, source, &runner, &http).map(|_| EXIT_OK)
+            cmd::account::apply(&project, change, &user, source, &runner, &http).map(|_| EXIT_OK)
         }
         Command::ConfigShow => cmd::config::show(&ProjectLayout::discover()?).map(|_| EXIT_OK),
         Command::ConfigSetClientData { path } => {
@@ -328,6 +404,7 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
             &ProjectLayout::discover()?,
             &cmd::packages::lifecycle::Realm {
                 runner: &runner,
+                inspector: &inspector,
                 http: &http,
                 prompt: &cmd::import::TtyPrompt::packages_disable(),
             },
@@ -370,12 +447,60 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
         Command::Update {
             reset_mirror,
             prerelease,
-        } => cmd::update::run(
-            &ProjectLayout::discover()?,
-            &runner,
-            reset_mirror,
-            prerelease,
-        )
-        .map(|_| EXIT_OK),
+            check,
+            version,
+        } => {
+            let project = ProjectLayout::discover()?;
+            match &release {
+                Some(_) if reset_mirror => Err(lyracore_cli::Error::Usage(
+                    "`lyracore update --reset-mirror` is for a Source Checkout.".into(),
+                )),
+                Some(release) => {
+                    use cmd::update::{download, project};
+                    let site = download::Site::of_this_user();
+                    let wish = download::Wish {
+                        version,
+                        prerelease,
+                        check,
+                    };
+                    match download::next(
+                        &project,
+                        release,
+                        &runner,
+                        &project::RealMachine,
+                        &site,
+                        &wish,
+                    )? {
+                        download::Next::Nothing => Ok(()),
+                        download::Next::Other(other) => {
+                            let mut args = vec!["update", "--version", &other.manifest.version];
+                            if check {
+                                args.push("--check");
+                            }
+                            let args: Vec<_> = args.into_iter().map(String::from).collect();
+                            Err(hand_over(&other, &args))
+                        }
+                        download::Next::This => project::run(
+                            &project,
+                            release,
+                            &project::Tools {
+                                runner: &runner,
+                                inspector: &inspector,
+                                http: &http,
+                                prompt: &cmd::import::TtyPrompt::packages_apply(),
+                                machine: &project::RealMachine,
+                            },
+                            check,
+                        ),
+                    }
+                }
+                None if check || version.is_some() => Err(lyracore_cli::Error::Usage(
+                    "`lyracore update` accepts --check and --version only in a project folder."
+                        .into(),
+                )),
+                None => cmd::update::run(&project, &runner, reset_mirror, prerelease),
+            }
+            .map(|_| EXIT_OK)
+        }
     }
 }

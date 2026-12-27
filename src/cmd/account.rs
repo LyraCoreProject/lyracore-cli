@@ -16,25 +16,78 @@ pub enum PasswordSource {
     Tty,
 }
 
-pub fn create(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountChange {
+    /// Refuses a name that exists.
+    Create,
+    /// Refuses a name that does not exist.
+    Password,
+}
+
+impl AccountChange {
+    fn reducer(self, project: &ProjectLayout) -> &'static str {
+        match self {
+            // The Module of an older checkout has only this one, which does both.
+            _ if !project.has_native_host() => "provision_account",
+            Self::Create => "create_account",
+            Self::Password => "set_account_password",
+        }
+    }
+
+    fn failure(
+        self,
+        project: &ProjectLayout,
+        database: &str,
+        username: &str,
+        error: Error,
+    ) -> Error {
+        let message = error.to_string();
+        if message.contains("an Account with this name exists") {
+            Error::Process(format!(
+                "Account '{username}' already exists. Nothing changed. To set a new password for \
+                 it, run `lyracore account password {username}`."
+            ))
+        } else if message.contains("no Account has this name") {
+            Error::Process(format!(
+                "there is no Account '{username}'. Nothing changed. To create it, run \
+                 `lyracore account create {username}`."
+            ))
+        } else if message.contains("No such procedure") || message.contains("no such reducer") {
+            Error::Process(format!(
+                "the running Realm has an older Module that does not know this command. Nothing \
+                 changed. Run `{}`, then `{}`, and try again.",
+                project.stop_command(),
+                project.start_command()
+            ))
+        } else {
+            super::dev::operator_call_failure(project, database, error)
+        }
+    }
+}
+
+pub fn apply(
     project: &ProjectLayout,
+    change: AccountChange,
     user: &str,
     source: PasswordSource,
     runner: &dyn ProcessRunner,
     http: &dyn HttpClient,
 ) -> Result<()> {
-    create_with_password(project, user, runner, http, || read_password(source))
+    apply_with_password(project, change, user, runner, http, || {
+        read_password(source)
+    })
 }
 
-fn create_with_password(
+fn apply_with_password(
     project: &ProjectLayout,
+    change: AccountChange,
     user: &str,
     runner: &dyn ProcessRunner,
     http: &dyn HttpClient,
     password: impl FnOnce() -> Result<Zeroizing<Vec<u8>>>,
 ) -> Result<()> {
     if user.trim().is_empty() {
-        return Err(Error::Usage("account create requires a username".into()));
+        return Err(Error::Usage("the username is empty".into()));
     }
     let username = NormalizedString::new(user)
         .map_err(|_| Error::Usage("username must contain 1-16 non-control ASCII bytes".into()))?;
@@ -59,13 +112,18 @@ fn create_with_password(
     destinations.extend(topology.realm_core());
     for database in destinations {
         http.post_json(
-            &super::dev::reducer_url(project, database, "provision_account"),
+            &super::dev::reducer_url(project, database, change.reducer(project)),
             Some(credential.token()),
             &body,
         )
-        .map_err(|error| super::dev::operator_call_failure(project, database, error))?;
+        .map_err(|error| change.failure(project, database, username.as_ref(), error))?;
     }
-    println!("Provisioned Account '{}'.", username.as_ref());
+    match change {
+        AccountChange::Create => println!("Created Account '{}'.", username.as_ref()),
+        AccountChange::Password => {
+            println!("Set a new password for Account '{}'.", username.as_ref());
+        }
+    }
     Ok(())
 }
 
@@ -175,21 +233,21 @@ mod tests {
     #[test]
     fn native_account_provisioning_sends_only_srp_values_to_the_single_shard() {
         let tmp = TempDir::new().unwrap();
-        std::fs::write(tmp.path().join("Cargo.toml"), "[workspace]\n").unwrap();
-        let project = ProjectLayout::from_root(tmp.path()).unwrap();
-        std::fs::create_dir(tmp.path().join("native-host")).unwrap();
-        std::fs::write(tmp.path().join("native-host/prepare-host.py"), "").unwrap();
+        let project = native_project(&tmp);
         let stack = FakeStack::new();
         let http = FakeHttp::new();
-        create_with_password(&project, "alice", &stack.runner(), &http, || {
-            Ok(Zeroizing::new(b"hunter2".to_vec()))
-        })
+        apply_with_password(
+            &project,
+            AccountChange::Create,
+            "alice",
+            &stack.runner(),
+            &http,
+            || Ok(Zeroizing::new(b"hunter2".to_vec())),
+        )
         .unwrap();
         let requests = http.requests();
         assert_eq!(requests.len(), 1);
-        assert!(requests[0]
-            .url
-            .ends_with("/lyracore/call/provision_account"));
+        assert!(requests[0].url.ends_with("/lyracore/call/create_account"));
         assert_eq!(requests[0].bearer.as_deref(), Some(FAKE_TOKEN));
         let values: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
         assert_eq!(values[0], "ALICE");
@@ -235,14 +293,77 @@ mod tests {
         let project = ProjectLayout::discover_from(&root, Some(release)).unwrap();
         std::fs::write(project.token_file(), FAKE_TOKEN).unwrap();
         let http = FakeHttp::new();
-        create_with_password(&project, "TEST", &FakeStack::new().runner(), &http, || {
-            Ok(Zeroizing::new(b"fixture".to_vec()))
-        })
+        apply_with_password(
+            &project,
+            AccountChange::Create,
+            "TEST",
+            &FakeStack::new().runner(),
+            &http,
+            || Ok(Zeroizing::new(b"fixture".to_vec())),
+        )
         .unwrap();
         assert_eq!(
             http.requests()[0].url,
-            "http://127.0.0.1:13001/v1/database/lyracore/call/provision_account"
+            "http://127.0.0.1:13001/v1/database/lyracore/call/create_account"
         );
+    }
+
+    fn native_project(tmp: &TempDir) -> ProjectLayout {
+        std::fs::write(tmp.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::create_dir(tmp.path().join("native-host")).unwrap();
+        std::fs::write(tmp.path().join("native-host/prepare-host.py"), "").unwrap();
+        ProjectLayout::from_root(tmp.path()).unwrap()
+    }
+
+    fn apply_to(http: &FakeHttp, change: AccountChange) -> Result<()> {
+        let tmp = TempDir::new().unwrap();
+        apply_with_password(
+            &native_project(&tmp),
+            change,
+            "mike",
+            &FakeStack::new().runner(),
+            http,
+            || Ok(Zeroizing::new(b"hunter2".to_vec())),
+        )
+    }
+
+    #[test]
+    fn a_password_change_uses_its_own_reducer() {
+        let http = FakeHttp::new();
+        apply_to(&http, AccountChange::Password).unwrap();
+        let requests = http.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0]
+            .url
+            .ends_with("/lyracore/call/set_account_password"));
+        assert!(requests[0].body.starts_with(r#"["MIKE","#));
+    }
+
+    #[test]
+    fn a_refusal_names_the_command_that_fits() {
+        for (change, refusal, advice) in [
+            (
+                AccountChange::Create,
+                "an Account with this name exists",
+                "`lyracore account password MIKE`",
+            ),
+            (
+                AccountChange::Password,
+                "no Account has this name",
+                "`lyracore account create MIKE`",
+            ),
+            (
+                AccountChange::Create,
+                "No such procedure",
+                "`lyracore dev down`, then `lyracore dev up`",
+            ),
+        ] {
+            let http = FakeHttp::failing(refusal);
+            let error = apply_to(&http, change).unwrap_err().to_string();
+            assert!(error.contains("Nothing changed"), "{error}");
+            assert!(error.contains(advice), "{error}");
+            assert_eq!(http.requests().len(), 1);
+        }
     }
 
     #[test]
@@ -252,9 +373,14 @@ mod tests {
         let project = ProjectLayout::from_root(tmp.path()).unwrap();
         let stack = FakeStack::new().fail_on("login show", "not logged in");
         let http = FakeHttp::new();
-        let error = create_with_password(&project, "TEST", &stack.runner(), &http, || {
-            panic!("password must not be read")
-        })
+        let error = apply_with_password(
+            &project,
+            AccountChange::Create,
+            "TEST",
+            &stack.runner(),
+            &http,
+            || panic!("password must not be read"),
+        )
         .unwrap_err();
         assert!(error.to_string().contains("lyracore dev up"));
         assert!(http.requests().is_empty());
@@ -266,11 +392,15 @@ mod tests {
         std::fs::write(tmp.path().join("Cargo.toml"), "[workspace]\n").unwrap();
         let project = ProjectLayout::from_root(tmp.path()).unwrap();
         let http = FakeHttp::new();
-        let error =
-            create_with_password(&project, "TEST", &FakeStack::new().runner(), &http, || {
-                Ok(Zeroizing::new(b"private\tsecret".to_vec()))
-            })
-            .unwrap_err();
+        let error = apply_with_password(
+            &project,
+            AccountChange::Create,
+            "TEST",
+            &FakeStack::new().runner(),
+            &http,
+            || Ok(Zeroizing::new(b"private\tsecret".to_vec())),
+        )
+        .unwrap_err();
         assert!(!error.to_string().contains("private"));
         assert!(http.requests().is_empty());
     }
@@ -312,9 +442,14 @@ mod tests {
         let project = ProjectLayout::from_root(tmp.path()).unwrap();
         let stack = FakeStack::new();
         let http = FakeHttp::new();
-        let error = create_with_password(&project, "", &stack.runner(), &http, || {
-            panic!("password must not be read")
-        })
+        let error = apply_with_password(
+            &project,
+            AccountChange::Create,
+            "",
+            &stack.runner(),
+            &http,
+            || panic!("password must not be read"),
+        )
         .unwrap_err();
         assert_eq!(error.exit_code(), crate::error::EXIT_USAGE);
         assert!(stack.calls().is_empty());

@@ -13,7 +13,7 @@ use crate::harness::{self, Harness};
 use crate::http::HttpClient;
 use crate::proc::{start_signature, CommandSpec, LoggedChild, ProcessInspector, ProcessRunner};
 use crate::project::{ClientBind, Component, ProjectLayout, Topology};
-use crate::state::{ProcessRecord, RuntimeState};
+use crate::state::{ProcessRecord, RecordedProcess, RuntimeState};
 use crate::token::Credential;
 use crate::{Error, Result};
 use std::thread::sleep;
@@ -42,9 +42,9 @@ const TOPOLOGY_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum ComponentStatus {
     /// Nothing recorded and nothing answering.
     Stopped,
-    /// Our process is alive but not answering its port yet.
+    /// Our process is alive but does not hold its port yet.
     Starting,
-    /// Our process is alive and answering.
+    /// Our process is alive and holds its port.
     Healthy,
     /// Recorded, but wrong — with the reason.
     Unhealthy(String),
@@ -60,7 +60,7 @@ pub enum StopAction {
     Stop(u32),
     /// The PID is gone; just drop the record.
     AlreadyGone(u32),
-    /// The PID exists but is somebody else's now. Never signal it.
+    /// The PID exists but is not provably ours. Never signal it.
     Refuse {
         pid: u32,
         expected: String,
@@ -69,17 +69,42 @@ pub enum StopAction {
 }
 
 /// Decide what `down` should do, given the record and who actually owns that PID now.
-pub fn stop_action(record: Option<&ProcessRecord>, live_identity: Option<&str>) -> StopAction {
-    match (record, live_identity) {
-        (None, _) => StopAction::NothingRecorded,
-        (Some(record), None) => StopAction::AlreadyGone(record.pid),
-        (Some(record), Some(found)) if found == record.identity => StopAction::Stop(record.pid),
-        (Some(record), Some(found)) => StopAction::Refuse {
+pub fn stop_action(recorded: Option<(&ProcessRecord, RecordedProcess)>) -> StopAction {
+    match recorded {
+        None => StopAction::NothingRecorded,
+        Some((record, RecordedProcess::Gone)) => StopAction::AlreadyGone(record.pid),
+        Some((record, RecordedProcess::Ours)) => StopAction::Stop(record.pid),
+        Some((record, RecordedProcess::Foreign(found))) => StopAction::Refuse {
             pid: record.pid,
             expected: record.identity.clone(),
-            found: found.to_string(),
+            found,
         },
     }
+}
+
+/// Tells systemd that a service of `Type=notify` is ready. Does nothing outside one.
+fn notify_ready() -> Result<()> {
+    std::env::var_os("NOTIFY_SOCKET").map_or(Ok(()), |socket| notify(&socket))
+}
+
+fn notify(socket: &std::ffi::OsStr) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::{ffi::OsStrExt, net};
+    let address = match socket.as_bytes().strip_prefix(b"@") {
+        #[cfg(target_os = "linux")]
+        Some(name) => net::SocketAddr::from_abstract_name(name)?,
+        _ => net::SocketAddr::from_pathname(socket)?,
+    };
+    net::UnixDatagram::unbound()?.send_to_addr(b"READY=1", &address)?;
+    Ok(())
+}
+
+enum ReleaseStart {
+    Started(LoggedChild),
+    AlreadyRan,
+    /// Another command stopped the new Host before the Realm was ready, and the Host saved.
+    Stopped,
 }
 
 /// Tells the operator now and then what a wait is for.
@@ -186,28 +211,70 @@ impl DevManager {
         }
     }
 
+    fn recorded(
+        &self,
+        component: Component,
+        inspector: &dyn ProcessInspector,
+    ) -> Result<Option<(&ProcessRecord, RecordedProcess)>> {
+        self.state
+            .record(component)
+            .map(|record| Ok((record, record.find(inspector)?)))
+            .transpose()
+    }
+
     fn status_for(
         &self,
         component: Component,
         inspector: &dyn ProcessInspector,
     ) -> Result<ComponentStatus> {
-        let record = self.state.record(if self.state.native_runtime {
-            Component::Spacetime
-        } else {
-            component
-        });
-        let live = record
-            .map(|r| inspector.identity(r.pid))
-            .transpose()?
-            .flatten();
-        let serving = inspector.serving(
-            &component.health_host(&self.bind),
-            component.health_port(&self.project),
-        );
-        Ok(classify(&self.project, record, live.as_deref(), serving))
+        let recorded = self.recorded(
+            if self.state.native_runtime {
+                Component::Spacetime
+            } else {
+                component
+            },
+            inspector,
+        )?;
+        let host = component.health_host(&self.bind);
+        let port = component.health_port(&self.project);
+        let serving = match &recorded {
+            Some((record, RecordedProcess::Ours)) => inspector.listens(record.pid, &host, port),
+            _ => inspector.serving(&host, port),
+        };
+        Ok(classify(&self.project, recorded, serving))
     }
 
     // ---- up ----
+
+    /// Starts the Realm and stays until its Host ends. Fails unless the Host saved every Character.
+    pub fn run_in_foreground(
+        &mut self,
+        runner: &dyn ProcessRunner,
+        inspector: &dyn ProcessInspector,
+        http: &dyn HttpClient,
+        bind: ClientBind,
+    ) -> Result<()> {
+        match self.start_release(runner, inspector, http, bind)? {
+            ReleaseStart::Started(host) => {
+                notify_ready()?;
+                self.wait_for_end(host)
+            }
+            ReleaseStart::AlreadyRan => Err(Error::Process(format!(
+                "the Realm already runs, so this command cannot watch its Host. Run `{}` first",
+                self.project.stop_command()
+            ))),
+            // systemd starts a service again if it ends before it is ready, even with exit code 0.
+            ReleaseStart::Stopped => notify_ready(),
+        }
+    }
+
+    fn wait_for_end(&self, host: LoggedChild) -> Result<()> {
+        let ended = host.wait()?;
+        self.previous_native_stop()
+            .map_err(|error| Error::Process(format!("{error}. It ended with {ended}")))?;
+        println!("The Realm stopped cleanly.");
+        Ok(())
+    }
 
     fn start_release(
         &mut self,
@@ -215,7 +282,7 @@ impl DevManager {
         inspector: &dyn ProcessInspector,
         http: &dyn HttpClient,
         bind: ClientBind,
-    ) -> Result<()> {
+    ) -> Result<ReleaseStart> {
         // A second start must not rotate the log while the first is launching its Host.
         let _lock = RealmStartLock::acquire(&self.project.state_dir)?;
         let mut spawned = None;
@@ -228,12 +295,18 @@ impl DevManager {
             &mut spawned,
         );
         let Err(error) = result else {
-            return Ok(());
+            return Ok(spawned.map_or(ReleaseStart::AlreadyRan, ReleaseStart::Started));
         };
         let Some(child) = spawned else {
             return Err(error);
         };
-        eprintln!("Startup failed. Stopping the Native Host launched by this start.");
+        // Read this before the cleanup below sends a signal of its own.
+        let stopped = self.stop_was_logged();
+        if stopped {
+            eprintln!("The Realm was stopped before it was ready.");
+        } else {
+            eprintln!("Startup failed. Stopping the Native Host launched by this start.");
+        }
         if let Err(cleanup) = child.stop(self.shutdown_timeout) {
             return Err(Error::Process(format!(
                 "{error}\nNative Host cleanup: {cleanup}"
@@ -248,7 +321,11 @@ impl DevManager {
                 "{error}\nNative Host cleanup: {cleanup}"
             )));
         }
-        Err(error)
+        if stopped {
+            Ok(ReleaseStart::Stopped)
+        } else {
+            Err(error)
+        }
     }
 
     pub fn up(
@@ -260,7 +337,12 @@ impl DevManager {
         topology: Topology,
     ) -> Result<()> {
         if self.project.release().is_some() {
-            return self.start_release(runner, inspector, http, bind);
+            return match self.start_release(runner, inspector, http, bind)? {
+                ReleaseStart::Started(_) | ReleaseStart::AlreadyRan => Ok(()),
+                ReleaseStart::Stopped => Err(Error::Process(
+                    "the Realm does not run, because another command stopped it".into(),
+                )),
+            };
         }
         if self.project.has_native_host() {
             return self
@@ -563,6 +645,7 @@ impl DevManager {
         Ok(())
     }
 
+    /// The Operator owns the name, type and time zone. A start changes only the address.
     fn provision_realm(
         &self,
         runner: &dyn ProcessRunner,
@@ -570,22 +653,32 @@ impl DevManager {
         credential: &Credential,
     ) -> Result<()> {
         let shard = ProjectLayout::DATABASE;
-        call_as_operator(
-            &self.project,
-            runner,
-            http,
-            credential,
-            shard,
-            "provision_realm",
-            &[
-                serde_json::json!(1),
-                serde_json::json!("LyraCore"),
-                serde_json::json!(ProjectLayout::realm_address(&self.bind)),
-                serde_json::json!(0),
-                serde_json::json!(1),
-            ],
-        )
-        .map_err(|error| operator_call_failure(&self.project, shard, error))?;
+        let call = |reducer: &str, args: &[serde_json::Value]| {
+            call_as_operator(
+                &self.project,
+                runner,
+                http,
+                credential,
+                shard,
+                reducer,
+                args,
+            )
+        };
+        let address = serde_json::json!(ProjectLayout::realm_address(&self.bind));
+        let result = match call("set_realm_address", std::slice::from_ref(&address)) {
+            Err(error) if error.to_string().contains("no game_realm row") => call(
+                "provision_realm",
+                &[
+                    serde_json::json!(1),
+                    serde_json::json!("LyraCore"),
+                    address,
+                    serde_json::json!(0),
+                    serde_json::json!(1),
+                ],
+            ),
+            result => result,
+        };
+        result.map_err(|error| operator_call_failure(&self.project, shard, error))?;
         Ok(())
     }
 
@@ -788,7 +881,7 @@ impl DevManager {
         let Some(record) = self.state.record(component) else {
             return Ok(());
         };
-        // ps still returns the original identity for an unreaped zombie.
+        // Reap first: where `ps` gives the identity, an ended child still has one.
         let alive = !inspector.reap_exited(record.pid)
             && inspector
                 .identity(record.pid)?
@@ -815,7 +908,13 @@ impl DevManager {
         let host = component.health_host(&self.bind);
         while started.elapsed() < timeout {
             self.still_running(component, inspector)?;
-            if inspector.serving(&host, component.health_port(&self.project)) {
+            let port = component.health_port(&self.project);
+            // Only the component's own listener counts, because the caller sends it the token next.
+            if self
+                .state
+                .record(component)
+                .is_some_and(|record| inspector.listens(record.pid, &host, port))
+            {
                 // The process may have `exec`'d since we captured its identity right after
                 // spawning it (see `still_running`) — SpacetimeDB's
                 // version-manager shim keeps the PID and start time but replaces `comm`. Refresh
@@ -938,13 +1037,28 @@ impl DevManager {
         ) {
             return "not checked — SpacetimeDB is not serving".to_string();
         }
-        let Ok(_) = runner.run_and_wait(&describe_in(&self.project, database)) else {
+        // The probe carries the Operator's token, so it goes to the Host of this project only.
+        if self.project.has_native_host() && *spacetime != ComponentStatus::Healthy {
+            return "not checked — the recorded Native Host is not serving".to_string();
+        }
+        if self.project.has_native_host() {
+            if let Err(error) = crate::token::require_publisher(&self.project) {
+                return format!("not checked — {error}");
+            }
+        }
+        if let Err(error) = runner.run_and_wait(&describe_in(&self.project, database)) {
+            if self.project.has_native_host() && error.to_string().contains("403 Forbidden") {
+                return format!(
+                    "not checked — the Host refused the token in {}, which is not its Operator's",
+                    self.project.native_cli_config().display()
+                );
+            }
             return format!(
                 "UNREACHABLE on {} — run `{}` to publish it",
                 self.project.stdb_uri(),
                 self.project.start_command()
             );
-        };
+        }
         match connected {
             // No log evidence either way: an older gateway build, or one that has not started.
             None => "published".to_string(),
@@ -1097,12 +1211,7 @@ impl DevManager {
         let mut failure = None;
         let mut native_already_stopped = false;
         for component in [Component::Gateway, Component::Spacetime] {
-            let record = self.state.record(component);
-            let live = record
-                .map(|r| inspector.identity(r.pid))
-                .transpose()?
-                .flatten();
-            let action = stop_action(record, live.as_deref());
+            let action = stop_action(self.recorded(component, inspector)?);
             if component == Component::Spacetime
                 && (self.state.native_runtime || self.project.release().is_some())
                 && matches!(
@@ -1139,7 +1248,10 @@ impl DevManager {
                     let host = component.health_host(&self.bind);
                     let deadline = Instant::now() + self.shutdown_timeout;
                     let running = || -> Result<bool> {
-                        Ok(!inspector.reap_exited(pid) && inspector.identity(pid)?.is_some())
+                        Ok(!inspector.reap_exited(pid)
+                            && self
+                                .recorded(component, inspector)?
+                                .is_some_and(|(_, process)| process == RecordedProcess::Ours))
                     };
                     while (running()?
                         || inspector.serving(&host, component.health_port(&self.project)))
@@ -1179,8 +1291,7 @@ impl DevManager {
                         failure.get_or_insert(Error::ForeignProcess {
                             component: component.as_str(),
                             pid,
-                            expected,
-                            found,
+                            explanation: foreign_process(&self.project, pid, &expected, &found),
                         });
                     }
                 }
@@ -1331,10 +1442,10 @@ fn describe_command(database: &str) -> CommandSpec {
         .arg(database)
 }
 
-/// The probe for this project. A Release asks as its own publisher, never as the user's
-/// `spacetime login`.
+/// The probe for this project. A Native Host answers only its Operator, so the probe asks as the
+/// project's own publisher, never as the user's `spacetime login`.
 fn describe_in(project: &ProjectLayout, database: &str) -> CommandSpec {
-    if project.release().is_none() {
+    if !project.has_native_host() {
         return describe_command(database);
     }
     CommandSpec::new("spacetime")
@@ -1388,30 +1499,41 @@ fn smoke_command(
         .arg(bind.host())
 }
 
+/// What a PID that is not provably ours can be, and the safe way out of each case.
+pub(crate) fn foreign_process(
+    project: &ProjectLayout,
+    pid: u32,
+    recorded: &str,
+    found: &str,
+) -> String {
+    let stop = project.stop_command();
+    format!(
+        "PID {pid} was recorded as `{recorded}` and is now `{found}`. The same process can show \
+         another start time in another time zone or language, or after a clock correction. If it \
+         is that process, run `kill {pid}`, wait until it ends, then run `{stop}`. If it is \
+         another program, run `{stop} --forget`"
+    )
+}
+
 fn classify(
     project: &ProjectLayout,
-    record: Option<&ProcessRecord>,
-    live_identity: Option<&str>,
+    recorded: Option<(&ProcessRecord, RecordedProcess)>,
     port_serving: bool,
 ) -> ComponentStatus {
-    match (record, live_identity) {
-        (None, _) if port_serving => ComponentStatus::External,
-        (None, _) => ComponentStatus::Stopped,
-        (Some(record), None) => ComponentStatus::Unhealthy(format!(
+    match recorded {
+        None if port_serving => ComponentStatus::External,
+        None => ComponentStatus::Stopped,
+        Some((record, RecordedProcess::Gone)) => ComponentStatus::Unhealthy(format!(
             "recorded PID {} is gone; run `{}` then `{}`",
             record.pid,
             project.stop_command(),
             project.start_command()
         )),
-        (Some(record), Some(found)) if found != record.identity => {
-            ComponentStatus::Unhealthy(format!(
-                "PID {} has been reused by another process; run `{} --forget`",
-                record.pid,
-                project.stop_command()
-            ))
-        }
-        (Some(_), Some(_)) if port_serving => ComponentStatus::Healthy,
-        (Some(_), Some(_)) => ComponentStatus::Starting,
+        Some((record, RecordedProcess::Foreign(found))) => ComponentStatus::Unhealthy(
+            foreign_process(project, record.pid, &record.identity, &found),
+        ),
+        Some((_, RecordedProcess::Ours)) if port_serving => ComponentStatus::Healthy,
+        Some((_, RecordedProcess::Ours)) => ComponentStatus::Starting,
     }
 }
 
@@ -1482,17 +1604,14 @@ mod tests {
 
     #[test]
     fn an_unrecorded_component_is_never_signalled() {
-        assert_eq!(
-            stop_action(None, Some("anything")),
-            StopAction::NothingRecorded
-        );
+        assert_eq!(stop_action(None), StopAction::NothingRecorded);
     }
 
     #[test]
     fn a_matching_identity_is_stopped() {
         let ours = record(42, "Mon Aug 4 10:00 2026 spacetime");
         assert_eq!(
-            stop_action(Some(&ours), Some("Mon Aug 4 10:00 2026 spacetime")),
+            stop_action(Some((&ours, RecordedProcess::Ours))),
             StopAction::Stop(42)
         );
     }
@@ -1500,7 +1619,10 @@ mod tests {
     #[test]
     fn a_dead_pid_is_cleared_not_signalled() {
         let ours = record(42, "Mon Aug 4 10:00 2026 spacetime");
-        assert_eq!(stop_action(Some(&ours), None), StopAction::AlreadyGone(42));
+        assert_eq!(
+            stop_action(Some((&ours, RecordedProcess::Gone))),
+            StopAction::AlreadyGone(42)
+        );
     }
 
     #[test]
@@ -1508,7 +1630,10 @@ mod tests {
         // The whole reason identity exists: PID 42 is now somebody's editor.
         let ours = record(42, "Mon Aug 4 10:00 2026 spacetime");
         assert_eq!(
-            stop_action(Some(&ours), Some("Tue Aug 5 09:00 2026 vim")),
+            stop_action(Some((
+                &ours,
+                RecordedProcess::Foreign("Tue Aug 5 09:00 2026 vim".into())
+            ))),
             StopAction::Refuse {
                 pid: 42,
                 expected: "Mon Aug 4 10:00 2026 spacetime".to_string(),
@@ -1529,6 +1654,16 @@ mod tests {
             .down(&stack.runner(), &stack.inspector(), false)
             .unwrap_err();
         assert!(matches!(error, Error::ForeignProcess { pid: 42, .. }));
+        let error = error.to_string();
+        for expected in [
+            "`ours`",
+            "`somebody-elses-vim`",
+            "time zone",
+            "`kill 42`",
+            "--forget",
+        ] {
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
         assert!(
             stack.terminated().is_empty(),
             "a foreign PID must never be signalled"
@@ -1585,8 +1720,11 @@ mod tests {
             .spawn_logged(&command, &dev.project.log_file(component))
             .unwrap()
             .id();
-        // Keep the child unreaped until wait_for_port sees it, even if it already exited.
-        let identity = RealProcessInspector.identity(pid).unwrap().unwrap();
+        // The child can end before this reads it, so a missing identity is as good as any.
+        let identity = RealProcessInspector
+            .identity(pid)
+            .unwrap()
+            .unwrap_or_else(|| "ended".into());
         dev.state.spacetime = Some(ProcessRecord { pid, identity });
         let error = dev
             .wait_for_port(component, &RealProcessInspector)
@@ -1594,7 +1732,40 @@ mod tests {
             .to_string();
         assert!(error.contains("exited during startup"), "{error}");
         assert!(error.contains("failed to bind HTTP"), "{error}");
-        assert!(RealProcessInspector.identity(pid).unwrap().is_none());
+        assert!(
+            !RealProcessInspector.reap_exited(pid),
+            "the wait must have reaped it"
+        );
+    }
+
+    #[test]
+    fn a_start_waits_for_its_own_host_and_not_for_another_listener() {
+        use crate::proc::RealProcessInspector;
+        let tmp = TempDir::new().unwrap();
+        let mut dev = DevManager::new(project(&tmp)).unwrap();
+        dev.state.native_runtime = true;
+        dev.native_timeout = Duration::from_millis(500);
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        other.set_nonblocking(true).unwrap();
+        dev.project.http_port = other.local_addr().unwrap().port();
+        let mut host = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let mut wait_as = |pid: u32| {
+            let identity = RealProcessInspector.identity(pid).unwrap().unwrap();
+            dev.state.spacetime = Some(ProcessRecord { pid, identity });
+            dev.wait_for_port(Component::Spacetime, &RealProcessInspector)
+        };
+        let error = wait_as(host.id()).unwrap_err().to_string();
+        assert!(error.contains("did not answer"), "{error}");
+        assert!(
+            other.accept().is_err(),
+            "the other program got a connection"
+        );
+        wait_as(std::process::id()).unwrap();
+        host.kill().unwrap();
+        host.wait().unwrap();
     }
 
     #[test]
@@ -1711,7 +1882,7 @@ mod tests {
             !stack
                 .rendered()
                 .iter()
-                .filter(|r| !r.contains("provision_realm"))
+                .filter(|r| !r.contains("set_realm_address"))
                 .any(|r| r.contains("192.168.1.50")),
             "no LAN address may reach the database tier: {:?}",
             stack.rendered()
@@ -2146,16 +2317,44 @@ mod tests {
             Topology::Sharded,
         )
         .unwrap();
-        let calls = calls_to(&http, "provision_realm");
+        assert!(calls_to(&http, "provision_realm").is_empty());
+        let calls = calls_to(&http, "set_realm_address");
         assert_eq!(calls.len(), 1);
         assert!(calls[0].url.contains("/lyracore/call/"));
         assert_eq!(calls[0].bearer.as_deref(), Some(MINTED_TOKEN));
-        assert_eq!(calls[0].body, r#"[1,"LyraCore","192.168.1.50:8085",0,1]"#);
+        assert_eq!(calls[0].body, r#"["192.168.1.50:8085"]"#);
         assert_eq!(calls_to(&http, "debug_repair_after_publish").len(), 4);
         assert!(!stack
             .rendered()
             .iter()
             .any(|command| command.contains("provision_account")));
+    }
+
+    #[test]
+    fn up_creates_the_realm_row_only_when_the_database_has_none() {
+        for (refusal, created) in [
+            ("no game_realm row on this database", true),
+            ("operator only", false),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let mut dev = DevManager::new(project(&tmp)).unwrap();
+            let stack = FakeStack::new().fail_on("login show", "no login");
+            let http = FakeHttp::refusing("set_realm_address", refusal);
+            let result = dev.up(
+                &stack.runner(),
+                &stack.inspector(),
+                &http,
+                lan(),
+                Topology::Single,
+            );
+            assert_eq!(result.is_ok(), created);
+            let bodies: Vec<String> = calls_to(&http, "provision_realm")
+                .into_iter()
+                .map(|call| call.body)
+                .collect();
+            let expected = [r#"[1,"LyraCore","192.168.1.50:8085",0,1]"#];
+            assert_eq!(bodies, &expected[..usize::from(created)]);
+        }
     }
 
     // ---- database health ----
@@ -2224,6 +2423,56 @@ mod tests {
     }
 
     #[test]
+    fn a_native_checkout_probes_as_its_own_publisher() {
+        let tmp = TempDir::new().unwrap();
+        let project = project(&tmp);
+        std::fs::create_dir_all(project.root.join("native-host")).unwrap();
+        std::fs::write(project.root.join("native-host/prepare-host.py"), "").unwrap();
+        assert_eq!(
+            describe_in(&project, "lyracore").render(),
+            format!(
+                "spacetime --config-path {} describe --json -s {} lyracore",
+                project.native_cli_config().display(),
+                project.stdb_uri()
+            )
+        );
+    }
+
+    #[test]
+    fn a_native_project_probes_only_its_own_running_host_with_a_token() {
+        let tmp = TempDir::new().unwrap();
+        let project = project(&tmp);
+        std::fs::create_dir_all(project.root.join("native-host")).unwrap();
+        std::fs::write(project.root.join("native-host/prepare-host.py"), "").unwrap();
+        let dev = DevManager::new(project).unwrap();
+        for host in [ComponentStatus::External, ComponentStatus::Starting] {
+            let stack = FakeStack::new();
+            let line = dev.database_health(&stack.runner(), &host, ProjectLayout::DATABASE, None);
+            assert!(line.contains("not checked"), "{host:?}: {line}");
+            assert!(stack.calls().is_empty(), "{host:?}: {:?}", stack.rendered());
+        }
+        let probe = |stack: &FakeStack| {
+            let healthy = ComponentStatus::Healthy;
+            dev.database_health(&stack.runner(), &healthy, ProjectLayout::DATABASE, None)
+        };
+        let config = dev.project.native_cli_config();
+        let stack = FakeStack::new();
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        for empty in [false, true] {
+            if empty {
+                std::fs::write(&config, "").unwrap();
+            }
+            let line = probe(&stack);
+            assert!(line.contains("holds no Operator token"), "{line}");
+            assert!(stack.calls().is_empty(), "{:?}", stack.rendered());
+        }
+        std::fs::write(&config, "spacetimedb_token = 'fixture'").unwrap();
+        assert_eq!(probe(&stack), "published");
+        let refused = probe(&FakeStack::new().fail_on("describe", "403 Forbidden"));
+        assert!(refused.contains("not its Operator's"), "{refused}");
+    }
+
+    #[test]
     fn the_database_probe_reads_schema_and_never_writes() {
         for database in Topology::Sharded.databases() {
             let cmd = describe_command(database).render();
@@ -2269,30 +2518,28 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let layout = project(&tmp);
         let ours = record(7, "ours");
+        assert_eq!(classify(&layout, None, false), ComponentStatus::Stopped);
         assert_eq!(
-            classify(&layout, None, None, false),
-            ComponentStatus::Stopped
-        );
-        assert_eq!(
-            classify(&layout, Some(&ours), Some("ours"), false),
+            classify(&layout, Some((&ours, RecordedProcess::Ours)), false),
             ComponentStatus::Starting
         );
         assert_eq!(
-            classify(&layout, Some(&ours), Some("ours"), true),
+            classify(&layout, Some((&ours, RecordedProcess::Ours)), true),
             ComponentStatus::Healthy
         );
         assert!(matches!(
-            classify(&layout, Some(&ours), None, false),
+            classify(&layout, Some((&ours, RecordedProcess::Gone)), false),
             ComponentStatus::Unhealthy(_)
         ));
         assert!(matches!(
-            classify(&layout, Some(&ours), Some("theirs"), true),
+            classify(
+                &layout,
+                Some((&ours, RecordedProcess::Foreign("theirs".into()))),
+                true
+            ),
             ComponentStatus::Unhealthy(_)
         ));
-        assert_eq!(
-            classify(&layout, None, None, true),
-            ComponentStatus::External
-        );
+        assert_eq!(classify(&layout, None, true), ComponentStatus::External);
     }
 
     #[test]
@@ -2300,7 +2547,9 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let layout = project(&tmp);
         let ours = record(7, "ours");
-        let ComponentStatus::Unhealthy(why) = classify(&layout, Some(&ours), None, false) else {
+        let ComponentStatus::Unhealthy(why) =
+            classify(&layout, Some((&ours, RecordedProcess::Gone)), false)
+        else {
             panic!("expected unhealthy");
         };
         assert!(
