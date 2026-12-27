@@ -178,8 +178,8 @@ fn require_native_configuration(project: &ProjectLayout, server: &str) -> Result
     Ok(())
 }
 
-/// Refuses unless this project's own Native Host answers at `target`, because the caller sends it the
-/// Operator's token. A project without a Native Host passes.
+/// Refuses the project's own port unless its recorded Native Host holds it. Other ports pass, for
+/// `publish --server`, and so does a project without a Native Host.
 pub fn require_native_host(
     project: &ProjectLayout,
     inspector: &dyn ProcessInspector,

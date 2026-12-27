@@ -697,6 +697,7 @@ impl DevManager {
 mod tests {
     use super::*;
     use crate::http::fake::FakeHttp;
+    use crate::own_host::OwnHost;
     use crate::proc::fake::{Call, FakeStack, FAKE_RUST_VERSION, FAKE_SPACETIME_VERSION};
     use tempfile::TempDir;
 
@@ -918,6 +919,31 @@ mod tests {
             .calls()
             .iter()
             .any(|call| matches!(call, Call::Spawn { .. } | Call::Stream(_))));
+    }
+
+    /// `up` as the program runs it, with the check before each send of the token.
+    fn guarded_up(dev: &mut DevManager, stack: &FakeStack, http: &FakeHttp) -> Result<()> {
+        let (root, release) = (dev.project.root.clone(), dev.project.release().cloned());
+        let project = || match &release {
+            Some(release) => ProjectLayout::from_project_folder(&root, release.clone()),
+            None => ProjectLayout::from_root(&root),
+        };
+        let inspector = stack.inspector();
+        dev.up(
+            &OwnHost {
+                inner: &stack.runner(),
+                inspector: &inspector,
+                project: &project,
+            },
+            &inspector,
+            &OwnHost {
+                inner: http,
+                inspector: &inspector,
+                project: &project,
+            },
+            ClientBind::Loopback,
+            Topology::Single,
+        )
     }
 
     fn up(dev: &mut DevManager, stack: &FakeStack) -> Result<Option<crate::token::Credential>> {
@@ -1183,14 +1209,7 @@ mod tests {
         let mut dev = DevManager::new(project(&tmp)).unwrap();
         let stack = FakeStack::new().fail_on("login show", "no login");
         let http = FakeHttp::new();
-        dev.up(
-            &stack.runner(),
-            &stack.inspector(),
-            &http,
-            ClientBind::Loopback,
-            Topology::Single,
-        )
-        .unwrap();
+        guarded_up(&mut dev, &stack, &http).unwrap();
         assert_eq!(http.mints().len(), 1);
         let requests = http.requests();
         assert!(requests
@@ -1245,14 +1264,7 @@ mod tests {
         let stack = FakeStack::new();
         let http = FakeHttp::new();
 
-        dev.up(
-            &stack.runner(),
-            &stack.inspector(),
-            &http,
-            ClientBind::Loopback,
-            Topology::Single,
-        )
-        .unwrap();
+        guarded_up(&mut dev, &stack, &http).unwrap();
 
         let calls = stack.calls();
         let spawned = calls

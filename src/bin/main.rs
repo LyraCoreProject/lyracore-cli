@@ -2,6 +2,7 @@ use lyracore_cli::cmd::update::project::{require_finished, use_folder, Lock};
 use lyracore_cli::cmd::{self, Command};
 use lyracore_cli::error::{EXIT_FAILURE, EXIT_OK};
 use lyracore_cli::http::LoopbackHttpClient;
+use lyracore_cli::own_host::OwnHost;
 use lyracore_cli::proc::{RealProcessInspector, RealProcessRunner};
 use lyracore_cli::project::ProjectLayout;
 use lyracore_cli::release::Release;
@@ -122,10 +123,17 @@ fn check_place(
 }
 
 fn run(command: Command, args: &[String]) -> Result<i32> {
-    let runner = RealProcessRunner;
     let inspector = RealProcessInspector;
-    // Only ever pointed at the loopback node: minting an identity and claiming the operator as it.
-    let http = LoopbackHttpClient;
+    let runner = OwnHost {
+        inner: &RealProcessRunner,
+        inspector: &inspector,
+        project: &ProjectLayout::discover,
+    };
+    let http = OwnHost {
+        inner: &LoopbackHttpClient,
+        inspector: &inspector,
+        project: &ProjectLayout::discover,
+    };
     let release = Release::current()?;
     if let Some(release) = &release {
         if let Some(other) = release_of_the_folder(&command, release) {

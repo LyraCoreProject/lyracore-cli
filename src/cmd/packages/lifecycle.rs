@@ -106,7 +106,13 @@ pub fn disable(project: &ProjectLayout, realm: &Realm, name: &str, yes: bool) ->
             .record(Component::Spacetime)
             .is_some()
     {
-        crate::cmd::publish::require_native_host(project, realm.inspector, &project.stdb_uri())?;
+        crate::cmd::publish::require_native_host(project, realm.inspector, &project.stdb_uri())
+            .map_err(|error| {
+                Error::Usage(format!(
+                    "{error}. To move the Package without a teardown, run `{}` first",
+                    project.stop_command()
+                ))
+            })?;
         let shards = super::recorded_databases(project)?;
         println!();
         print!("{}", teardown_notice(&name, &shards));

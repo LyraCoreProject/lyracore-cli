@@ -1206,7 +1206,8 @@ native node while the legacy runtime remains recorded.
 
 `account`, `character`, `sql`, `import`, `dev check`, `dev smoke`, `packages config` and `packages
 disable` of a compiled Package need the recorded Native Host too, because they send it the Operator's
-token.
+token. The CLI checks again before each request and each tool that gets the token. `publish --server`
+to another port is the exception: the CLI sends the token to the node that you name.
 
 [`docs/danger-zones.md`](https://github.com/LyraCoreProject/LyraCore/blob/main/docs/danger-zones.md)
 remains authoritative for deployment and data migrations.
@@ -1764,7 +1765,7 @@ Three things that fail independently:
 
 - **process identity** — the recorded PID is still the process this CLI started (its start
   time too, not just "a PID exists");
-- **the endpoint** — it answers where it was bound, which in `--lan` mode is the LAN address, not
+- **the endpoint** — the recorded process holds the port where it was bound, which in `--lan` mode is the LAN address, not
   loopback;
 - **the databases** — **every** fixture database is actually published on the node
   (`spacetime describe`: schema only, no rows, no writes) — all four in the default topology, just

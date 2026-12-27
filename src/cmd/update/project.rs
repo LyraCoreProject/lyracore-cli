@@ -881,6 +881,7 @@ mod tests {
     use super::*;
     use crate::cmd::import::TtyPrompt;
     use crate::http::fake::FakeHttp;
+    use crate::own_host::OwnHost;
     use crate::proc::fake::{Call, FakeProcessRunner, FakeStack};
     use crate::proc::LoggedChild;
     use crate::release::tests::{install_launcher, manifest, release};
@@ -1112,13 +1113,23 @@ mod tests {
                 stack: self.stack.clone(),
                 state_file: self.state_dir().join("state.json"),
             };
+            let inspector = self.stack.inspector();
+            let project = || Ok(self.project(version));
             run(
                 &self.project(version),
                 &self.release(version),
                 &Tools {
-                    runner: &runner,
-                    inspector: &self.stack.inspector(),
-                    http: &http,
+                    runner: &OwnHost {
+                        inner: &runner,
+                        inspector: &inspector,
+                        project: &project,
+                    },
+                    inspector: &inspector,
+                    http: &OwnHost {
+                        inner: &http,
+                        inspector: &inspector,
+                        project: &project,
+                    },
                     prompt: &TtyPrompt::packages_apply(),
                     machine,
                 },

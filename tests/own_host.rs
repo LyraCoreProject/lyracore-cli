@@ -1,5 +1,6 @@
 //! With the real binary: a command that sends the Operator's token sends it to the project's own Host.
 use lyracore_cli::proc::{ProcessInspector, RealProcessInspector};
+use std::io::Write;
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -89,6 +90,38 @@ fn a_command_reaches_only_the_recorded_host() {
     let status = run("status");
     let text = String::from_utf8_lossy(&status.stdout);
     assert!(text.contains("Native Host: Starting"), "{text}");
+    host.kill().unwrap();
+    host.wait().unwrap();
+
+    // The Host holds the port when `account create` starts, and loses it before the password comes.
+    // This test is the Host. Another program is recorded in its place, which has the same effect.
+    let ours = std::process::id();
+    let record = |pid: u32| {
+        let identity = RealProcessInspector.identity(pid).unwrap();
+        let recorded = serde_json::json!({
+            "native_runtime": true, "spacetime": {"pid": pid, "identity": identity}
+        });
+        std::fs::write(state.join("state.json"), recorded.to_string()).unwrap();
+    };
+    record(ours);
+    let mut account = Command::new(&cli)
+        .args(["account", "create", "somebody", "--password-stdin"])
+        .current_dir(tmp.path().join("realm"))
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(account.try_wait().unwrap().is_none(), "it ended early");
+    let mut host = Command::new("sleep").arg("60").spawn().unwrap();
+    record(host.id());
+    let mut password = account.stdin.take().unwrap();
+    password.write_all(b"secret\n").unwrap();
+    drop(password);
+    let output = account.wait_with_output().unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("recorded Native Host"), "{error}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
     host.kill().unwrap();
     host.wait().unwrap();
 }

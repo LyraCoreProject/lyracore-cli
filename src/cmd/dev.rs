@@ -42,9 +42,9 @@ const TOPOLOGY_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum ComponentStatus {
     /// Nothing recorded and nothing answering.
     Stopped,
-    /// Our process is alive but not answering its port yet.
+    /// Our process is alive but does not hold its port yet.
     Starting,
-    /// Our process is alive and answering.
+    /// Our process is alive and holds its port.
     Healthy,
     /// Recorded, but wrong — with the reason.
     Unhealthy(String),
