@@ -132,7 +132,8 @@ on running. If the update dies, the next download deletes what is left. As in th
 
 The link `~/.local/bin/lyracore` moves to the selected Release if it leads to an earlier one, or to a
 deleted one, in the same `releases/`. Any other link or file stays as it is. Then the selected Release does the
-rest. With `--check`, a Release that is not installed is named and not downloaded.
+rest. With `--check`, a Release that is not installed is named and not downloaded, and the free disk for the
+copy and the start is still checked. The download needs space too.
 
 ##### Move the Realm
 

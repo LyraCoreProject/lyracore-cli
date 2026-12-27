@@ -428,7 +428,14 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
                         prerelease,
                         check,
                     };
-                    match download::next(&project, release, &runner, &site, &wish)? {
+                    match download::next(
+                        &project,
+                        release,
+                        &runner,
+                        &project::RealMachine,
+                        &site,
+                        &wish,
+                    )? {
                         download::Next::Nothing => Ok(()),
                         download::Next::Other(other) => {
                             let mut args = vec!["update", "--version", &other.manifest.version];

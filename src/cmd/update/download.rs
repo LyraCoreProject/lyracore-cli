@@ -2,7 +2,7 @@
 //! installed. docs/commands.md#get-the-newer-release has the rules.
 
 use super::backup;
-use super::project::{require_owner, unfinished, Lock};
+use super::project::{copy_step_before_download, require_owner, unfinished, Lock, Machine};
 use super::{is_release_version, published_releases, PublishedRelease};
 use crate::cmd::init::{refusal, Fit, ProjectRecord, RELEASES_URL};
 use crate::proc::{CommandSpec, ProcessRunner};
@@ -58,6 +58,7 @@ pub fn next(
     project: &ProjectLayout,
     this: &Release,
     runner: &dyn ProcessRunner,
+    machine: &dyn Machine,
     site: &Site,
     wish: &Wish,
 ) -> Result<Next> {
@@ -121,13 +122,20 @@ pub fn next(
     let release = match installed(this, &target) {
         Some(release) => release,
         None if wish.check => {
+            let copy_step = match record.fit_version(&target) {
+                Fit::Updates => copy_step_before_download(project, machine)?,
+                _ => None,
+            };
             println!(
                 "From LyraCore {} to {target}, which is not installed. `lyracore update` downloads it \
-                 from {}, checks its SHA-256 and installs it. Then it moves this Realm to it.\nThis \
-                 check changed nothing.",
+                 from {}, checks its SHA-256 and installs it. Then it moves this Realm to it.",
                 record.release,
                 base_url(site, &target)
             );
+            if let Some(step) = copy_step {
+                println!("{step} The download needs space too.");
+            }
+            println!("This check changed nothing.");
             return Ok(Next::Nothing);
         }
         None => install(this, runner, site, &target)?,
@@ -411,6 +419,24 @@ mod tests {
     struct Installed {
         tmp: TempDir,
         folder: PathBuf,
+        disk: Disk,
+    }
+
+    /// The free bytes.
+    struct Disk(u64);
+
+    impl Machine for Disk {
+        fn free_bytes(&self, _dir: &Path) -> Result<u64> {
+            Ok(self.0)
+        }
+
+        fn clones_files(&self, _dir: &Path) -> bool {
+            false
+        }
+
+        fn cgroup(&self, _pid: u32) -> Option<String> {
+            None
+        }
     }
 
     impl Installed {
@@ -427,7 +453,11 @@ mod tests {
             }
             let first = Release::load(&tmp.path().join("releases").join(versions[0])).unwrap();
             let folder = crate::cmd::init::run(&tmp.path().join("realm"), Some(&first)).unwrap();
-            Self { tmp, folder }
+            Self {
+                tmp,
+                folder,
+                disk: Disk(0),
+            }
         }
 
         fn release(&self, version: &str) -> Release {
@@ -441,7 +471,7 @@ mod tests {
                 user: std::fs::metadata(&project.state_dir)?.uid(),
                 ..Site::default()
             };
-            next(&project, &this, &stack.runner(), &site, wish)
+            next(&project, &this, &stack.runner(), &self.disk, &site, wish)
         }
 
         fn interrupt_update_to(&self, version: &str) {
@@ -513,7 +543,15 @@ mod tests {
             ..Site::default()
         };
 
-        let error = next(&project, &this, &stack.runner(), &site, &version("0.1.1")).unwrap_err();
+        let error = next(
+            &project,
+            &this,
+            &stack.runner(),
+            &machine.disk,
+            &site,
+            &version("0.1.1"),
+        )
+        .unwrap_err();
 
         assert!(error.to_string().contains("belongs to the user"), "{error}");
         assert!(stack.rendered().is_empty());
@@ -561,6 +599,32 @@ mod tests {
         assert_eq!(stack.calls().len(), 1);
         let releases = std::fs::read_dir(machine.tmp.path().join("releases")).unwrap();
         assert_eq!(releases.count(), 1);
+    }
+
+    #[test]
+    fn a_check_refuses_too_little_disk_for_a_release_that_is_not_installed() {
+        const GIB: u64 = 1 << 30;
+        let mut machine = Installed::new(&["0.1.1"]);
+        let stack = FakeStack::new();
+        let data = machine.folder.join(".lyracore/native-data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::File::create(data.join("commitlog"))
+            .unwrap()
+            .set_len(4 * GIB)
+            .unwrap();
+        let wish = Wish {
+            check: true,
+            ..version("0.1.2")
+        };
+
+        machine.disk = Disk(5 * GIB);
+        let error = machine.next("0.1.1", &stack, &wish).unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("needs 6.0 GiB of free disk"), "{error}");
+        assert!(error.contains("has 5.0 GiB"), "{error}");
+        machine.disk = Disk(6 * GIB);
+        assert_eq!(machine.next("0.1.1", &stack, &wish).unwrap(), Next::Nothing);
+        assert!(stack.calls().is_empty());
     }
 
     #[test]

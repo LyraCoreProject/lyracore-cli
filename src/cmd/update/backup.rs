@@ -120,6 +120,10 @@ impl Backup {
         )))
     }
 
+    pub(super) fn is_untouched_or_returned(&self, copied: &[String]) -> Result<bool> {
+        Ok(self.is_returned(copied)? || self.is_untouched(copied)?)
+    }
+
     pub(super) fn require_untouched_or_returned(&self, copied: &[String]) -> Result<()> {
         if self.is_returned(copied)? {
             return Ok(());
