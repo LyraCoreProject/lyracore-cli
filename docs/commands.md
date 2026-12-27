@@ -1209,6 +1209,10 @@ disable` of a compiled Package need the recorded Native Host too, because they s
 token. The CLI checks again before each request and each tool that gets the token. `publish --server`
 to another port is the exception: the CLI sends the token to the node that you name.
 
+A Host that runs as a service of its own has no record here. On Linux these commands use it if it runs
+as the same user as the CLI and no Host is recorded. `publish` to port 3000, `packages apply`, `dev
+watch` and `editor` still need the recorded Host.
+
 [`docs/danger-zones.md`](https://github.com/LyraCoreProject/LyraCore/blob/main/docs/danger-zones.md)
 remains authoritative for deployment and data migrations.
 

@@ -208,6 +208,23 @@ pub fn require_native_host(
     Ok(())
 }
 
+/// [`require_native_host`], or a Host that this user runs as a service of their own. A program of the
+/// same user can read the token file anyway.
+pub fn require_own_realm(
+    project: &ProjectLayout,
+    inspector: &dyn ProcessInspector,
+    target: &str,
+) -> Result<()> {
+    if project.has_native_host() && target == project.stdb_uri() {
+        let state = RuntimeState::load(&project.state_file())?;
+        let recorded = state.spacetime.is_some() || state.gateway.is_some();
+        if !recorded && inspector.this_user_listens("127.0.0.1", project.http_port) {
+            return crate::token::require_publisher(project);
+        }
+    }
+    require_native_host(project, inspector, target)
+}
+
 fn describe_command(database: &str) -> CommandSpec {
     CommandSpec::new("spacetime")
         .arg("describe")

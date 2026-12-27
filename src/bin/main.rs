@@ -167,7 +167,7 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
 
     if command.needs_the_realm() {
         let project = ProjectLayout::discover()?;
-        cmd::publish::require_native_host(&project, &inspector, &project.stdb_uri())?;
+        cmd::publish::require_own_realm(&project, &inspector, &project.stdb_uri())?;
     }
 
     match command {

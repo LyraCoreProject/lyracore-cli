@@ -1,4 +1,4 @@
-//! Checks the recorded Host again before each send of the Operator's token.
+//! Checks the Host again before each send of the Operator's token.
 use crate::cmd::{editor, import, publish};
 use crate::http::HttpClient;
 use crate::proc::{CommandSpec, LoggedChild, ProcessInspector, ProcessRunner};
@@ -27,7 +27,7 @@ impl<T> OwnHost<'_, T> {
                 "this command started with {server}, but the project now uses {own}. Run it again"
             )));
         }
-        publish::require_native_host(&project, self.inspector, server)
+        publish::require_own_realm(&project, self.inspector, server)
     }
 
     fn check_command(&self, command: &CommandSpec) -> Result<()> {
@@ -114,14 +114,42 @@ mod tests {
     use crate::state::{ProcessRecord, RuntimeState};
 
     #[test]
-    fn nothing_that_carries_the_token_goes_to_a_port_the_host_lost() {
+    fn a_host_without_a_record_must_run_as_this_user() {
         let tmp = tempfile::TempDir::new().unwrap();
-        std::fs::write(tmp.path().join("Cargo.toml"), "[workspace]\n").unwrap();
-        std::fs::create_dir_all(tmp.path().join("native-host")).unwrap();
-        std::fs::write(tmp.path().join("native-host/prepare-host.py"), "").unwrap();
-        let project = ProjectLayout::from_root(tmp.path()).unwrap();
+        let find = || ProjectLayout::from_root(tmp.path());
+        let project = native_project(tmp.path());
+        let command = import::sql_command(&project, "lyracore", "SELECT 1");
+        let port = project.http_port;
+        for (stack, allowed) in [
+            (FakeStack::new().with_port(port), true),
+            (FakeStack::new().with_port(port).of_another_user(), false),
+            (FakeStack::new(), false),
+        ] {
+            let runner = OwnHost {
+                inner: &stack.runner(),
+                inspector: &stack.inspector(),
+                project: &find,
+                any_port: false,
+            };
+            assert_eq!(runner.run_and_wait(&command).is_ok(), allowed);
+            assert_eq!(stack.calls().is_empty(), !allowed);
+        }
+    }
+
+    fn native_project(root: &Path) -> ProjectLayout {
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::create_dir_all(root.join("native-host")).unwrap();
+        std::fs::write(root.join("native-host/prepare-host.py"), "").unwrap();
+        let project = ProjectLayout::from_root(root).unwrap();
         project.ensure_dirs().unwrap();
         std::fs::write(project.native_cli_config(), "spacetimedb_token = 'fixture'").unwrap();
+        project
+    }
+
+    #[test]
+    fn nothing_that_carries_the_token_goes_to_a_port_the_host_lost() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = native_project(tmp.path());
         let mut state = RuntimeState::load(&project.state_file()).unwrap();
         state.native_runtime = true;
         state.spacetime = Some(ProcessRecord {

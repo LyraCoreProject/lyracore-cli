@@ -74,6 +74,11 @@ fn a_command_reaches_only_the_recorded_host() {
         "import vmaps",
         "packages config some-package",
     ];
+    // The recorded process ended, and another program holds the port.
+    let gone = serde_json::json!({
+        "native_runtime": true, "spacetime": {"pid": u32::MAX / 2, "identity": "gone"}
+    });
+    std::fs::write(state.join("state.json"), gone.to_string()).unwrap();
     commands.into_iter().for_each(refused);
 
     // The recorded process lives, but another program holds the port.
@@ -126,4 +131,14 @@ fn a_command_reaches_only_the_recorded_host() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     host.kill().unwrap();
     host.wait().unwrap();
+
+    // Without a record, a Host that the same user runs as a service gets the request.
+    std::fs::remove_file(state.join("state.json")).unwrap();
+    Command::new(&cli)
+        .args(["character", "gm", "Somebody", "true"])
+        .current_dir(tmp.path().join("realm"))
+        .output()
+        .unwrap();
+    let expected = usize::from(cfg!(target_os = "linux"));
+    assert_eq!(calls.load(Ordering::SeqCst), expected);
 }

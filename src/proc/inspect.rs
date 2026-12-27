@@ -49,6 +49,9 @@ pub trait ProcessInspector {
     /// Whether process `pid` holds the listener that answers on `host:port`.
     fn listens(&self, pid: u32, host: &str, port: u16) -> bool;
 
+    /// Whether this user holds the listener that answers on `host:port`. Always false off Linux.
+    fn this_user_listens(&self, host: &str, port: u16) -> bool;
+
     fn world_ready(&self, host: &str, port: u16) -> bool;
 }
 
@@ -163,28 +166,45 @@ impl Stat {
 /// Finds the listener's socket in the kernel's tables, then the same socket among the files of `pid`.
 #[cfg(target_os = "linux")]
 fn holds_listener(pid: u32, address: std::net::SocketAddr) -> std::io::Result<bool> {
-    let tables = [
-        std::fs::read_to_string("/proc/net/tcp")?,
-        // Absent on a machine without IPv6.
-        std::fs::read_to_string("/proc/net/tcp6").unwrap_or_default(),
-    ];
-    let listeners: Vec<_> = tables.iter().flat_map(|table| listeners(table)).collect();
-    let sockets = answering(&listeners, address);
+    let sockets = answering(&all_listeners()?, address);
     if sockets.is_empty() {
         return Ok(false);
     }
     let held: Vec<_> = std::fs::read_dir(format!("/proc/{pid}/fd"))?
         .filter_map(|file| std::fs::read_link(file.ok()?.path()).ok())
         .collect();
-    Ok(sockets.iter().all(|inode| {
+    Ok(sockets.iter().all(|Socket { inode, .. }| {
         let socket = format!("socket:[{inode}]");
         held.iter().any(|file| file.as_os_str() == socket.as_str())
     }))
 }
 
-/// The address and inode of each listening socket in a `/proc/net/tcp` or `/proc/net/tcp6` table.
 #[cfg(target_os = "linux")]
-fn listeners(table: &str) -> impl Iterator<Item = (std::net::SocketAddr, u64)> + '_ {
+fn user_holds_listener(user: u32, address: std::net::SocketAddr) -> std::io::Result<bool> {
+    let sockets = answering(&all_listeners()?, address);
+    Ok(!sockets.is_empty() && sockets.iter().all(|socket| socket.user == user))
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Socket {
+    user: u32,
+    inode: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn all_listeners() -> std::io::Result<Vec<(std::net::SocketAddr, Socket)>> {
+    let tables = [
+        std::fs::read_to_string("/proc/net/tcp")?,
+        // Absent on a machine without IPv6.
+        std::fs::read_to_string("/proc/net/tcp6").unwrap_or_default(),
+    ];
+    Ok(tables.iter().flat_map(|table| listeners(table)).collect())
+}
+
+/// Each listening socket in a `/proc/net/tcp` or `/proc/net/tcp6` table.
+#[cfg(target_os = "linux")]
+fn listeners(table: &str) -> impl Iterator<Item = (std::net::SocketAddr, Socket)> + '_ {
     const LISTEN: &str = "0A";
     table.lines().skip(1).filter_map(|line| {
         let fields: Vec<_> = line.split_whitespace().collect();
@@ -202,18 +222,25 @@ fn listeners(table: &str) -> impl Iterator<Item = (std::net::SocketAddr, u64)> +
             Err(_) => std::net::IpAddr::from(<[u8; 16]>::try_from(bytes).ok()?).to_canonical(),
         };
         let port = u16::from_str_radix(port, 16).ok()?;
-        Some(((ip, port).into(), fields.get(9)?.parse().ok()?))
+        let socket = Socket {
+            user: fields.get(7)?.parse().ok()?,
+            inode: fields.get(9)?.parse().ok()?,
+        };
+        Some(((ip, port).into(), socket))
     })
 }
 
 /// The sockets that can answer on `address`: those bound to it, or else those bound to every address.
 #[cfg(target_os = "linux")]
-fn answering(listeners: &[(std::net::SocketAddr, u64)], address: std::net::SocketAddr) -> Vec<u64> {
-    let matching = |accepts: &dyn Fn(std::net::IpAddr) -> bool| -> Vec<u64> {
+fn answering(
+    listeners: &[(std::net::SocketAddr, Socket)],
+    address: std::net::SocketAddr,
+) -> Vec<Socket> {
+    let matching = |accepts: &dyn Fn(std::net::IpAddr) -> bool| -> Vec<Socket> {
         listeners
             .iter()
             .filter(|(bound, _)| bound.port() == address.port() && accepts(bound.ip()))
-            .map(|(_, inode)| *inode)
+            .map(|(_, socket)| *socket)
             .collect()
     };
     let exact = matching(&|ip| ip == address.ip());
@@ -251,6 +278,20 @@ impl ProcessInspector for RealProcessInspector {
             return false;
         };
         addresses.any(|address| holds_listener(pid, address).unwrap_or(false))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn this_user_listens(&self, host: &str, port: u16) -> bool {
+        let user = rustix::process::geteuid().as_raw();
+        let Ok(mut addresses) = (host, port).to_socket_addrs() else {
+            return false;
+        };
+        addresses.any(|address| user_holds_listener(user, address).unwrap_or(false))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn this_user_listens(&self, _host: &str, _port: u16) -> bool {
+        false
     }
 
     fn identity(&self, pid: u32) -> Result<Option<String>> {
@@ -484,6 +525,18 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_listener_belongs_to_the_user_that_opened_it() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let user = rustix::process::geteuid().as_raw();
+        assert!(RealProcessInspector.this_user_listens("127.0.0.1", address.port()));
+        assert!(!user_holds_listener(user + 1, address).unwrap());
+        drop(listener);
+        assert!(!RealProcessInspector.this_user_listens("127.0.0.1", address.port()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn the_socket_bound_to_the_address_answers_before_one_bound_to_every_address() {
         // What the kernel prints for an address on this machine.
         let word = |text: u32| format!("{:08X}", u32::from_ne_bytes(text.to_be_bytes()));
@@ -501,7 +554,11 @@ mod tests {
         ]
         .concat();
         let all: Vec<_> = listeners(&table).collect();
-        let at = |address: &str| answering(&all, address.parse().unwrap());
+        assert!(all.iter().all(|(_, socket)| socket.user == 1000));
+        let at = |address: &str| -> Vec<u64> {
+            let sockets = answering(&all, address.parse().unwrap());
+            sockets.iter().map(|socket| socket.inode).collect()
+        };
         assert_eq!(at("127.0.0.1:3000"), [1]);
         assert_eq!(at("127.0.0.2:3000"), [5]);
         assert_eq!(at("127.0.0.3:3000"), [2, 4]);
