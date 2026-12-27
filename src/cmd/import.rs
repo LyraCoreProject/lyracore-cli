@@ -658,7 +658,7 @@ fn run_import_stage(
     })
 }
 
-const SPACETIME_CONFIG_VAR: &str = "LYRACORE_SPACETIME_CONFIG_PATH";
+pub(crate) const SPACETIME_CONFIG_VAR: &str = "LYRACORE_SPACETIME_CONFIG_PATH";
 
 fn temporary_owner_config(
     credential: &crate::token::Credential,

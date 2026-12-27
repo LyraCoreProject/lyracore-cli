@@ -10,6 +10,7 @@ pub mod error;
 pub mod harness;
 pub mod http;
 pub mod ops;
+pub mod own_host;
 pub mod proc;
 pub mod project;
 pub mod release;

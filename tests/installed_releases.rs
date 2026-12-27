@@ -1,4 +1,5 @@
 //! Two installed Releases and one `lyracore`: a project folder keeps the Release that it names.
+use lyracore_cli::proc::{ProcessInspector, RealProcessInspector};
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -295,7 +296,31 @@ fn a_command_and_an_update_of_one_folder_keep_each_other_out() {
     flock(&update, FlockOperation::Unlock).unwrap();
 
     // The command holds its lock until it ends: this `spacetime` waits for the file `go`.
-    std::fs::write(state.join("native-cli.toml"), "").unwrap();
+    // It runs only for a recorded Host that holds the port, which is this test.
+    let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let pid = std::process::id();
+    let write = |name: &str, value: serde_json::Value| {
+        std::fs::write(state.join(name), value.to_string()).unwrap();
+    };
+    write(
+        "project.json",
+        serde_json::json!({
+            "release": "0.1.1", "core_commit": "b".repeat(40),
+            "http_port": host.local_addr().unwrap().port()
+        }),
+    );
+    write(
+        "state.json",
+        serde_json::json!({
+            "native_runtime": true,
+            "spacetime": {"pid": pid, "identity": RealProcessInspector.identity(pid).unwrap()}
+        }),
+    );
+    std::fs::write(
+        state.join("native-cli.toml"),
+        "spacetimedb_token = 'fixture'",
+    )
+    .unwrap();
     let tool = machine.releases().join("lyracore-0.1.1/libexec/spacetime");
     std::fs::write(
         &tool,

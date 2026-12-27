@@ -1200,10 +1200,19 @@ upgrade checks. To target a separate native node on the same machine, use:
 HTTP, a numeric loopback address and a nonzero port. It cannot include credentials or a path.
 Without this option, native publishing targets `http://127.0.0.1:3000`. All native publishes
 require the private publisher configuration before any command runs. Publishing to port 3000
-requires a recorded Native Host with a matching live process identity and an answering endpoint.
+requires a recorded Native Host with a matching live process identity that holds the port.
 A stale `native_runtime` flag is insufficient. Stop recorded legacy processes with `dev down`,
 then use `dev up` to create the native Realm. An explicit target on another port can use an isolated
 native node while the legacy runtime remains recorded.
+
+`account`, `character`, `sql`, `import`, `dev check`, `dev smoke`, `packages config` and `packages
+disable` of a compiled Package need the recorded Native Host too, because they send it the Operator's
+token. The CLI checks again before each request and each tool that gets the token. `publish --server`
+to another port is the exception: the CLI sends the token to the node that you name.
+
+A Host that runs as a service of its own has no record here. On Linux these commands use it if it runs
+as the same user as the CLI and no Host is recorded. `publish` to port 3000, `packages apply`, `dev
+watch` and `editor` still need the recorded Host.
 
 [`docs/danger-zones.md`](https://github.com/LyraCoreProject/LyraCore/blob/main/docs/danger-zones.md)
 remains authoritative for deployment and data migrations.
@@ -1761,7 +1770,7 @@ Three things that fail independently:
 
 - **process identity** — the recorded PID is still the process this CLI started (its start
   time too, not just "a PID exists");
-- **the endpoint** — it answers where it was bound, which in `--lan` mode is the LAN address, not
+- **the endpoint** — the recorded process holds the port where it was bound, which in `--lan` mode is the LAN address, not
   loopback;
 - **the databases** — **every** fixture database is actually published on the node
   (`spacetime describe`: schema only, no rows, no writes) — all four in the default topology, just
@@ -1769,7 +1778,8 @@ Three things that fail independently:
   nothing was ever published to the node it is pointed at, and that is the one state the other two
   checks cannot see. Checking only the default would miss the *partial* publish, which is worse:
   it presents as an unrelated mid-session hang rather than a loud failure
-  (`docs/danger-zones.md` §3).
+  (`docs/danger-zones.md` §3). A Native Host answers only its Operator, so there the check uses
+  `.lyracore/native-cli.toml` and not your own `spacetime login`.
 
 `doctor` checks a Source Checkout. An Official Release needs no build tools.
 In a checkout, `doctor` checks the project layout, `rustc` and SpacetimeDB against the checkout's

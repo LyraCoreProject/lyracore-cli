@@ -201,6 +201,34 @@ pub(crate) fn retain_native_owner(
     })
 }
 
+/// Refuses when the configuration that `spacetime` gets holds no token. `spacetime` would then write a
+/// file without one and report only that something is forbidden.
+pub(crate) fn require_publisher(project: &crate::project::ProjectLayout) -> Result<()> {
+    let config = project.native_cli_config();
+    if std::fs::read_to_string(&config).is_ok_and(|text| text.contains("spacetimedb_token")) {
+        return Ok(());
+    }
+    // A start without the token makes a new Operator, who does not own an existing Realm.
+    let remedy = if read_store(&project.token_file()).is_some() {
+        format!(
+            "Run `{}`, then `{}`, to write it again",
+            project.stop_command(),
+            project.start_command()
+        )
+    } else {
+        format!(
+            "For an existing Realm, restore {} from a copy. For a new Realm, run `{}` first",
+            project.token_file().display(),
+            project.start_command()
+        )
+    };
+    Err(Error::Usage(format!(
+        "{} holds no Operator token, and this command requires that private publisher \
+         configuration. {remedy}.",
+        config.display()
+    )))
+}
+
 pub(crate) fn native_owner(project: &crate::project::ProjectLayout) -> Result<Credential> {
     let token = read_store(&project.token_file()).ok_or_else(|| {
         Error::Usage(format!(

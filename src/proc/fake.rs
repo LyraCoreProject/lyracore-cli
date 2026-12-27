@@ -37,6 +37,7 @@ struct Inner {
     next_pid: u32,
     missing_world_challenge: bool,
     ignores_signals: bool,
+    other_user: bool,
     fail_identity_after: Option<usize>,
     failures: HashMap<String, String>,
     failure_cures: Vec<(String, String)>,
@@ -82,6 +83,12 @@ impl FakeStack {
     /// Processes that outlive the signal to stop.
     pub fn ignoring_signals(self) -> Self {
         self.0.lock().unwrap().ignores_signals = true;
+        self
+    }
+
+    /// Its listeners belong to another user of the machine.
+    pub fn of_another_user(self) -> Self {
+        self.0.lock().unwrap().other_user = true;
         self
     }
 
@@ -638,6 +645,21 @@ impl ProcessInspector for FakeProcessInspector {
         let inner = self.0.lock().unwrap();
         let live = inner.processes.get(&pid);
         Ok(live.map(|live| inner.legacy_identities.get(&pid).unwrap_or(live).clone()))
+    }
+
+    /// An endpoint that no fake process holds, from `with_port`, belongs to whichever is asked about.
+    fn listens(&self, pid: u32, host: &str, port: u16) -> bool {
+        let endpoint = format!("{host}:{port}");
+        let inner = self.0.lock().unwrap();
+        inner.endpoints.contains(&endpoint)
+            && inner
+                .listeners
+                .iter()
+                .all(|(holder, held)| *holder == pid || !held.contains(&endpoint))
+    }
+
+    fn this_user_listens(&self, host: &str, port: u16) -> bool {
+        self.serving(host, port) && !self.0.lock().unwrap().other_user
     }
 
     fn world_ready(&self, host: &str, port: u16) -> bool {
