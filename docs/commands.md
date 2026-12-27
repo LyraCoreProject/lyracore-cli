@@ -107,7 +107,7 @@ says what to do. An earlier Release refuses the commands and options that came a
 
 `lyracore update` moves a Realm to a later release of its line, such as from 0.1.0 to 0.1.1. Accounts,
 Characters, the imported world, Packages and World Editor edits stay. `lyracore update --check` prints
-the steps and changes nothing.
+the steps and the free disk that they need, and changes nothing. It fails if the disk has less.
 
 ##### Get the newer Release
 
@@ -132,7 +132,8 @@ on running. If the update dies, the next download deletes what is left. As in th
 
 The link `~/.local/bin/lyracore` moves to the selected Release if it leads to an earlier one, or to a
 deleted one, in the same `releases/`. Any other link or file stays as it is. Then the selected Release does the
-rest. With `--check`, a Release that is not installed is named and not downloaded.
+rest. With `--check`, a Release that is not installed is named and not downloaded, and the free disk for the
+copy and the start is still checked. The download needs space too.
 
 ##### Move the Realm
 
