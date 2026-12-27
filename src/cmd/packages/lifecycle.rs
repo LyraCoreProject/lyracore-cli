@@ -32,7 +32,7 @@ use super::{
 use crate::cmd::dev::{operator_call_failure, reducer_url};
 use crate::cmd::import::Prompt;
 use crate::http::HttpClient;
-use crate::proc::ProcessRunner;
+use crate::proc::{ProcessInspector, ProcessRunner};
 use crate::project::{Component, ProjectLayout};
 use crate::state::RuntimeState;
 use crate::{Error, Result};
@@ -78,6 +78,7 @@ pub fn enable(project: &ProjectLayout, name: &str) -> Result<()> {
 /// What `disable` needs to reach the Realm for Package Teardown.
 pub struct Realm<'a> {
     pub runner: &'a dyn ProcessRunner,
+    pub inspector: &'a dyn ProcessInspector,
     pub http: &'a dyn HttpClient,
     pub prompt: &'a dyn Prompt,
 }
@@ -105,6 +106,7 @@ pub fn disable(project: &ProjectLayout, realm: &Realm, name: &str, yes: bool) ->
             .record(Component::Spacetime)
             .is_some()
     {
+        crate::cmd::publish::require_native_host(project, realm.inspector, &project.stdb_uri())?;
         let shards = super::recorded_databases(project)?;
         println!();
         print!("{}", teardown_notice(&name, &shards));
@@ -432,6 +434,7 @@ pub(crate) mod tests {
         let runner = stack.runner();
         let realm = Realm {
             runner: &runner,
+            inspector: &stack.inspector(),
             http: &FakeHttp::failing("no stack is recorded, so nothing may call the Realm"),
             prompt: &Answer("no"),
         };
@@ -488,6 +491,7 @@ pub(crate) mod tests {
         let http = FakeHttp::new();
         let realm = Realm {
             runner: &runner,
+            inspector: &stack.inspector(),
             http: &http,
             prompt: &Answer("yes"),
         };
@@ -515,6 +519,7 @@ pub(crate) mod tests {
         let http = FakeHttp::failing("data-only disable must not reach the Realm");
         let realm = Realm {
             runner: &stack.runner(),
+            inspector: &stack.inspector(),
             http: &http,
             prompt: &Answer("no"),
         };
@@ -540,6 +545,7 @@ pub(crate) mod tests {
         let http = FakeHttp::refusing("teardown_package", "Character 7 is crossing between Shards");
         let realm = Realm {
             runner: &runner,
+            inspector: &stack.inspector(),
             http: &http,
             prompt: &Answer("yes"),
         };
@@ -569,6 +575,7 @@ pub(crate) mod tests {
         let http = FakeHttp::new();
         let realm = Realm {
             runner: &runner,
+            inspector: &stack.inspector(),
             http: &http,
             prompt: &Answer("no"),
         };

@@ -148,6 +148,11 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
         lyracore_cli::proc::require_process_tools()?;
     }
 
+    if command.needs_the_realm() {
+        let project = ProjectLayout::discover()?;
+        cmd::publish::require_native_host(&project, &inspector, &project.stdb_uri())?;
+    }
+
     match command {
         Command::Init { folder, http_port } => {
             cmd::init::run_with_port(std::path::Path::new(&folder), release.as_ref(), http_port)
@@ -370,6 +375,7 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
             &ProjectLayout::discover()?,
             &cmd::packages::lifecycle::Realm {
                 runner: &runner,
+                inspector: &inspector,
                 http: &http,
                 prompt: &cmd::import::TtyPrompt::packages_disable(),
             },

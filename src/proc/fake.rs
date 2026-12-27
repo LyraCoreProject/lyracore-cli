@@ -640,6 +640,17 @@ impl ProcessInspector for FakeProcessInspector {
         Ok(live.map(|live| inner.legacy_identities.get(&pid).unwrap_or(live).clone()))
     }
 
+    /// An endpoint that no fake process holds, from `with_port`, belongs to whichever is asked about.
+    fn listens(&self, pid: u32, host: &str, port: u16) -> bool {
+        let endpoint = format!("{host}:{port}");
+        let inner = self.0.lock().unwrap();
+        inner.endpoints.contains(&endpoint)
+            && inner
+                .listeners
+                .iter()
+                .all(|(holder, held)| *holder == pid || !held.contains(&endpoint))
+    }
+
     fn world_ready(&self, host: &str, port: u16) -> bool {
         let missing = self.0.lock().unwrap().missing_world_challenge;
         !missing && self.serving(host, port)

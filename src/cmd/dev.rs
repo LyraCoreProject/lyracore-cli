@@ -235,10 +235,12 @@ impl DevManager {
             },
             inspector,
         )?;
-        let serving = inspector.serving(
-            &component.health_host(&self.bind),
-            component.health_port(&self.project),
-        );
+        let host = component.health_host(&self.bind);
+        let port = component.health_port(&self.project);
+        let serving = match &recorded {
+            Some((record, RecordedProcess::Ours)) => inspector.listens(record.pid, &host, port),
+            _ => inspector.serving(&host, port),
+        };
         Ok(classify(&self.project, recorded, serving))
     }
 
@@ -906,7 +908,13 @@ impl DevManager {
         let host = component.health_host(&self.bind);
         while started.elapsed() < timeout {
             self.still_running(component, inspector)?;
-            if inspector.serving(&host, component.health_port(&self.project)) {
+            let port = component.health_port(&self.project);
+            // Only the component's own listener counts, because the caller sends it the token next.
+            if self
+                .state
+                .record(component)
+                .is_some_and(|record| inspector.listens(record.pid, &host, port))
+            {
                 // The process may have `exec`'d since we captured its identity right after
                 // spawning it (see `still_running`) — SpacetimeDB's
                 // version-manager shim keeps the PID and start time but replaces `comm`. Refresh
@@ -1029,13 +1037,28 @@ impl DevManager {
         ) {
             return "not checked — SpacetimeDB is not serving".to_string();
         }
-        let Ok(_) = runner.run_and_wait(&describe_in(&self.project, database)) else {
+        // The probe carries the Operator's token, so it goes to the Host of this project only.
+        if self.project.has_native_host() && *spacetime != ComponentStatus::Healthy {
+            return "not checked — the recorded Native Host is not serving".to_string();
+        }
+        if self.project.has_native_host() {
+            if let Err(error) = crate::token::require_publisher(&self.project) {
+                return format!("not checked — {error}");
+            }
+        }
+        if let Err(error) = runner.run_and_wait(&describe_in(&self.project, database)) {
+            if self.project.has_native_host() && error.to_string().contains("403 Forbidden") {
+                return format!(
+                    "not checked — the Host refused the token in {}, which is not its Operator's",
+                    self.project.native_cli_config().display()
+                );
+            }
             return format!(
                 "UNREACHABLE on {} — run `{}` to publish it",
                 self.project.stdb_uri(),
                 self.project.start_command()
             );
-        };
+        }
         match connected {
             // No log evidence either way: an older gateway build, or one that has not started.
             None => "published".to_string(),
@@ -1419,10 +1442,10 @@ fn describe_command(database: &str) -> CommandSpec {
         .arg(database)
 }
 
-/// The probe for this project. A Release asks as its own publisher, never as the user's
-/// `spacetime login`.
+/// The probe for this project. A Native Host answers only its Operator, so the probe asks as the
+/// project's own publisher, never as the user's `spacetime login`.
 fn describe_in(project: &ProjectLayout, database: &str) -> CommandSpec {
-    if project.release().is_none() {
+    if !project.has_native_host() {
         return describe_command(database);
     }
     CommandSpec::new("spacetime")
@@ -1713,6 +1736,36 @@ mod tests {
             !RealProcessInspector.reap_exited(pid),
             "the wait must have reaped it"
         );
+    }
+
+    #[test]
+    fn a_start_waits_for_its_own_host_and_not_for_another_listener() {
+        use crate::proc::RealProcessInspector;
+        let tmp = TempDir::new().unwrap();
+        let mut dev = DevManager::new(project(&tmp)).unwrap();
+        dev.state.native_runtime = true;
+        dev.native_timeout = Duration::from_millis(500);
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        other.set_nonblocking(true).unwrap();
+        dev.project.http_port = other.local_addr().unwrap().port();
+        let mut host = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let mut wait_as = |pid: u32| {
+            let identity = RealProcessInspector.identity(pid).unwrap().unwrap();
+            dev.state.spacetime = Some(ProcessRecord { pid, identity });
+            dev.wait_for_port(Component::Spacetime, &RealProcessInspector)
+        };
+        let error = wait_as(host.id()).unwrap_err().to_string();
+        assert!(error.contains("did not answer"), "{error}");
+        assert!(
+            other.accept().is_err(),
+            "the other program got a connection"
+        );
+        wait_as(std::process::id()).unwrap();
+        host.kill().unwrap();
+        host.wait().unwrap();
     }
 
     #[test]
@@ -2367,6 +2420,56 @@ mod tests {
                 project.stdb_uri()
             )
         );
+    }
+
+    #[test]
+    fn a_native_checkout_probes_as_its_own_publisher() {
+        let tmp = TempDir::new().unwrap();
+        let project = project(&tmp);
+        std::fs::create_dir_all(project.root.join("native-host")).unwrap();
+        std::fs::write(project.root.join("native-host/prepare-host.py"), "").unwrap();
+        assert_eq!(
+            describe_in(&project, "lyracore").render(),
+            format!(
+                "spacetime --config-path {} describe --json -s {} lyracore",
+                project.native_cli_config().display(),
+                project.stdb_uri()
+            )
+        );
+    }
+
+    #[test]
+    fn a_native_project_probes_only_its_own_running_host_with_a_token() {
+        let tmp = TempDir::new().unwrap();
+        let project = project(&tmp);
+        std::fs::create_dir_all(project.root.join("native-host")).unwrap();
+        std::fs::write(project.root.join("native-host/prepare-host.py"), "").unwrap();
+        let dev = DevManager::new(project).unwrap();
+        for host in [ComponentStatus::External, ComponentStatus::Starting] {
+            let stack = FakeStack::new();
+            let line = dev.database_health(&stack.runner(), &host, ProjectLayout::DATABASE, None);
+            assert!(line.contains("not checked"), "{host:?}: {line}");
+            assert!(stack.calls().is_empty(), "{host:?}: {:?}", stack.rendered());
+        }
+        let probe = |stack: &FakeStack| {
+            let healthy = ComponentStatus::Healthy;
+            dev.database_health(&stack.runner(), &healthy, ProjectLayout::DATABASE, None)
+        };
+        let config = dev.project.native_cli_config();
+        let stack = FakeStack::new();
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        for empty in [false, true] {
+            if empty {
+                std::fs::write(&config, "").unwrap();
+            }
+            let line = probe(&stack);
+            assert!(line.contains("holds no Operator token"), "{line}");
+            assert!(stack.calls().is_empty(), "{:?}", stack.rendered());
+        }
+        std::fs::write(&config, "spacetimedb_token = 'fixture'").unwrap();
+        assert_eq!(probe(&stack), "published");
+        let refused = probe(&FakeStack::new().fail_on("describe", "403 Forbidden"));
+        assert!(refused.contains("not its Operator's"), "{refused}");
     }
 
     #[test]

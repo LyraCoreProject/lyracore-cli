@@ -46,6 +46,10 @@ pub trait ProcessInspector {
     /// gateway bound to a LAN address does not answer on loopback.
     fn serving(&self, host: &str, port: u16) -> bool;
 
+    /// Whether process `pid` holds the listener that answers on `host:port`. The CLI sends the
+    /// Operator's token only to the listener of the recorded Host.
+    fn listens(&self, pid: u32, host: &str, port: u16) -> bool;
+
     fn world_ready(&self, host: &str, port: u16) -> bool;
 }
 
@@ -157,7 +161,99 @@ impl Stat {
     }
 }
 
+/// Finds the listener's socket in the kernel's tables, then the same socket among the files of `pid`.
+#[cfg(target_os = "linux")]
+fn holds_listener(pid: u32, address: std::net::SocketAddr) -> std::io::Result<bool> {
+    let tables = [
+        std::fs::read_to_string("/proc/net/tcp")?,
+        // Absent on a machine without IPv6.
+        std::fs::read_to_string("/proc/net/tcp6").unwrap_or_default(),
+    ];
+    let listeners: Vec<_> = tables.iter().flat_map(|table| listeners(table)).collect();
+    let sockets = answering(&listeners, address);
+    if sockets.is_empty() {
+        return Ok(false);
+    }
+    let held: Vec<_> = std::fs::read_dir(format!("/proc/{pid}/fd"))?
+        .filter_map(|file| std::fs::read_link(file.ok()?.path()).ok())
+        .collect();
+    Ok(sockets.iter().all(|inode| {
+        let socket = format!("socket:[{inode}]");
+        held.iter().any(|file| file.as_os_str() == socket.as_str())
+    }))
+}
+
+/// The address and inode of each listening socket in a `/proc/net/tcp` or `/proc/net/tcp6` table.
+#[cfg(target_os = "linux")]
+fn listeners(table: &str) -> impl Iterator<Item = (std::net::SocketAddr, u64)> + '_ {
+    const LISTEN: &str = "0A";
+    table.lines().skip(1).filter_map(|line| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if *fields.get(3)? != LISTEN {
+            return None;
+        }
+        let (ip, port) = fields[1].split_once(':')?;
+        // The kernel prints each 32-bit word of the address in the byte order of the machine.
+        let bytes: Vec<u8> = (0..ip.len() / 8)
+            .filter_map(|word| u32::from_str_radix(ip.get(word * 8..word * 8 + 8)?, 16).ok())
+            .flat_map(u32::to_ne_bytes)
+            .collect();
+        let ip = match <[u8; 4]>::try_from(bytes.as_slice()) {
+            Ok(v4) => std::net::IpAddr::from(v4),
+            Err(_) => std::net::IpAddr::from(<[u8; 16]>::try_from(bytes).ok()?).to_canonical(),
+        };
+        let port = u16::from_str_radix(port, 16).ok()?;
+        Some(((ip, port).into(), fields.get(9)?.parse().ok()?))
+    })
+}
+
+/// The sockets that can answer on `address`: those bound to it, or else those bound to every address.
+#[cfg(target_os = "linux")]
+fn answering(listeners: &[(std::net::SocketAddr, u64)], address: std::net::SocketAddr) -> Vec<u64> {
+    let matching = |accepts: &dyn Fn(std::net::IpAddr) -> bool| -> Vec<u64> {
+        listeners
+            .iter()
+            .filter(|(bound, _)| bound.port() == address.port() && accepts(bound.ip()))
+            .map(|(_, inode)| *inode)
+            .collect()
+    };
+    let exact = matching(&|ip| ip == address.ip());
+    if exact.is_empty() {
+        matching(&|ip| ip.is_unspecified())
+    } else {
+        exact
+    }
+}
+
+/// macOS has no `/proc` and ships `lsof`.
+#[cfg(any(test, not(target_os = "linux")))]
+fn lsof_holds_listener(pid: u32, address: std::net::SocketAddr) -> std::io::Result<bool> {
+    // An absolute path first: `sbin` is not on every PATH.
+    let tool = ["/usr/sbin/lsof", "/usr/bin/lsof"]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).exists())
+        .unwrap_or("lsof");
+    let output = Command::new(tool)
+        .args(["-nP", "-a", "-p", &pid.to_string(), "-sTCP:LISTEN", "-Fn"])
+        .arg(format!("-iTCP:{}", address.port()))
+        .output()?;
+    let (exact, every) = (format!("n{address}"), format!("n*:{}", address.port()));
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line == exact || line == every))
+}
+
+#[cfg(not(target_os = "linux"))]
+use lsof_holds_listener as holds_listener;
+
 impl ProcessInspector for RealProcessInspector {
+    fn listens(&self, pid: u32, host: &str, port: u16) -> bool {
+        let Ok(mut addresses) = (host, port).to_socket_addrs() else {
+            return false;
+        };
+        addresses.any(|address| holds_listener(pid, address).unwrap_or(false))
+    }
+
     fn identity(&self, pid: u32) -> Result<Option<String>> {
         if pid == 0 {
             return Ok(None);
@@ -363,6 +459,54 @@ mod tests {
         // as "not serving" rather than hanging or panicking.
         assert!(!inspector.serving("192.0.2.1", port));
         assert!(!inspector.serving("not a host", port));
+    }
+
+    #[test]
+    fn a_listener_belongs_to_the_process_that_holds_it() {
+        use std::net::TcpListener;
+        let ours = std::process::id();
+        let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+        for bind in ["127.0.0.1:0", "0.0.0.0:0"] {
+            let listener = TcpListener::bind(bind).unwrap();
+            let address: std::net::SocketAddr =
+                ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
+            assert!(RealProcessInspector.listens(ours, "127.0.0.1", address.port()));
+            assert!(!RealProcessInspector.listens(other.id(), "127.0.0.1", address.port()));
+            if Command::new("lsof").arg("-v").output().is_ok() {
+                assert!(lsof_holds_listener(ours, address).unwrap(), "{bind}");
+                assert!(!lsof_holds_listener(other.id(), address).unwrap(), "{bind}");
+            }
+            drop(listener);
+            assert!(!RealProcessInspector.listens(ours, "127.0.0.1", address.port()));
+        }
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_socket_bound_to_the_address_answers_before_one_bound_to_every_address() {
+        // What the kernel prints for an address on this machine.
+        let word = |text: u32| format!("{:08X}", u32::from_ne_bytes(text.to_be_bytes()));
+        let row = |ip: String, state: &str, inode: u32| {
+            format!("   0: {ip}:0BB8 00000000:0000 {state} 0:0 00:0 0 1000 0 {inode} 1 x\n")
+        };
+        let v6 = |last: u32, mapped: u32| [0, 0, mapped, last].map(word).concat();
+        let table = [
+            "  sl  local_address\n".to_string(),
+            row(word(0x7f00_0001), "0A", 1),
+            row(word(0), "0A", 2),
+            row(word(0x7f00_0001), "01", 3),
+            row(v6(0, 0), "0A", 4),
+            row(v6(0x7f00_0002, 0xffff), "0A", 5),
+        ]
+        .concat();
+        let all: Vec<_> = listeners(&table).collect();
+        let at = |address: &str| answering(&all, address.parse().unwrap());
+        assert_eq!(at("127.0.0.1:3000"), [1]);
+        assert_eq!(at("127.0.0.2:3000"), [5]);
+        assert_eq!(at("127.0.0.3:3000"), [2, 4]);
+        assert!(at("127.0.0.1:3001").is_empty());
     }
 }
 
