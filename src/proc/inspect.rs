@@ -46,8 +46,7 @@ pub trait ProcessInspector {
     /// gateway bound to a LAN address does not answer on loopback.
     fn serving(&self, host: &str, port: u16) -> bool;
 
-    /// Whether process `pid` holds the listener that answers on `host:port`. The CLI sends the
-    /// Operator's token only to the listener of the recorded Host.
+    /// Whether process `pid` holds the listener that answers on `host:port`.
     fn listens(&self, pid: u32, host: &str, port: u16) -> bool;
 
     fn world_ready(&self, host: &str, port: u16) -> bool;

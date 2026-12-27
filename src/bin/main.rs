@@ -124,15 +124,24 @@ fn check_place(
 
 fn run(command: Command, args: &[String]) -> Result<i32> {
     let inspector = RealProcessInspector;
+    let any_port = matches!(
+        command,
+        Command::Publish {
+            server: Some(_),
+            ..
+        }
+    );
     let runner = OwnHost {
         inner: &RealProcessRunner,
         inspector: &inspector,
         project: &ProjectLayout::discover,
+        any_port,
     };
     let http = OwnHost {
         inner: &LoopbackHttpClient,
         inspector: &inspector,
         project: &ProjectLayout::discover,
+        any_port,
     };
     let release = Release::current()?;
     if let Some(release) = &release {

@@ -3,7 +3,7 @@ use crate::cmd::{editor, import, publish};
 use crate::http::HttpClient;
 use crate::proc::{CommandSpec, LoggedChild, ProcessInspector, ProcessRunner};
 use crate::project::ProjectLayout;
-use crate::Result;
+use crate::{Error, Result};
 use std::path::Path;
 
 /// A command can build, download or ask a question for minutes after its own check. Another program
@@ -12,13 +12,22 @@ pub struct OwnHost<'a, T> {
     pub inner: &'a T,
     pub inspector: &'a dyn ProcessInspector,
     pub project: &'a dyn Fn() -> Result<ProjectLayout>,
+    /// For `publish --server`, whose Operator names the node.
+    pub any_port: bool,
 }
 
 impl<T> OwnHost<'_, T> {
     fn check(&self, server: Option<&str>) -> Result<()> {
         let project = (self.project)()?;
         let own = project.stdb_uri();
-        publish::require_native_host(&project, self.inspector, server.unwrap_or(&own))
+        let server = server.unwrap_or(&own);
+        // The port in `project.json` can change after the command chose its address.
+        if project.has_native_host() && !self.any_port && server != own {
+            return Err(Error::Usage(format!(
+                "this command started with {server}, but the project now uses {own}. Run it again"
+            )));
+        }
+        publish::require_native_host(&project, self.inspector, server)
     }
 
     fn check_command(&self, command: &CommandSpec) -> Result<()> {
@@ -140,23 +149,48 @@ mod tests {
                 inner: &stack.runner(),
                 inspector: &inspector,
                 project: &find,
+                any_port: false,
             };
             for command in &with_token {
-                assert_eq!(runner.run_streaming(command).is_ok(), holds_port);
-                assert_eq!(runner.run_and_wait(command).is_ok(), holds_port);
+                let log = tmp.path().join("log");
+                let sent = [
+                    runner.run_and_wait(command).is_ok(),
+                    runner.run_capturing_stderr(command).is_ok(),
+                    runner.run_with_secret_stdin(command, b"").is_ok(),
+                    runner.run_streaming(command).is_ok(),
+                    runner
+                        .run_streaming_observing_stderr(command, &mut |_| ())
+                        .is_ok(),
+                    runner.spawn_logged(command, &log).is_ok(),
+                ];
+                assert_eq!(sent, [holds_port; 6], "{}", command.render());
             }
-            let sent = if holds_port { 2 * with_token.len() } else { 0 };
-            assert_eq!(stack.calls().len(), sent);
+            assert_eq!(stack.calls().is_empty(), !holds_port);
             runner.run_and_wait(&CommandSpec::new("cargo")).unwrap();
 
             let http = OwnHost {
                 inner: &FakeHttp::new(),
                 inspector: &inspector,
                 project: &find,
+                any_port: false,
             };
             assert_eq!(http.post_json(&url, Some("t"), "").is_ok(), holds_port);
-            assert_eq!(http.inner.requests().len(), usize::from(holds_port));
+            let _ = http.publish_module(&url, "t", b"");
+            assert_eq!(http.inner.requests().len(), 2 * usize::from(holds_port));
             http.post_json(&url, None, "").unwrap();
+
+            // Another port is another program, unless the Operator named it.
+            let other = "http://127.0.0.1:13000";
+            let elsewhere = import::call_command_to(&project, other, "lyracore", "reducer");
+            assert!(runner.run_and_wait(&elsewhere).is_err());
+            assert!(http
+                .post_json(&format!("{other}/v1/x"), Some("t"), "")
+                .is_err());
+            let named = OwnHost {
+                any_port: true,
+                ..runner
+            };
+            named.run_and_wait(&elsewhere).unwrap();
         }
     }
 }

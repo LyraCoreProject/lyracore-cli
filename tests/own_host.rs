@@ -86,6 +86,8 @@ fn a_command_reaches_only_the_recorded_host() {
     std::fs::write(state.join("state.json"), recorded.to_string()).unwrap();
     commands.into_iter().for_each(refused);
     refused("packages disable greeter --yes");
+    let crashed = String::from_utf8(run("packages disable greeter --yes").stderr).unwrap();
+    assert!(crashed.contains("without a teardown"), "{crashed}");
     assert!(package.is_dir(), "a refused command moves nothing");
     let status = run("status");
     let text = String::from_utf8_lossy(&status.stdout);
