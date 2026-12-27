@@ -1883,6 +1883,31 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_checkout_starts_nothing_on_an_address_that_this_machine_does_not_have() {
+        for bind in [lan(), ClientBind::parse_vpn("100.101.102.103").unwrap()] {
+            let tmp = TempDir::new().unwrap();
+            let mut dev = DevManager::new(project(&tmp)).unwrap();
+            let host = bind.host();
+            let stack = FakeStack::new().without_address(&host);
+            let error = dev
+                .up(
+                    &stack.runner(),
+                    &stack.inspector(),
+                    &FakeHttp::new(),
+                    bind,
+                    Topology::Single,
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("{host} is not an address of this machine")),
+                "{error}"
+            );
+            assert!(stack.calls().is_empty(), "{:?}", stack.calls());
+        }
+    }
+
+    #[test]
     fn the_recorded_bind_survives_into_the_next_command() {
         let tmp = TempDir::new().unwrap();
         let layout_root = tmp.path().to_path_buf();

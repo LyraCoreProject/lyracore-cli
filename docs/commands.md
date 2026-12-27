@@ -137,8 +137,9 @@ rest. With `--check`, a Release that is not installed is named and not downloade
 ##### Move the Realm
 
 1. It checks that the Realm can be moved: that you own the project folder, the release line, the free
-   disk, that the data holds no link and is on the disk of the project folder, and that no systemd
-   service runs the Realm. If a service does, it prints the three commands to use instead.
+   disk, that the data holds no link and is on the disk of the project folder, that this
+   machine still has the address of a Realm that runs, and that no systemd service runs the Realm. If a
+   service does, it prints the three commands to use instead.
 2. It stops the Realm, which saves every Character.
 3. It copies `native-data`, `native-jwt`, `native-owner-token` and `project.json` from `.lyracore/` to
    `.lyracore/backups/update/`, and syncs the copy to the disk. No Host can start meanwhile. On Btrfs and
