@@ -181,6 +181,11 @@ impl Backup {
         Ok(total)
     }
 
+    /// The bytes that `discard` frees, unless the copy shares its blocks with the data.
+    pub(super) fn discardable(&self) -> Result<u64> {
+        size_of(&self.copy(), &mut Links::new())
+    }
+
     /// Makes the lock file as the Host does, so that a Host that starts later finds it locked.
     pub(super) fn lock_data(&self) -> Result<DataLock> {
         let opened = File::options()

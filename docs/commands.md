@@ -107,7 +107,7 @@ says what to do. An earlier Release refuses the commands and options that came a
 
 `lyracore update` moves a Realm to a later release of its line, such as from 0.1.0 to 0.1.1. Accounts,
 Characters, the imported world, Packages and World Editor edits stay. `lyracore update --check` prints
-the steps and changes nothing.
+the steps and the free disk that they need, and changes nothing. It fails if the disk has less.
 
 ##### Get the newer Release
 

@@ -227,6 +227,13 @@ struct Update<'a> {
     backup: Backup,
 }
 
+struct Space {
+    /// Whether the copy can share its blocks with the data.
+    clone: bool,
+    needed: u64,
+    free: u64,
+}
+
 impl Update<'_> {
     fn begin(&self) -> Result<()> {
         let from = ProjectRecord::read(&self.project.root)?;
@@ -251,7 +258,7 @@ impl Update<'_> {
         }
         let host = self.host()?;
         self.require_possible(host)?;
-        let clone = self.require_space()?;
+        let clone = self.require_space()?.clone;
         let running = host.is_some();
         let client_host = if running {
             self.state()?.client_host
@@ -588,16 +595,12 @@ impl Update<'_> {
         }
         let host = self.host()?;
         self.require_possible(host)?;
+        let copy_step = self.copy_step()?;
         let mut steps = Vec::new();
         if host.is_some() {
             steps.push("Stop the Realm, which saves every Character.".to_owned());
         }
-        steps.push(format!(
-            "Copy the Realm's data and keys ({}) to {}. This disk has {} free.",
-            amount(self.backup.size()?),
-            self.backup.copy().display(),
-            amount(self.tools.machine.free_bytes(&self.project.state_dir)?)
-        ));
+        steps.push(copy_step);
         steps.push(format!(
             "Start the Realm with LyraCore {to}, which publishes its Module and repairs the data."
         ));
@@ -618,6 +621,18 @@ impl Update<'_> {
         println!("If a step after the copy fails, the update puts the copy back.");
         println!("This check changed nothing.");
         Ok(())
+    }
+
+    fn copy_step(&self) -> Result<String> {
+        let space = self.require_space()?;
+        Ok(format!(
+            "Copy the Realm's data and keys ({}) to {}. The copy and the start need {} of free disk, and \
+             this disk has {}.",
+            amount(self.backup.size()?),
+            self.backup.copy().display(),
+            amount(space.needed),
+            amount(space.free)
+        ))
     }
 
     /// Everything that would stop the update later, checked before it changes anything.
@@ -659,15 +674,21 @@ impl Update<'_> {
         }
     }
 
-    /// Returns whether the copy can share its blocks with the data.
-    fn require_space(&self) -> Result<bool> {
+    fn require_space(&self) -> Result<Space> {
         let state_dir = &self.project.state_dir;
         let clone = self.tools.machine.clones_files(state_dir);
         let copy = if clone { 0 } else { self.backup.size()? };
         let needed = copy + WORKING_SPACE;
-        let free = self.tools.machine.free_bytes(state_dir)?;
+        let mut free = self.tools.machine.free_bytes(state_dir)?;
+        if !clone {
+            free = free.saturating_add(self.backup.discardable()?);
+        }
         if free >= needed {
-            return Ok(clone);
+            return Ok(Space {
+                clone,
+                needed,
+                free,
+            });
         }
         let hint = self.failed()?.map_or_else(String::new, |failed| {
             format!(
@@ -1126,6 +1147,34 @@ mod tests {
             )
         }
 
+        fn copy_step(&self, free: u64) -> Result<String> {
+            let project = self.project("0.1.1");
+            Update {
+                project: &project,
+                release: &self.release("0.1.1"),
+                tools: &Tools {
+                    runner: &self.stack.runner(),
+                    inspector: &self.stack.inspector(),
+                    http: &self.http,
+                    prompt: &TtyPrompt::packages_apply(),
+                    machine: &FakeMachine {
+                        free,
+                        ..FakeMachine::new()
+                    },
+                },
+                backup: Backup::of(&project),
+            }
+            .copy_step()
+        }
+
+        /// Makes a sparse file, which takes no disk space.
+        fn set_data_size(&self, bytes: u64) {
+            fs::File::create(self.data())
+                .unwrap()
+                .set_len(bytes)
+                .unwrap();
+        }
+
         /// The update stops like a killed process: no clean-up runs, and its Host stays.
         fn update_that_dies(&self, version: &str) {
             self.update_that_dies_at(version, Publish::KillsTheUpdate);
@@ -1358,6 +1407,50 @@ mod tests {
         assert!(error.contains("1.0 GiB"), "{error}");
         assert!(realm.stack.terminated().is_empty());
         assert_eq!(realm.made_by(), "0.1.0");
+    }
+
+    #[test]
+    fn check_refuses_too_little_disk_as_the_update_does() {
+        let realm = Realm::running(ClientBind::Loopback);
+        realm.set_data_size(5 * GIB + GIB / 2);
+        let machine = FakeMachine {
+            free: 6 * GIB,
+            ..FakeMachine::new()
+        };
+        let [check, update] = [true, false].map(|check| {
+            realm
+                .update_on(&machine, "0.1.1", Publish::Works, check)
+                .unwrap_err()
+                .to_string()
+        });
+        assert_eq!(check, update);
+        assert!(check.contains("needs 7.5 GiB of free disk"), "{check}");
+        assert!(check.contains("has 6.0 GiB"), "{check}");
+    }
+
+    #[test]
+    fn check_says_how_much_disk_the_copy_and_the_start_need() {
+        let realm = Realm::stopped();
+        realm.set_data_size(5 * GIB + GIB / 2);
+        let step = realm.copy_step(8 * GIB).unwrap();
+        assert!(step.contains("(5.5 GiB)"), "{step}");
+        assert!(step.contains("need 7.5 GiB of free disk"), "{step}");
+        assert!(step.contains("has 8.0 GiB"), "{step}");
+    }
+
+    #[test]
+    fn check_counts_the_space_of_an_unfinished_copy_that_the_update_deletes() {
+        let realm = Realm::stopped();
+        realm.set_data_size(5 * GIB + GIB / 2);
+        let left = realm.state_dir().join("backups/update/native-data");
+        fs::create_dir_all(&left).unwrap();
+        fs::File::create(left.join("half"))
+            .unwrap()
+            .set_len(2 * GIB)
+            .unwrap();
+        let step = realm.copy_step(6 * GIB).unwrap();
+        assert!(step.contains("has 8.0 GiB"), "{step}");
+        assert!(left.exists());
     }
 
     #[test]
