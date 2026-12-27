@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 const MELD_REPOSITORY: &str = "https://github.com/LyraCoreProject/Meld.git";
 
+pub(crate) const TOKEN_FILE_VAR: &str = "MELD_LYRACORE_TOKEN_FILE";
+
 const MELD_BINARY: &str = "build/bin/Meld";
 
 /// Meld's Makefile target that builds the frontend and the program into `MELD_BINARY`.
@@ -77,7 +79,7 @@ fn run_with_notices(
             "MELD_LYRACORE_PROJECT",
             project.editor_project()?.to_string_lossy(),
         )
-        .env("MELD_LYRACORE_TOKEN_FILE", token_file.to_string_lossy());
+        .env(TOKEN_FILE_VAR, token_file.to_string_lossy());
     if let Some(wow_path) = wow_path {
         launch = launch.env("MELD_WOW_PATH", wow_path.to_string_lossy());
     } else {

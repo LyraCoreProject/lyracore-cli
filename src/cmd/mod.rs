@@ -504,6 +504,23 @@ impl Command {
         }
     }
 
+    /// Whether this command does nothing without the project's Realm, and always sends it the
+    /// Operator's token. Commands that find the Realm themselves are not here.
+    pub fn needs_the_realm(&self) -> bool {
+        matches!(
+            self,
+            Command::Sql { .. }
+                | Command::Account { .. }
+                | Command::CharacterGm { .. }
+                | Command::ImportWorld(_)
+                | Command::ImportCheck { .. }
+                | Command::ImportVmaps { .. }
+                | Command::DevCheck
+                | Command::DevSmoke { .. }
+                | Command::PackagesConfig(_)
+        )
+    }
+
     /// Refuse a command run in the wrong kind of folder, naming the command that fits.
     pub fn check_place(&self, project: &ProjectLayout, name: &str) -> Result<()> {
         match (self.place(), project.release().is_some()) {

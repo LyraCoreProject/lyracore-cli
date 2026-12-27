@@ -227,6 +227,98 @@ struct Update<'a> {
     backup: Backup,
 }
 
+struct Space {
+    /// Whether the copy can share its blocks with the data.
+    clone: bool,
+    needed: u64,
+    free: u64,
+    /// What to add to `free` for an unfinished copy that the update deletes first.
+    note: String,
+}
+
+fn failed(backup: &Backup) -> Result<Option<String>> {
+    let failed: Vec<_> = backup
+        .failed()?
+        .values()
+        .map(|path| path.display().to_string())
+        .collect();
+    Ok((!failed.is_empty()).then(|| failed.join(" and ")))
+}
+
+fn require_space(project: &ProjectLayout, machine: &dyn Machine) -> Result<Space> {
+    let backup = Backup::of(project);
+    let state_dir = &project.state_dir;
+    let clone = machine.clones_files(state_dir);
+    let copy = if clone { 0 } else { backup.size()? };
+    let needed = copy + WORKING_SPACE;
+    let mut free = machine.free_bytes(state_dir)?;
+    let old_copy = backup.discardable()?;
+    let mut note = String::new();
+    if old_copy >= MIB {
+        let (path, size) = (backup.copy(), amount(old_copy));
+        note = if clone {
+            format!(
+                " The update first deletes the old copy in {}, which can free up to {size} more.",
+                path.display()
+            )
+        } else {
+            free = free.saturating_add(old_copy);
+            format!(
+                " That counts the {size} of the old copy in {}, which the update deletes first.",
+                path.display()
+            )
+        };
+    }
+    if free >= needed {
+        return Ok(Space {
+            clone,
+            needed,
+            free,
+            note,
+        });
+    }
+    let hint = failed(&backup)?.map_or_else(String::new, |failed| {
+        format!(
+            " The data that failed updates left is in {failed}. Delete it if you do not need it."
+        )
+    });
+    Err(Error::Process(format!(
+        "the update needs {} of free disk for a copy of the Realm and for the start, but {} has {}.{note} \
+         Nothing was changed.{hint}",
+        amount(needed),
+        state_dir.display(),
+        amount(free)
+    )))
+}
+
+/// What `--check` says about the copy. Refuses a disk that is too small, as the update does.
+fn copy_step(project: &ProjectLayout, machine: &dyn Machine) -> Result<String> {
+    let backup = Backup::of(project);
+    let space = require_space(project, machine)?;
+    Ok(format!(
+        "Copy the Realm's data and keys ({}) to {}. The copy and the start need {} of free disk, and this \
+         disk has {}.{}",
+        amount(backup.size()?),
+        backup.copy().display(),
+        amount(space.needed),
+        amount(space.free),
+        space.note
+    ))
+}
+
+/// The same for a Release that is not installed. `None` if the update makes no copy.
+pub(super) fn copy_step_before_download(
+    project: &ProjectLayout,
+    machine: &dyn Machine,
+) -> Result<Option<String>> {
+    let backup = Backup::of(project);
+    backup.require_spare_copy()?;
+    if !backup.has_data()? {
+        return Ok(None);
+    }
+    copy_step(project, machine).map(Some)
+}
+
 impl Update<'_> {
     fn begin(&self) -> Result<()> {
         let from = ProjectRecord::read(&self.project.root)?;
@@ -241,7 +333,7 @@ impl Update<'_> {
         }
         self.backup.require_spare_copy()?;
         self.backup.discard()?;
-        if let Some(failed) = self.failed()? {
+        if let Some(failed) = failed(&self.backup)? {
             println!("The data that failed updates left is in {failed}. No update deletes it.");
         }
         if !self.backup.has_data()? {
@@ -251,7 +343,7 @@ impl Update<'_> {
         }
         let host = self.host()?;
         self.require_possible(host)?;
-        let clone = self.require_space()?;
+        let clone = require_space(self.project, self.tools.machine)?.clone;
         let running = host.is_some();
         let client_host = if running {
             self.state()?.client_host
@@ -328,6 +420,13 @@ impl Update<'_> {
         };
         self.write_journal(&journal)?;
         self.forward(&journal, true)
+    }
+
+    /// Whether `resume` makes a new copy.
+    fn begins_again(&self, journal: &Journal) -> Result<bool> {
+        Ok(!self.backup.restore_begun()?
+            && ProjectRecord::read(&self.project.root)?.same_release(&journal.from)
+            && self.backup.is_untouched_or_returned(&journal.copied)?)
     }
 
     /// A failure in the first run puts the copy back. In a later run the data stays.
@@ -558,13 +657,19 @@ impl Update<'_> {
     }
 
     fn check(&self) -> Result<()> {
-        if read_journal(self.project)?.is_some() {
+        if let Some(journal) = read_journal(self.project)? {
             println!(
                 "The last update of this folder did not finish. `lyracore update` finishes it, or puts \
                  the data from before it back."
             );
             if backup::exists(&self.backup.copy())? && !self.backup.restore_begun()? {
                 println!("\n{}", return_steps());
+            }
+            if self.begins_again(&journal)? {
+                println!(
+                    "\n`lyracore update` begins again: {}",
+                    copy_step(self.project, self.tools.machine)?
+                );
             }
             return Ok(());
         }
@@ -579,7 +684,7 @@ impl Update<'_> {
             fit => return Err(refusal(&from, to, fit)),
         }
         self.backup.require_spare_copy()?;
-        if let Some(failed) = self.failed()? {
+        if let Some(failed) = failed(&self.backup)? {
             println!("The data that failed updates left is in {failed}. No update deletes it.");
         }
         if !self.backup.has_data()? {
@@ -588,16 +693,12 @@ impl Update<'_> {
         }
         let host = self.host()?;
         self.require_possible(host)?;
+        let copy_step = copy_step(self.project, self.tools.machine)?;
         let mut steps = Vec::new();
         if host.is_some() {
             steps.push("Stop the Realm, which saves every Character.".to_owned());
         }
-        steps.push(format!(
-            "Copy the Realm's data and keys ({}) to {}. This disk has {} free.",
-            amount(self.backup.size()?),
-            self.backup.copy().display(),
-            amount(self.tools.machine.free_bytes(&self.project.state_dir)?)
-        ));
+        steps.push(copy_step);
         steps.push(format!(
             "Start the Realm with LyraCore {to}, which publishes its Module and repairs the data."
         ));
@@ -659,30 +760,6 @@ impl Update<'_> {
         }
     }
 
-    /// Returns whether the copy can share its blocks with the data.
-    fn require_space(&self) -> Result<bool> {
-        let state_dir = &self.project.state_dir;
-        let clone = self.tools.machine.clones_files(state_dir);
-        let copy = if clone { 0 } else { self.backup.size()? };
-        let needed = copy + WORKING_SPACE;
-        let free = self.tools.machine.free_bytes(state_dir)?;
-        if free >= needed {
-            return Ok(clone);
-        }
-        let hint = self.failed()?.map_or_else(String::new, |failed| {
-            format!(
-                " The data that failed updates left is in {failed}. Delete it if you do not need it."
-            )
-        });
-        Err(Error::Process(format!(
-            "the update needs {} of free disk for a copy of the Realm and for the start, but {} has {}. \
-             Nothing was changed.{hint}",
-            amount(needed),
-            state_dir.display(),
-            amount(free)
-        )))
-    }
-
     fn copy(&self, clone: bool, running: bool, client_host: &str) -> Result<Journal> {
         // The first is for `lyracore start`, which can run before a Host does.
         let _starting = self.lock_start()?;
@@ -724,16 +801,6 @@ impl Update<'_> {
             FlockOperation::NonBlockingLockExclusive,
             "another command starts this Realm.",
         )
-    }
-
-    fn failed(&self) -> Result<Option<String>> {
-        let failed: Vec<_> = self
-            .backup
-            .failed()?
-            .values()
-            .map(|path| path.display().to_string())
-            .collect();
-        Ok((!failed.is_empty()).then(|| failed.join(" and ")))
     }
 
     fn forget_host(&self) -> Result<()> {
@@ -892,6 +959,7 @@ mod tests {
     use super::*;
     use crate::cmd::import::TtyPrompt;
     use crate::http::fake::FakeHttp;
+    use crate::own_host::OwnHost;
     use crate::proc::fake::{Call, FakeProcessRunner, FakeStack};
     use crate::proc::LoggedChild;
     use crate::release::tests::{install_launcher, manifest, release};
@@ -906,6 +974,7 @@ mod tests {
 
     struct FakeMachine {
         free: u64,
+        clones: bool,
         cgroups: HashMap<u32, String>,
     }
 
@@ -913,7 +982,15 @@ mod tests {
         fn new() -> Self {
             Self {
                 free: 100 * GIB,
+                clones: false,
                 cgroups: HashMap::new(),
+            }
+        }
+
+        fn with_free(free: u64) -> Self {
+            Self {
+                free,
+                ..Self::new()
             }
         }
     }
@@ -924,7 +1001,7 @@ mod tests {
         }
 
         fn clones_files(&self, _dir: &Path) -> bool {
-            false
+            self.clones
         }
 
         fn cgroup(&self, pid: u32) -> Option<String> {
@@ -1123,18 +1200,42 @@ mod tests {
                 stack: self.stack.clone(),
                 state_file: self.state_dir().join("state.json"),
             };
+            let inspector = self.stack.inspector();
+            let project = || Ok(self.project(version));
             run(
                 &self.project(version),
                 &self.release(version),
                 &Tools {
-                    runner: &runner,
-                    inspector: &self.stack.inspector(),
-                    http: &http,
+                    runner: &OwnHost {
+                        inner: &runner,
+                        inspector: &inspector,
+                        project: &project,
+                        any_port: false,
+                    },
+                    inspector: &inspector,
+                    http: &OwnHost {
+                        inner: &http,
+                        inspector: &inspector,
+                        project: &project,
+                        any_port: false,
+                    },
                     prompt: &TtyPrompt::packages_apply(),
                     machine,
                 },
                 check,
             )
+        }
+
+        fn copy_step(&self, machine: &FakeMachine) -> Result<String> {
+            copy_step(&self.project("0.1.1"), machine)
+        }
+
+        /// Makes a sparse file, which takes no disk space.
+        fn set_data_size(&self, bytes: u64) {
+            fs::File::create(self.data())
+                .unwrap()
+                .set_len(bytes)
+                .unwrap();
         }
 
         /// The update stops like a killed process: no clean-up runs, and its Host stays.
@@ -1406,6 +1507,91 @@ mod tests {
         assert!(error.contains("1.0 GiB"), "{error}");
         assert!(realm.stack.terminated().is_empty());
         assert_eq!(realm.made_by(), "0.1.0");
+    }
+
+    #[test]
+    fn check_refuses_too_little_disk_as_the_update_does() {
+        let realm = Realm::running(ClientBind::Loopback);
+        realm.set_data_size(5 * GIB + GIB / 2);
+        let machine = FakeMachine {
+            free: 6 * GIB,
+            ..FakeMachine::new()
+        };
+        let [check, update] = [true, false].map(|check| {
+            realm
+                .update_on(&machine, "0.1.1", Publish::Works, check)
+                .unwrap_err()
+                .to_string()
+        });
+        assert_eq!(check, update);
+        assert!(check.contains("needs 7.5 GiB of free disk"), "{check}");
+        assert!(check.contains("has 6.0 GiB"), "{check}");
+    }
+
+    #[test]
+    fn check_says_how_much_disk_the_copy_and_the_start_need() {
+        let realm = Realm::stopped();
+        realm.set_data_size(5 * GIB + GIB / 2);
+        let step = realm.copy_step(&FakeMachine::with_free(8 * GIB)).unwrap();
+        assert!(step.contains("(5.5 GiB)"), "{step}");
+        assert!(step.contains("need 7.5 GiB of free disk"), "{step}");
+        assert!(step.ends_with("has 8.0 GiB."), "{step}");
+    }
+
+    #[test]
+    fn check_names_an_old_copy_that_the_update_deletes_first() {
+        let realm = Realm::stopped();
+        realm.set_data_size(5 * GIB + GIB / 2);
+        let left = realm.state_dir().join("backups/update/native-data");
+        fs::create_dir_all(&left).unwrap();
+        fs::File::create(left.join("half"))
+            .unwrap()
+            .set_len(2 * GIB)
+            .unwrap();
+
+        let step = realm.copy_step(&FakeMachine::with_free(6 * GIB)).unwrap();
+        assert!(step.contains("has 8.0 GiB."), "{step}");
+        assert!(
+            step.contains("counts the 2.0 GiB of the old copy"),
+            "{step}"
+        );
+        let error = realm.copy_step(&FakeMachine::with_free(5 * GIB));
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("has 7.0 GiB."), "{error}");
+        assert!(
+            error.contains("counts the 2.0 GiB of the old copy"),
+            "{error}"
+        );
+
+        // Shared blocks: how much the old copy frees is not known.
+        let shared = FakeMachine {
+            clones: true,
+            ..FakeMachine::with_free(GIB)
+        };
+        let error = realm.copy_step(&shared).unwrap_err().to_string();
+        assert!(error.contains("has 1.0 GiB."), "{error}");
+        assert!(error.contains("can free up to 2.0 GiB more"), "{error}");
+        assert!(left.exists());
+    }
+
+    #[test]
+    fn check_refuses_too_little_disk_for_an_update_that_begins_again() {
+        let realm = Realm::stopped();
+        let from = ProjectRecord::read(&realm.folder).unwrap();
+        realm.update_that_dies("0.1.1");
+        let machine = FakeMachine::with_free(GIB);
+        let run = |check| realm.update_on(&machine, "0.1.1", Publish::Works, check);
+        // An update that goes forward makes no copy.
+        run(true).unwrap();
+        realm.write_record(&from);
+
+        realm
+            .update_on(&FakeMachine::new(), "0.1.1", Publish::Works, true)
+            .unwrap();
+        let check = run(true).unwrap_err().to_string();
+        assert!(check.contains("needs 2.0 GiB of free disk"), "{check}");
+        assert!(require_finished(&realm.project("0.1.1")).is_err());
+        assert_eq!(check, run(false).unwrap_err().to_string());
     }
 
     #[test]

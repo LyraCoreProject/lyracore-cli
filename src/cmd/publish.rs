@@ -157,9 +157,7 @@ fn publish_command_to(
 
 fn require_native_configuration(project: &ProjectLayout, server: &str) -> Result<()> {
     validate_native_server(server)?;
-    if !project.native_cli_config().is_file() {
-        return Err(Error::Usage(format!("native publishing requires its private publisher configuration; run `{}` to prepare it", project.start_command())));
-    }
+    crate::token::require_publisher(project)?;
     let state = RuntimeState::load(&project.state_file())?;
     let port = server
         .strip_prefix("http://")
@@ -168,11 +166,11 @@ fn require_native_configuration(project: &ProjectLayout, server: &str) -> Result
     if port == Some(project.http_port)
         && (state.gateway.is_some() || (!state.native_runtime && state.spacetime.is_some()))
     {
-        return Err(Error::Usage("native publishing cannot target the recorded legacy runtime; stop it with `lyracore dev down` and start a native Realm first".into()));
+        return Err(Error::Usage("this command cannot target the recorded legacy runtime; stop it with `lyracore dev down` and start a native Realm first".into()));
     }
     if port == Some(project.http_port) && (!state.native_runtime || state.spacetime.is_none()) {
         return Err(Error::Usage(format!(
-            "native publishing on port {} requires a recorded Native Host; run `{}` first",
+            "this command on port {} requires a recorded Native Host; run `{}` first",
             project.http_port,
             project.start_command()
         )));
@@ -180,7 +178,9 @@ fn require_native_configuration(project: &ProjectLayout, server: &str) -> Result
     Ok(())
 }
 
-pub(crate) fn require_native_host(
+/// Refuses the project's own port unless its recorded Native Host holds it. Other ports pass, for
+/// `publish --server`, and so does a project without a Native Host.
+pub fn require_native_host(
     project: &ProjectLayout,
     inspector: &dyn ProcessInspector,
     target: &str,
@@ -193,16 +193,36 @@ pub(crate) fn require_native_host(
             .ok_or_else(|| Error::Usage("invalid native publish address".into()))?;
         if address.port() == project.http_port {
             let state = RuntimeState::load(&project.state_file())?;
-            let live = match &state.spacetime {
-                Some(record) => record.find(inspector)? == crate::state::RecordedProcess::Ours,
+            let running = match &state.spacetime {
+                Some(record) => {
+                    record.find(inspector)? == crate::state::RecordedProcess::Ours
+                        && inspector.listens(record.pid, &address.ip().to_string(), address.port())
+                }
                 None => false,
             };
-            if !live || !inspector.serving(&address.ip().to_string(), address.port()) {
-                return Err(Error::Usage(format!("native publishing on port {} requires the recorded Native Host to be running; run `{}` first", project.http_port,project.start_command())));
+            if !running {
+                return Err(Error::Usage(format!("this command on port {} requires the recorded Native Host to run and to hold that port; run `{}` first", project.http_port,project.start_command())));
             }
         }
     }
     Ok(())
+}
+
+/// [`require_native_host`], or a Host that this user runs as a service of their own. A program of the
+/// same user can read the token file anyway.
+pub fn require_own_realm(
+    project: &ProjectLayout,
+    inspector: &dyn ProcessInspector,
+    target: &str,
+) -> Result<()> {
+    if project.has_native_host() && target == project.stdb_uri() {
+        let state = RuntimeState::load(&project.state_file())?;
+        let recorded = state.spacetime.is_some() || state.gateway.is_some();
+        if !recorded && inspector.this_user_listens("127.0.0.1", project.http_port) {
+            return crate::token::require_publisher(project);
+        }
+    }
+    require_native_host(project, inspector, target)
 }
 
 fn describe_command(database: &str) -> CommandSpec {

@@ -2,6 +2,7 @@ use lyracore_cli::cmd::update::project::{require_finished, use_folder, Lock};
 use lyracore_cli::cmd::{self, Command};
 use lyracore_cli::error::{EXIT_FAILURE, EXIT_OK};
 use lyracore_cli::http::LoopbackHttpClient;
+use lyracore_cli::own_host::OwnHost;
 use lyracore_cli::proc::{RealProcessInspector, RealProcessRunner};
 use lyracore_cli::project::ProjectLayout;
 use lyracore_cli::release::Release;
@@ -122,10 +123,26 @@ fn check_place(
 }
 
 fn run(command: Command, args: &[String]) -> Result<i32> {
-    let runner = RealProcessRunner;
     let inspector = RealProcessInspector;
-    // Only ever pointed at the loopback node: minting an identity and claiming the operator as it.
-    let http = LoopbackHttpClient;
+    let any_port = matches!(
+        command,
+        Command::Publish {
+            server: Some(_),
+            ..
+        }
+    );
+    let runner = OwnHost {
+        inner: &RealProcessRunner,
+        inspector: &inspector,
+        project: &ProjectLayout::discover,
+        any_port,
+    };
+    let http = OwnHost {
+        inner: &LoopbackHttpClient,
+        inspector: &inspector,
+        project: &ProjectLayout::discover,
+        any_port,
+    };
     let release = Release::current()?;
     if let Some(release) = &release {
         if let Some(other) = release_of_the_folder(&command, release) {
@@ -146,6 +163,11 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
     ) || (release.is_some() && matches!(command, Command::Update { .. }))
     {
         lyracore_cli::proc::require_process_tools()?;
+    }
+
+    if command.needs_the_realm() {
+        let project = ProjectLayout::discover()?;
+        cmd::publish::require_own_realm(&project, &inspector, &project.stdb_uri())?;
     }
 
     match command {
@@ -370,6 +392,7 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
             &ProjectLayout::discover()?,
             &cmd::packages::lifecycle::Realm {
                 runner: &runner,
+                inspector: &inspector,
                 http: &http,
                 prompt: &cmd::import::TtyPrompt::packages_disable(),
             },
@@ -428,7 +451,14 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
                         prerelease,
                         check,
                     };
-                    match download::next(&project, release, &runner, &site, &wish)? {
+                    match download::next(
+                        &project,
+                        release,
+                        &runner,
+                        &project::RealMachine,
+                        &site,
+                        &wish,
+                    )? {
                         download::Next::Nothing => Ok(()),
                         download::Next::Other(other) => {
                             let mut args = vec!["update", "--version", &other.manifest.version];

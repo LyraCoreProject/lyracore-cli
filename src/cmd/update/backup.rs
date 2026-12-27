@@ -120,6 +120,10 @@ impl Backup {
         )))
     }
 
+    pub(super) fn is_untouched_or_returned(&self, copied: &[String]) -> Result<bool> {
+        Ok(self.is_returned(copied)? || self.is_untouched(copied)?)
+    }
+
     pub(super) fn require_untouched_or_returned(&self, copied: &[String]) -> Result<()> {
         if self.is_returned(copied)? {
             return Ok(());
@@ -179,6 +183,11 @@ impl Backup {
             }
         }
         Ok(total)
+    }
+
+    /// The bytes that `discard` frees, unless the copy shares its blocks with the data.
+    pub(super) fn discardable(&self) -> Result<u64> {
+        size_of(&self.copy(), &mut Links::new())
     }
 
     /// Makes the lock file as the Host does, so that a Host that starts later finds it locked.
