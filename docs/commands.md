@@ -122,7 +122,8 @@ When your 0.1 Realm is up to date, `lyracore update` offers 0.2. Moving to 0.2 n
 the world. Type `yes` to download 0.2, or pass `--yes` in a script. LyraCore 0.2 then shows what you
 keep and lose before asking whether to move the Realm. If you already downloaded 0.2, `lyracore update`
 asks before opening it again. `--version 0.2.0` follows the same steps and still updates 0.1 first.
-`--check` names 0.2 when it is available and changes nothing.
+`--check` names 0.2 when it is available and changes nothing. Without a terminal, `lyracore update`
+only names 0.2 and succeeds, so a script that keeps your Realm up to date goes on working.
 
 If the last update of the folder did not finish, the update goes on with the Release that began it,
 and downloads it if it is not installed. `--version` can name a later one of the same line, such as

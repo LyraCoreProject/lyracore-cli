@@ -2110,7 +2110,7 @@ mod tests {
                 .update_on(&FakeMachine::new(), "0.2.0", Publish::Works, check)
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("migration guide"), "{error}");
+            assert!(error.contains("to the next line"), "{error}");
         }
         assert_eq!(realm.spawns(), 1);
     }

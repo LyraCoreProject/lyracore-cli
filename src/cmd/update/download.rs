@@ -125,6 +125,14 @@ pub fn next(
             println!("This check changed nothing.");
             return Ok(Next::Nothing);
         }
+        // A script that only keeps its Realm up to date must not fail because a new line is out.
+        if requested.is_none() && !wish.yes && !prompt.can_ask() {
+            println!(
+                "Nothing changed. To continue with it, run `lyracore update` in a terminal, or pass \
+                 --yes."
+            );
+            return Ok(Next::Nothing);
+        }
         let question = if local.is_some() {
             format!("Continue with the installed LyraCore {target}?")
         } else {
@@ -764,7 +772,7 @@ mod tests {
         let machine = Installed::new(&["0.1.1"]);
         let stack = FakeStack::new();
         for (wanted, expected) in [
-            ("0.3.0", "only move to the next line"),
+            ("0.3.0", "from the latest one to the next line"),
             ("0.1.0", "cannot go back"),
             ("0.1.2+/../../x", "not a Release version"),
             ("v0.1.2", "not a Release version"),

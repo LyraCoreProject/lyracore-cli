@@ -368,7 +368,8 @@ fn the_latest_release_of_the_realms_line_comes_first() {
     let output = machine.run_with(&machine.link(), &folder, &["update"]);
     let shown = text(&output.stdout);
     assert!(shown.contains("LyraCore 0.2.0 is out"), "{shown}");
-    assert!(text(&output.stderr).contains("no terminal"), "{output:?}");
+    assert!(shown.contains("Nothing changed"), "{shown}");
+    assert!(output.status.success(), "{output:?}");
     machine.assert_no_download();
 }
 
@@ -386,11 +387,11 @@ fn the_next_line_requires_consent_and_yes_allows_scripts() {
     assert!(shown.contains("LyraCore 0.2.0 is out"), "{shown}");
     assert!(shown.contains("new import of the world"), "{shown}");
     assert!(shown.contains("what you keep and lose"), "{shown}");
-    let error = text(&output.stderr);
     assert!(
-        error.contains("no terminal") && error.contains("--yes"),
-        "{error}"
+        shown.contains("Nothing changed") && shown.contains("--yes"),
+        "{shown}"
     );
+    assert!(output.status.success(), "{output:?}");
     machine.assert_no_download();
     assert_eq!(std::fs::read(&record).unwrap(), before);
     assert!(!folder.join(".lyracore/update.lock").exists());
@@ -443,7 +444,10 @@ fn a_refused_handover_keeps_the_realm_and_link_on_the_old_line() {
     std::fs::remove_dir_all(machine.served()).unwrap();
     machine.list(&[]);
     let output = machine.run(&folder, &["update"]);
-    assert!(text(&output.stderr).contains("no terminal"), "{output:?}");
+    assert!(
+        text(&output.stdout).contains("Nothing changed"),
+        "{output:?}"
+    );
     let output = machine.run(&folder, &["update", "--yes"]);
     assert_eq!(output.status.code(), Some(7), "{output:?}");
     assert_eq!(
@@ -492,7 +496,7 @@ fn a_release_two_lines_ahead_is_neither_offered_nor_accepted() {
     let output = machine.run(&folder, &["update", "--version", "0.3.0"]);
     assert!(!output.status.success(), "{output:?}");
     assert!(
-        text(&output.stderr).contains("only move to the next line"),
+        text(&output.stderr).contains("from the latest one to the next line"),
         "{output:?}"
     );
     machine.assert_no_download();
