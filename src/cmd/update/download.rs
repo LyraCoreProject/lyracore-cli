@@ -4,7 +4,9 @@
 use super::backup;
 use super::project::{copy_step_before_download, require_owner, unfinished, Lock, Machine};
 use super::{is_release_version, published_releases, PublishedRelease};
+use crate::cmd::import::Prompt;
 use crate::cmd::init::{refusal, Fit, ProjectRecord, RELEASES_URL};
+use crate::cmd::packages::confirm;
 use crate::proc::{CommandSpec, ProcessRunner};
 use crate::project::ProjectLayout;
 use crate::release::{Release, Version};
@@ -20,6 +22,7 @@ pub struct Wish {
     pub version: Option<String>,
     pub prerelease: bool,
     pub check: bool,
+    pub yes: bool,
 }
 
 /// Where Releases come from, and the link through which this user starts `lyracore`.
@@ -60,6 +63,7 @@ pub fn next(
     runner: &dyn ProcessRunner,
     machine: &dyn Machine,
     site: &Site,
+    prompt: &dyn Prompt,
     wish: &Wish,
 ) -> Result<Next> {
     require_owner(project, site.user)?;
@@ -72,54 +76,69 @@ pub fn next(
         Some(reached) => reached,
         None => ProjectRecord::read(&project.root)?,
     };
-    let target = match &wish.version {
-        Some(version) => {
-            if !is_release_version(version) {
-                return Err(Error::Usage(format!(
-                    "'{version}' is not a Release version, such as 0.1.1"
-                )));
+    let current = Version::parse(&record.release).filter(|version| !version.is_before_its_line());
+    let requested = wish.version.as_deref();
+    let wants_next_line = match requested {
+        Some(version) => requests_next_line(&record, current.as_ref(), version)?,
+        None => false,
+    };
+    let (target, next_line) = match (requested, wants_next_line) {
+        (Some(version), false) => (version.to_owned(), false),
+        _ if goes_on => {
+            if wants_next_line {
+                println!("Finish the update to LyraCore {} first.", record.release);
             }
-            match record.fit_version(version) {
-                Fit::Updates | Fit::Runs => version.clone(),
-                fit => return Err(refusal(&record, version, fit)),
-            }
+            (record.release.clone(), false)
         }
-        None if goes_on => record.release.clone(),
-        None => {
+        _ => {
             // Only this Release's own refusal can help a folder that belongs to no line.
-            let Some(current) =
-                Version::parse(&record.release).filter(|version| !version.is_before_its_line())
-            else {
+            let Some(current) = current else {
                 return Ok(Next::This);
             };
-            if let Some(version) = newest_installed(this, &record, &current, wish.prerelease) {
-                version
-            } else {
-                let published = published_releases(runner)?;
-                let (target, later_line) = newest(&published, &current, wish.prerelease);
-                if let Some(version) = later_line {
-                    println!(
-                        "LyraCore {version} is out too. It starts a new line, so a Realm cannot move \
-                         to it. Its migration guide says what you can carry over: {RELEASES_URL}"
-                    );
-                }
-                match target {
-                    Some(version) => version,
-                    None if installed(this, &record.release).is_some() => {
-                        println!(
-                            "This folder runs LyraCore {}. There is no later release of the {} line.",
-                            record.release,
-                            current.line()
-                        );
-                        return Ok(Next::Nothing);
+            match select(this, &record, &current, runner, wish)? {
+                Some((target, next_line)) => {
+                    if wants_next_line && !next_line {
+                        println!("Update to LyraCore {target} first.");
                     }
-                    None => return Ok(Next::This),
+                    (target, next_line)
                 }
+                None if installed(this, &record.release).is_some() => {
+                    println!(
+                        "This folder runs LyraCore {}. There is no later release of the {} line.",
+                        record.release,
+                        current.line()
+                    );
+                    return Ok(Next::Nothing);
+                }
+                None => return Ok(Next::This),
             }
         }
     };
 
-    let release = match installed(this, &target) {
+    let local = installed(this, &target);
+    if next_line {
+        println!(
+            "LyraCore {target} is out. Moving to it needs a new import of the world. \
+             LyraCore {target} shows what you keep and lose before it changes anything."
+        );
+        if wish.check {
+            println!("This check changed nothing.");
+            return Ok(Next::Nothing);
+        }
+        let question = if local.is_some() {
+            format!("Continue with the installed LyraCore {target}?")
+        } else {
+            format!("Download LyraCore {target} and continue?")
+        };
+        confirm(
+            prompt,
+            &question,
+            "In a script, pass --yes to continue.",
+            wish.yes,
+        )?;
+    }
+
+    let release = match local {
         Some(release) => release,
         None if wish.check => {
             let copy_step = match record.fit_version(&target) {
@@ -140,7 +159,8 @@ pub fn next(
         }
         None => install(this, runner, site, &target)?,
     };
-    if !wish.check {
+    // Keep the current entry point during a hand-over to the next line. That Release owns the move.
+    if !wish.check && !next_line {
         if let Some(link) = &site.link {
             // The link is only for new folders: a folder finds its own Release beside this one.
             match move_link(link, &release) {
@@ -151,6 +171,78 @@ pub fn next(
         }
     }
     Ok(step(this, release))
+}
+
+fn requests_next_line(
+    record: &ProjectRecord,
+    current: Option<&Version>,
+    version: &str,
+) -> Result<bool> {
+    if !is_release_version(version) {
+        return Err(Error::Usage(format!(
+            "'{version}' is not a Release version, such as 0.1.1"
+        )));
+    }
+    match record.fit_version(version) {
+        Fit::Updates | Fit::Runs => Ok(false),
+        Fit::OtherLine
+            if current
+                .zip(Version::parse(version))
+                .is_some_and(|(current, target)| target.is_next_line_after(current)) =>
+        {
+            Ok(true)
+        }
+        fit => Err(refusal(record, version, fit)),
+    }
+}
+
+/// Select a newer Release and whether it starts the next line. Explicit same-line requests have
+/// already been handled.
+fn select(
+    this: &Release,
+    record: &ProjectRecord,
+    current: &Version,
+    runner: &dyn ProcessRunner,
+    wish: &Wish,
+) -> Result<Option<(String, bool)>> {
+    if let Some(version) = newest_installed(this, record, current, wish.prerelease) {
+        return Ok(Some((version, false)));
+    }
+    let published = published_releases(runner)?;
+    let (own, next) = newest(&published, current, wish.prerelease);
+    if let Some(version) = own {
+        return Ok(Some((version, false)));
+    }
+    let is_prerelease = |name: &str, version: &Version| {
+        !version.is_full()
+            || published.iter().any(|release| {
+                release.prerelease && release.tag_name.strip_prefix('v') == Some(name)
+            })
+    };
+    if let Some(name) = &wish.version {
+        if !wish.prerelease
+            && Version::parse(name).is_some_and(|version| is_prerelease(name, &version))
+        {
+            return Err(Error::Usage(format!(
+                "LyraCore {name} is a prerelease. Pass --prerelease to choose it."
+            )));
+        }
+        return Ok(Some((name.clone(), true)));
+    }
+    let next = this
+        .installed()
+        .into_iter()
+        .map(|release| release.manifest.version)
+        .filter(|name| is_release_version(name))
+        .filter(|name| {
+            Version::parse(name).is_some_and(|version| {
+                version.is_next_line_after(current)
+                    && (wish.prerelease || !is_prerelease(name, &version))
+            })
+        })
+        .chain(next)
+        .max_by_key(|version| Version::parse(version));
+    Ok(next.map(|version| (version, true)))
 }
 
 fn step(this: &Release, release: Release) -> Next {
@@ -194,26 +286,29 @@ fn newest_installed(
         .max_by_key(|version| Version::parse(version))
 }
 
-/// The latest published release after `current` in its line, and the latest one of a later line.
+/// The latest published release after `current` in its line, and the latest one of the next line.
 fn newest(
     published: &[PublishedRelease],
     current: &Version,
     prerelease: bool,
 ) -> (Option<String>, Option<String>) {
-    let latest = |same_line: bool| {
+    let latest = |in_line: fn(&Version, &Version) -> bool| {
         published
             .iter()
             .filter_map(|release| {
                 let name = release.tag_name.strip_prefix('v')?;
                 let version = Version::parse(name).filter(|_| is_release_version(name))?;
                 let wanted = prerelease || (!release.prerelease && version.is_full());
-                (wanted && version > *current && (version.line() == current.line()) == same_line)
+                (wanted && version > *current && in_line(&version, current))
                     .then(|| (version, name.to_owned()))
             })
             .max()
             .map(|(_, name)| name)
     };
-    (latest(true), latest(false))
+    (
+        latest(|version, current| version.line() == current.line()),
+        latest(Version::is_next_line_after),
+    )
 }
 
 fn base_url(site: &Site, version: &str) -> String {
@@ -407,6 +502,7 @@ fn move_link(link: &Path, release: &Release) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd::import::{tests::ScriptedPrompt, TtyPrompt};
     use crate::proc::fake::FakeStack;
     use crate::release::tests::{install_launcher, manifest};
     use crate::release::Manifest;
@@ -465,13 +561,31 @@ mod tests {
         }
 
         fn next(&self, this: &str, stack: &FakeStack, wish: &Wish) -> Result<Next> {
+            self.next_with_prompt(this, stack, &TtyPrompt::update_download(), wish)
+        }
+
+        fn next_with_prompt(
+            &self,
+            this: &str,
+            stack: &FakeStack,
+            prompt: &dyn Prompt,
+            wish: &Wish,
+        ) -> Result<Next> {
             let this = self.release(this);
             let project = ProjectLayout::from_project_folder(&self.folder, this.clone()).unwrap();
             let site = Site {
                 user: std::fs::metadata(&project.state_dir)?.uid(),
                 ..Site::default()
             };
-            next(&project, &this, &stack.runner(), &self.disk, &site, wish)
+            next(
+                &project,
+                &this,
+                &stack.runner(),
+                &self.disk,
+                &site,
+                prompt,
+                wish,
+            )
         }
 
         fn interrupt_update_to(&self, version: &str) {
@@ -549,6 +663,7 @@ mod tests {
             &stack.runner(),
             &machine.disk,
             &site,
+            &TtyPrompt::update_download(),
             &version("0.1.1"),
         )
         .unwrap_err();
@@ -649,7 +764,7 @@ mod tests {
         let machine = Installed::new(&["0.1.1"]);
         let stack = FakeStack::new();
         for (wanted, expected) in [
-            ("0.2.0", "migration guide"),
+            ("0.3.0", "only move to the next line"),
             ("0.1.0", "cannot go back"),
             ("0.1.2+/../../x", "not a Release version"),
             ("v0.1.2", "not a Release version"),
@@ -664,11 +779,54 @@ mod tests {
     }
 
     #[test]
+    fn declining_the_next_line_download_changes_nothing() {
+        let machine = Installed::new(&["0.1.1"]);
+        let listing = "[{\"tag_name\":\"v0.2.0\"}]\n200";
+        for answer in ["no", "", "y"] {
+            let stack = FakeStack::new().with_stdout(LISTING, listing);
+            let prompt = ScriptedPrompt::new(&[answer]);
+            let error = machine
+                .next_with_prompt("0.1.1", &stack, &prompt, &Wish::default())
+                .unwrap_err();
+            assert!(error.to_string().contains("--yes"), "{error}");
+            assert_eq!(
+                prompt.asked(),
+                ["Download LyraCore 0.2.0 and continue? Type 'yes' to continue: "]
+            );
+            assert_eq!(stack.calls().len(), 1);
+            assert!(!machine.tmp.path().join("releases/.download.lock").exists());
+        }
+    }
+
+    #[test]
+    fn an_installed_release_of_the_next_line_still_asks_for_yes() {
+        let machine = Installed::new(&["0.1.1", "0.2.0"]);
+        let stack = FakeStack::new().with_stdout(LISTING, "[]\n200");
+        let no = ScriptedPrompt::new(&["no"]);
+        let yes = ScriptedPrompt::new(&["YES"]);
+        let wish = version("0.2.0");
+        assert!(machine
+            .next_with_prompt("0.1.1", &stack, &no, &wish)
+            .is_err());
+        assert_eq!(
+            machine
+                .next_with_prompt("0.1.1", &stack, &yes, &wish)
+                .unwrap(),
+            other(machine.release("0.2.0"))
+        );
+        let question = ["Continue with the installed LyraCore 0.2.0? Type 'yes' to continue: "];
+        assert_eq!(no.asked(), question);
+        assert_eq!(yes.asked(), question);
+        assert_eq!(stack.calls().len(), 2);
+        assert!(!machine.tmp.path().join("releases/.download.lock").exists());
+    }
+
+    #[test]
     fn an_unfinished_update_goes_to_the_release_that_began_it() {
         let machine = Installed::new(&["0.1.0", "0.1.1", "0.1.2"]);
         let stack = FakeStack::new();
         machine.interrupt_update_to("0.1.2");
-        for wish in [Wish::default(), version("0.1.2")] {
+        for wish in [Wish::default(), version("0.1.2"), version("0.2.0")] {
             assert_eq!(
                 machine.next("0.1.1", &stack, &wish).unwrap(),
                 other(machine.release("0.1.2"))

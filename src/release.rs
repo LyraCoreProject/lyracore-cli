@@ -71,6 +71,11 @@ impl Version {
         format!("{}.{}", self.numbers[0], self.numbers[1])
     }
 
+    pub(crate) fn is_next_line_after(&self, earlier: &Self) -> bool {
+        self.numbers[0] == earlier.numbers[0]
+            && earlier.numbers[1].checked_add(1) == Some(self.numbers[1])
+    }
+
     pub fn is_full(&self) -> bool {
         self.full
     }

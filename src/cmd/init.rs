@@ -175,10 +175,9 @@ pub(crate) fn refusal(record: &ProjectRecord, this: &str, fit: Fit) -> Error {
              its line."
         ),
         Fit::OtherLine => format!(
-            "this project folder needs LyraCore {made_by}, not LyraCore {this}. A Realm moves \
-             only to a later release of its own line, such as from 0.1.0 to 0.1.1. The migration \
-             guide for {this} says what you can carry over: {RELEASES_URL}. LyraCore {made_by} still \
-             runs this folder when it is installed."
+            "this project folder needs LyraCore {made_by}, not LyraCore {this}. Install LyraCore \
+             {made_by} to run it. Update within your line first. You can only move to the next line \
+             from the latest release of your line. Look for a migration guide at {RELEASES_URL}."
         ),
     })
 }

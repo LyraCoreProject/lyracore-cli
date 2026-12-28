@@ -448,6 +448,7 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
             reset_mirror,
             prerelease,
             check,
+            yes,
             version,
         } => {
             let project = ProjectLayout::discover()?;
@@ -462,6 +463,7 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
                         version,
                         prerelease,
                         check,
+                        yes,
                     };
                     match download::next(
                         &project,
@@ -469,6 +471,7 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
                         &runner,
                         &project::RealMachine,
                         &site,
+                        &cmd::import::TtyPrompt::update_download(),
                         &wish,
                     )? {
                         download::Next::Nothing => Ok(()),
@@ -494,8 +497,8 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
                         ),
                     }
                 }
-                None if check || version.is_some() => Err(lyracore_cli::Error::Usage(
-                    "`lyracore update` accepts --check and --version only in a project folder."
+                None if check || version.is_some() || yes => Err(lyracore_cli::Error::Usage(
+                    "`lyracore update` accepts --check, --version and --yes only in a project folder."
                         .into(),
                 )),
                 None => cmd::update::run(&project, &runner, reset_mirror, prerelease),
