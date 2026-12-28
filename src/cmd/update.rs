@@ -47,7 +47,8 @@ fn published_releases(runner: &dyn ProcessRunner) -> Result<Vec<PublishedRelease
         if status != "200" {
             return Err(Error::Process(format!(
                 "GitHub could not list LyraCore Releases (HTTP {status}). It limits anonymous \
-                 requests. To skip the list, run `lyracore update --version VERSION`."
+                 requests. To update within your line without the list, run \
+                 `lyracore update --version VERSION`."
             )));
         }
         let more: Vec<PublishedRelease> = serde_json::from_str(&body)?;

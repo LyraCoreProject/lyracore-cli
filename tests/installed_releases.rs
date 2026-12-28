@@ -2,6 +2,7 @@
 use lyracore_cli::proc::{ProcessInspector, RealProcessInspector};
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -11,6 +12,7 @@ use tempfile::TempDir;
 static ONE_MACHINE: Mutex<()> = Mutex::new(());
 
 const NEW: &str = "lyracore-0.1.2-linux-x86_64";
+const NEXT_LINE: &str = "lyracore-0.2.0-linux-x86_64";
 
 fn manifest(version: &str, commit: &str) -> serde_json::Value {
     serde_json::json!({
@@ -32,14 +34,66 @@ impl Machine {
             _alone: ONE_MACHINE.lock().unwrap_or_else(PoisonError::into_inner),
         };
         let new = machine.release("0.1.1", "b");
-        std::fs::create_dir(new.join("libexec")).unwrap();
-        std::fs::copy(env!("CARGO_BIN_EXE_lyracore"), new.join("libexec/lyracore")).unwrap();
+        Self::install_cli(&new);
         let old = machine.release("0.1.0", "a");
         std::fs::create_dir(old.join("bin")).unwrap();
         let launcher = old.join("bin/lyracore");
         std::fs::write(&launcher, "#!/bin/sh\necho \"0.1.0 ran: $*\"\nexit 7\n").unwrap();
         std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin = machine.tmp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let curl = bin.join("curl");
+        std::fs::write(
+            &curl,
+            r#"#!/bin/sh
+set -eu
+while [ "$#" -gt 1 ]; do
+    case $1 in
+        -o) out=$2; shift ;;
+    esac
+    shift
+done
+case $1 in
+    'https://api.github.com/repos/LyraCoreProject/LyraCore/releases?'*)
+        cat "$HOME/listing"
+        printf '\n200'
+        ;;
+    "file://$HOME/served/"*)
+        printf '%s\n' "$1" >> "$HOME/downloads"
+        cp "${1#file://}" "$out"
+        ;;
+    *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        machine.list(&[]);
+        std::fs::create_dir_all(machine.link().parent().unwrap()).unwrap();
+        symlink(machine.launcher("lyracore-0.1.1"), machine.link()).unwrap();
         machine
+    }
+
+    fn install_cli(release: &Path) {
+        std::fs::create_dir(release.join("libexec")).unwrap();
+        std::fs::copy(
+            env!("CARGO_BIN_EXE_lyracore"),
+            release.join("libexec/lyracore"),
+        )
+        .unwrap();
+        std::fs::create_dir(release.join("bin")).unwrap();
+        symlink("../libexec/lyracore", release.join("bin/lyracore")).unwrap();
+    }
+
+    fn list(&self, releases: &[(&str, bool)]) {
+        let listing: Vec<_> = releases.iter().map(|(version, prerelease)| {
+            serde_json::json!({"tag_name": format!("v{version}"), "prerelease": prerelease})
+        }).collect();
+        std::fs::write(
+            self.tmp.path().join("listing"),
+            serde_json::to_vec(&listing).unwrap(),
+        )
+        .unwrap();
     }
 
     fn releases(&self) -> PathBuf {
@@ -68,22 +122,25 @@ impl Machine {
         folder
     }
 
-    /// Publishes a 0.1.2 whose launcher has this body, and links `lyracore` to 0.1.1.
     fn publish(&self, launcher: &str) {
-        let name = format!("{NEW}.tar.gz");
+        self.publish_release("0.1.2", NEW, launcher);
+    }
+
+    fn publish_release(&self, version: &str, dirname: &str, launcher: &str) {
+        let name = format!("{dirname}.tar.gz");
         let served = self.served();
-        let release = served.join(NEW);
+        let release = served.join(dirname);
         std::fs::create_dir_all(release.join("bin")).unwrap();
         std::fs::write(
             release.join("release.json"),
-            manifest("0.1.2", "c").to_string(),
+            manifest(version, "c").to_string(),
         )
         .unwrap();
         let path = release.join("bin/lyracore");
         std::fs::write(&path, format!("#!/bin/sh\n{launcher}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         let packed = Command::new("tar")
-            .args(["-czf", &name, NEW])
+            .args(["-czf", &name, dirname])
             .current_dir(&served)
             .status()
             .unwrap();
@@ -97,8 +154,6 @@ impl Machine {
             format!("{digest}  {name}\n"),
         )
         .unwrap();
-        std::fs::create_dir_all(self.link().parent().unwrap()).unwrap();
-        symlink(self.launcher("lyracore-0.1.1"), self.link()).unwrap();
     }
 
     fn served(&self) -> PathBuf {
@@ -125,16 +180,36 @@ impl Machine {
     }
 
     fn run(&self, folder: &Path, args: &[&str]) -> Output {
-        Command::new(self.releases().join("lyracore-0.1.1/libexec/lyracore"))
+        self.run_with(&self.launcher("lyracore-0.1.1"), folder, args)
+    }
+
+    fn run_with(&self, launcher: &Path, folder: &Path, args: &[&str]) -> Output {
+        let mut paths = vec![self.tmp.path().join("bin")];
+        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        let mut command = Command::new(launcher);
+        // The test runner may have a controlling terminal of its own.
+        unsafe {
+            command.pre_exec(|| {
+                rustix::process::setsid()?;
+                Ok(())
+            });
+        }
+        command
             .args(args)
             .current_dir(folder)
             .env("HOME", self.tmp.path())
+            .env("PATH", std::env::join_paths(paths).unwrap())
             .env(
                 "LYRACORE_DOWNLOAD_URL",
                 format!("file://{}", self.served().display()),
             )
             .output()
             .unwrap()
+    }
+
+    fn assert_no_download(&self) {
+        assert!(!self.tmp.path().join("downloads").exists());
+        assert!(!self.releases().join(".download.lock").exists());
     }
 }
 
@@ -275,6 +350,201 @@ fn a_download_that_cannot_be_used_changes_nothing() {
         let record = std::fs::read_to_string(folder.join(".lyracore/project.json")).unwrap();
         assert!(record.contains("0.1.1"));
     }
+}
+
+#[test]
+fn the_latest_release_of_the_realms_line_comes_first() {
+    let machine = Machine::new();
+    machine.list(&[("0.2.0", false), ("0.1.2", false)]);
+    Machine::install_cli(&machine.release("0.1.2", "c"));
+    let folder = machine.folder_of("0.1.1", "b");
+
+    let output = machine.run_with(&machine.link(), &folder, &["update"]);
+    let shown = text(&output.stdout);
+    assert!(output.status.success(), "{shown}{output:?}");
+    assert!(shown.contains("now runs LyraCore 0.1.2"), "{shown}");
+    assert!(!shown.contains("0.2.0"), "{shown}");
+
+    let output = machine.run_with(&machine.link(), &folder, &["update"]);
+    let shown = text(&output.stdout);
+    assert!(shown.contains("LyraCore 0.2.0 is out"), "{shown}");
+    assert!(shown.contains("Nothing changed"), "{shown}");
+    assert!(output.status.success(), "{output:?}");
+    machine.assert_no_download();
+}
+
+#[test]
+fn the_next_line_requires_consent_and_yes_allows_scripts() {
+    let machine = Machine::new();
+    machine.list(&[("0.2.0", false)]);
+    machine.publish_release("0.2.0", NEXT_LINE, "echo \"0.2.0 ran: $*\"");
+    let folder = machine.folder_of("0.1.1", "b");
+    let record = folder.join(".lyracore/project.json");
+    let before = std::fs::read(&record).unwrap();
+
+    let output = machine.run(&folder, &["update"]);
+    let shown = text(&output.stdout);
+    assert!(shown.contains("LyraCore 0.2.0 is out"), "{shown}");
+    assert!(shown.contains("new import of the world"), "{shown}");
+    assert!(shown.contains("what you keep and lose"), "{shown}");
+    assert!(
+        shown.contains("Nothing changed") && shown.contains("--yes"),
+        "{shown}"
+    );
+    assert!(output.status.success(), "{output:?}");
+    machine.assert_no_download();
+    assert_eq!(std::fs::read(&record).unwrap(), before);
+    assert!(!folder.join(".lyracore/update.lock").exists());
+    assert_eq!(
+        std::fs::read_link(machine.link()).unwrap(),
+        machine.launcher("lyracore-0.1.1")
+    );
+
+    let output = machine.run(&folder, &["update", "--yes"]);
+    let shown = text(&output.stdout);
+    assert!(output.status.success(), "{shown}{output:?}");
+    assert!(
+        shown.ends_with("0.2.0 ran: update --version 0.2.0\n"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_refused_handover_keeps_the_realm_and_link_on_the_old_line() {
+    let machine = Machine::new();
+    machine.list(&[("0.2.0", false)]);
+    machine.publish_release(
+        "0.2.0",
+        NEXT_LINE,
+        "[ \"$1\" = --help ] && exit 0\necho \"0.2.0 cannot move this Realm: $*\" >&2\nexit 7",
+    );
+    let launcher = machine.launcher("lyracore-0.1.1");
+    std::fs::remove_file(&launcher).unwrap();
+    std::fs::write(&launcher, "#!/bin/sh\nif [ \"$1\" = start ]; then\n    echo \"0.1.1 ran: $*\"\nelse\n    exec \"$HOME/releases/lyracore-0.1.1/libexec/lyracore\" \"$@\"\nfi\n").unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let folder = machine.folder_of("0.1.1", "b");
+    let record = folder.join(".lyracore/project.json");
+    let before = std::fs::read(&record).unwrap();
+
+    let output = machine.run_with(&machine.link(), &folder, &["update", "--yes"]);
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    assert!(text(&output.stderr).contains("0.2.0 cannot move this Realm: update --version 0.2.0"));
+    assert_eq!(std::fs::read(&record).unwrap(), before);
+    assert!(!folder.join(".lyracore/update.json").exists());
+    assert_eq!(
+        std::fs::read_link(machine.link()).unwrap(),
+        machine.launcher("lyracore-0.1.1")
+    );
+
+    let downloads = machine.tmp.path().join("downloads");
+    assert_eq!(
+        std::fs::read_to_string(&downloads).unwrap().lines().count(),
+        2
+    );
+    std::fs::remove_dir_all(machine.served()).unwrap();
+    machine.list(&[]);
+    let output = machine.run(&folder, &["update"]);
+    assert!(
+        text(&output.stdout).contains("Nothing changed"),
+        "{output:?}"
+    );
+    let output = machine.run(&folder, &["update", "--yes"]);
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    assert_eq!(
+        std::fs::read_to_string(downloads).unwrap().lines().count(),
+        2
+    );
+
+    let output = machine.run_with(&machine.link(), &folder, &["start"]);
+    assert_eq!(text(&output.stdout), "0.1.1 ran: start\n");
+}
+
+#[test]
+fn asking_for_the_next_line_still_updates_the_realms_line_first() {
+    let machine = Machine::new();
+    machine.list(&[("0.2.0", false), ("0.1.2", false)]);
+    machine.publish("[ \"$1\" = --help ] || echo \"0.1.2 ran: $*\"");
+    let folder = machine.folder_of("0.1.1", "b");
+    let output = machine.run(&folder, &["update", "--version", "0.2.0"]);
+    let shown = text(&output.stdout);
+    assert!(output.status.success(), "{shown}{output:?}");
+    assert!(shown.contains("Update to LyraCore 0.1.2 first"), "{shown}");
+    assert!(
+        shown.ends_with("0.1.2 ran: update --version 0.1.2\n"),
+        "{shown}"
+    );
+
+    machine.list(&[("0.2.0", false)]);
+    let folder = machine.folder_of("0.1.2", "c");
+    let output = machine.run(&folder, &["update", "--version", "0.2.0"]);
+    assert!(text(&output.stderr).contains("no terminal"), "{output:?}");
+    machine.publish_release("0.2.0", NEXT_LINE, "echo \"0.2.0 ran: $*\"");
+    let output = machine.run(&folder, &["update", "--version", "0.2.0", "--yes"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(text(&output.stdout).ends_with("0.2.0 ran: update --version 0.2.0\n"));
+}
+
+#[test]
+fn a_release_two_lines_ahead_is_neither_offered_nor_accepted() {
+    let machine = Machine::new();
+    machine.list(&[("0.3.0", false)]);
+    let folder = machine.folder_of("0.1.1", "b");
+    let output = machine.run(&folder, &["update"]);
+    let shown = text(&output.stdout);
+    assert!(output.status.success(), "{shown}{output:?}");
+    assert!(!shown.contains("0.3.0"), "{shown}");
+    let output = machine.run(&folder, &["update", "--version", "0.3.0"]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        text(&output.stderr).contains("from the latest one to the next line"),
+        "{output:?}"
+    );
+    machine.assert_no_download();
+}
+
+#[test]
+fn a_check_names_the_next_line_without_changing_anything() {
+    let machine = Machine::new();
+    machine.list(&[("0.3.0", false), ("0.2.0", false)]);
+    let folder = machine.folder_of("0.1.1", "b");
+    let record = folder.join(".lyracore/project.json");
+    let before = std::fs::read(&record).unwrap();
+    for args in [
+        &["update", "--check"][..],
+        &["update", "--check", "--version", "0.2.0"],
+        &["update", "--check", "--yes"],
+    ] {
+        let output = machine.run(&folder, args);
+        let shown = text(&output.stdout);
+        assert!(output.status.success(), "{shown}{output:?}");
+        assert!(shown.contains("LyraCore 0.2.0 is out"), "{shown}");
+        assert!(shown.contains("This check changed nothing"), "{shown}");
+        assert!(!shown.contains("0.3.0"), "{shown}");
+    }
+    machine.assert_no_download();
+    assert_eq!(std::fs::read(&record).unwrap(), before);
+    assert_eq!(
+        std::fs::read_link(machine.link()).unwrap(),
+        machine.launcher("lyracore-0.1.1")
+    );
+}
+
+#[test]
+fn the_next_lines_prereleases_require_opt_in() {
+    let machine = Machine::new();
+    let folder = machine.folder_of("0.1.1", "b");
+    for version in ["0.2.0-rc.1", "0.2.0"] {
+        machine.list(&[(version, true)]);
+        let output = machine.run(&folder, &["update", "--check"]);
+        assert!(output.status.success(), "{output:?}");
+        assert!(!text(&output.stdout).contains(version), "{output:?}");
+        let output = machine.run(&folder, &["update", "--check", "--version", version]);
+        assert!(text(&output.stderr).contains("--prerelease"), "{output:?}");
+        let output = machine.run(&folder, &["update", "--check", "--prerelease"]);
+        assert!(output.status.success(), "{output:?}");
+        assert!(text(&output.stdout).contains(version), "{output:?}");
+    }
+    machine.assert_no_download();
 }
 
 #[test]

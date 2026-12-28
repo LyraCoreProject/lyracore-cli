@@ -116,12 +116,18 @@ The update first selects a Release:
 - An installed one, if it is a later release of the folder's line. The newest one wins. This needs no
   network.
 - Otherwise the newest full release of the line on GitHub.
-- `--version VERSION` selects that Release of the line. `--prerelease` also considers prereleases.
+- `--version VERSION` selects a Release. `--prerelease` also considers prereleases.
 
-A Release of a later line is only named, with the address of its migration guide. If the last update of
-the folder did not finish, the update goes on with the Release that began it, and downloads it if it is
-not installed. `--version` can name a later one of the line, such as one that repairs what stopped the
-update.
+When your 0.1 Realm is up to date, `lyracore update` offers 0.2. Moving to 0.2 needs a new import of
+the world. Type `yes` to download 0.2, or pass `--yes` in a script. LyraCore 0.2 then shows what you
+keep and lose before asking whether to move the Realm. If you already downloaded 0.2, `lyracore update`
+asks before opening it again. `--version 0.2.0` follows the same steps and still updates 0.1 first.
+`--check` names 0.2 when it is available and changes nothing. Without a terminal, `lyracore update`
+only names 0.2 and succeeds, so a script that keeps your Realm up to date goes on working.
+
+If the last update of the folder did not finish, the update goes on with the Release that began it,
+and downloads it if it is not installed. `--version` can name a later one of the same line, such as
+one that repairs what stopped the update.
 
 A Release that is not installed is downloaded to `releases/.download/`, beside the installed ones. The
 update compares its SHA-256 with the published one, unpacks it, runs its `bin/lyracore --help`, which
@@ -130,10 +136,10 @@ refuses an unsuitable machine, and syncs it to the disk. Only then does it move 
 on running. If the update dies, the next download deletes what is left. As in the installer,
 `LYRACORE_DOWNLOAD_URL` replaces the folder on GitHub that holds the archive and its `.sha256`.
 
-The link `~/.local/bin/lyracore` moves to the selected Release if it leads to an earlier one, or to a
-deleted one, in the same `releases/`. Any other link or file stays as it is. Then the selected Release does the
-rest. With `--check`, a Release that is not installed is named and not downloaded, and the free disk for the
-copy and the start is still checked. The download needs space too.
+For an update within the line, the link `~/.local/bin/lyracore` moves to the selected Release if it
+leads to an earlier or deleted Release in the same `releases/` directory. With `--check`, the update
+names the Release and checks free disk for the copy and the start. The download needs space too.
+When 0.1 opens 0.2, `lyracore start` still uses 0.1 until 0.2 moves the Realm.
 
 ##### Move the Realm
 
@@ -332,7 +338,7 @@ lyracore packages check
 lyracore packages list
 lyracore packages new NAME [--from RUNG]
 lyracore production status --server URI --gateway-log PATH --realm-core DB DATABASE ...
-lyracore update [--check] [--version VERSION] [--prerelease] [--reset-mirror]
+lyracore update [--check] [--version VERSION] [--prerelease] [--yes] [--reset-mirror]
 ```
 <!-- command-reference:end -->
 

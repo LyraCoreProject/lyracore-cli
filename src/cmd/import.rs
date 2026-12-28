@@ -44,6 +44,11 @@ pub struct VmapOptions {
 pub trait Prompt {
     /// Ask `question` and return the answer, trimmed. `Err` means there is no terminal to ask on.
     fn ask(&self, question: &str) -> Result<String>;
+
+    /// Whether there is somebody to ask.
+    fn can_ask(&self) -> bool {
+        true
+    }
 }
 
 /// The real prompt: reads the controlling terminal, not stdin, with a remedy tailored to the
@@ -101,6 +106,12 @@ impl TtyPrompt {
         }
     }
 
+    pub const fn update_download() -> Self {
+        Self {
+            no_terminal_remedy: "pass --yes to confirm in advance",
+        }
+    }
+
     fn unavailable(&self) -> Error {
         Error::Usage(format!(
             "no terminal to ask on. Re-run attached to a terminal, or {}.",
@@ -110,6 +121,10 @@ impl TtyPrompt {
 }
 
 impl Prompt for TtyPrompt {
+    fn can_ask(&self) -> bool {
+        std::fs::File::open("/dev/tty").is_ok()
+    }
+
     fn ask(&self, question: &str) -> Result<String> {
         let tty = std::fs::File::open("/dev/tty").map_err(|_| self.unavailable())?;
         eprint!("{question}");

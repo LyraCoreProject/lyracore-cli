@@ -136,6 +136,8 @@ pub enum Command {
         prerelease: bool,
         /// Print the steps of a project folder update and change nothing.
         check: bool,
+        /// Confirm the next-line download in advance.
+        yes: bool,
         /// The Release to move a project folder to.
         version: Option<String>,
     },
@@ -393,6 +395,7 @@ impl Command {
                 let mut reset_mirror = false;
                 let mut prerelease = false;
                 let mut check = false;
+                let mut yes = false;
                 let mut version = None;
                 let mut flags = flags.iter();
                 while let Some(flag) = flags.next() {
@@ -400,16 +403,17 @@ impl Command {
                         "--reset-mirror" if !reset_mirror => reset_mirror = true,
                         "--prerelease" if !prerelease => prerelease = true,
                         "--check" if !check => check = true,
+                        "--yes" if !yes => yes = true,
                         "--version" if version.is_none() => {
                             let value = flags.next().ok_or_else(|| {
                                 Error::Usage("`update --version` needs a Release version, such as 0.1.1".into())
                             })?;
                             version = Some(value.strip_prefix('v').unwrap_or(value).to_string());
                         }
-                        other => return Err(Error::Usage(format!("`update` accepts --prerelease, --check and --version VERSION in a project folder, and --prerelease and --reset-mirror in a Source Checkout (got '{other}')"))),
+                        other => return Err(Error::Usage(format!("`update` accepts --prerelease, --check, --yes and --version VERSION in a project folder, and --prerelease and --reset-mirror in a Source Checkout (got '{other}')"))),
                     }
                 }
-                Ok(Command::Update { reset_mirror, prerelease, check, version })
+                Ok(Command::Update { reset_mirror, prerelease, check, yes, version })
             }
 
             [other, ..] => Err(Error::Usage(format!("unknown command '{other}'"))),
@@ -2560,13 +2564,14 @@ mod tests {
     // ---- update ----
 
     #[test]
-    fn update_defaults_to_stable_and_accepts_both_flags() {
+    fn update_defaults_to_stable_and_accepts_its_options() {
         assert_eq!(
             parse("update").unwrap(),
             Command::Update {
                 reset_mirror: false,
                 prerelease: false,
                 check: false,
+                yes: false,
                 version: None,
             }
         );
@@ -2576,6 +2581,7 @@ mod tests {
                 reset_mirror: true,
                 prerelease: true,
                 check: false,
+                yes: false,
                 version: None,
             }
         );
@@ -2585,21 +2591,24 @@ mod tests {
                 reset_mirror: false,
                 prerelease: false,
                 check: true,
+                yes: false,
                 version: None,
             }
         );
         assert_eq!(
-            parse("update --version v0.1.2 --check").unwrap(),
+            parse("update --yes --version v0.1.2 --check").unwrap(),
             Command::Update {
                 reset_mirror: false,
                 prerelease: false,
                 check: true,
+                yes: true,
                 version: Some("0.1.2".into()),
             }
         );
         assert!(parse("update --version").is_err());
         assert!(parse("update --version 0.1.1 --version 0.1.2").is_err());
         assert!(parse("update --check --check").is_err());
+        assert!(parse("update --yes --yes").is_err());
         assert!(parse("update origin").is_err());
     }
 
