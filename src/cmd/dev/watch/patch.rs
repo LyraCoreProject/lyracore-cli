@@ -142,7 +142,8 @@ impl Base {
         text.push('\n');
         text.push_str(
             &include_str!("dispatch.rs.in")
-                .replace("__SLOTS__", &next.next_multiple_of(CRATE_SLOTS).to_string()),
+                .replace("__SLOTS__", &next.next_multiple_of(CRATE_SLOTS).to_string())
+                .replace("__CALLS__", &redirect::calls()),
         );
         fs::write(lib, text)?;
         println!("Prepared {count} of {total} function bodies for development reload.");

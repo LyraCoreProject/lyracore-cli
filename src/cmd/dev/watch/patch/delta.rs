@@ -304,6 +304,9 @@ fn refusal(attrs: &[syn::Attribute], sig: &syn::Signature, block: &syn::Block) -
     if word(sig.to_token_stream(), &["impl"]) {
         return Some("an impl Trait in the signature".into());
     }
+    if sig.inputs.len() > redirect::ARGUMENTS {
+        return Some(format!("more than {} arguments", redirect::ARGUMENTS));
+    }
     // A static in the patch would be a second copy of the one the base still uses.
     if word(
         block.to_token_stream(),
@@ -1266,7 +1269,10 @@ mod tests {
 
     #[test]
     fn a_function_the_base_holds_copies_or_state_of_rebuilds() {
+        let many = "_: u8, ".repeat(redirect::ARGUMENTS);
+        let many = format!("pub fn a({many}x: u8) -> u8 {{ x }}\n");
         for (base, part) in [
+            (&*many, "more than 24 arguments"),
             ("pub fn a<T: Copy>(x: T) -> T { x }\n", "a generic function"),
             ("#[inline]\npub fn a(x: u8) -> u8 { x }\n", "the attribute"),
             (

@@ -18,17 +18,37 @@ pub mod __lyra_live {
         PANICKED.swap(false, Ordering::AcqRel)
     }
 
+    /// The replacement of one function. The patch wrote it for the signature of that function.
+    pub struct Rule(*const ());
+
     #[inline(always)]
-    pub fn lookup(slot: usize) -> Option<*const ()> {
+    pub fn lookup(slot: usize) -> Option<Rule> {
         let rule = SLOTS[slot].load(Ordering::Acquire);
-        if rule.is_null() { None } else { Some(rule) }
+        if rule.is_null() { None } else { Some(Rule(rule)) }
     }
 
-    pub struct Call;
+    struct Call;
     impl Drop for Call {
         fn drop(&mut self) {
             // A normal return disarms this guard before leaving the replacement.
             PANICKED.store(true, Ordering::Release);
         }
     }
+
+    macro_rules! calls {
+        ($($name:ident($($arg:ident $kind:ident),*);)*) => {
+            impl Rule {
+                $(#[allow(clippy::too_many_arguments)]
+                pub fn $name<$($kind,)* R>(self, $($arg: $kind),*) -> R {
+                    let rule: unsafe fn($($kind),*) -> R = unsafe { std::mem::transmute(self.0) };
+                    let guard = Call;
+                    let result = unsafe { rule($($arg),*) };
+                    std::mem::forget(guard);
+                    result
+                })*
+            }
+        };
+    }
+    calls! {
+__CALLS__    }
 }

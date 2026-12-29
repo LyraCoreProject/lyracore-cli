@@ -3,6 +3,19 @@ use super::public::Edit;
 use quote::ToTokens;
 use syn::{spanned::Spanned, FnArg, Pat, Signature};
 
+/// A function with more arguments than this has no redirect.
+pub(super) const ARGUMENTS: usize = 24;
+
+/// The lines for the macro in `dispatch.rs.in`, one for each number of arguments.
+pub(super) fn calls() -> String {
+    (0..=ARGUMENTS)
+        .map(|count| {
+            let args: Vec<_> = (0..count).map(|n| format!("a{n} A{n}")).collect();
+            format!("        call{count}({});\n", args.join(", "))
+        })
+        .collect()
+}
+
 pub(super) fn insert(sig: &Signature, block: &syn::Block, slot: u32, edits: &mut Vec<Edit>) {
     let mut args = Vec::new();
     let mut bind = String::new();
@@ -30,18 +43,15 @@ pub(super) fn insert(sig: &Signature, block: &syn::Block, slot: u32, edits: &mut
             }
         }
     }
-    let types = vec!["_"; args.len()].join(",");
-    let args = args.join(",");
     let start = block.brace_token.span.open().byte_range().end;
-    // Rust infers both sides of the function pointer from this signature, including Self.
+    // The compiler reads this text in every function on every whole build, so it is short. Rust
+    // infers the types of the replacement from this signature, including Self.
     let text = format!(
-        "if let Some(__lyra_ptr) = crate::__lyra_live::lookup({slot}) {{\
-            let __lyra_guard = crate::__lyra_live::Call;\
-            let __lyra_fn = unsafe {{ ::std::mem::transmute::<_,unsafe fn({types})->_>(__lyra_ptr) }};\
-            let __lyra_result = unsafe {{ __lyra_fn({args}) }};\
-            ::std::mem::forget(__lyra_guard);\
-            return __lyra_result;\
-        }}{bind}"
+        "if let Some(__lyra_rule) = crate::__lyra_live::lookup({slot}) {{\
+            return __lyra_rule.call{}({});\
+        }}{bind}",
+        args.len(),
+        args.join(",")
     );
     edits.push(Edit {
         start,
