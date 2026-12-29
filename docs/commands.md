@@ -1344,7 +1344,9 @@ Cargo builds a frozen copy of the Module, enabled Package sources and local depe
 The watcher checks for changes every 50 ms, waits 100 ms for edits to settle and discards
 a build if it saw another save. It also watches build support, events.json, the workspace
 manifests, lockfile, toolchain and local Cargo configuration. Restart after changing external
-Cargo settings. Build errors leave the running rules intact. Save again after fixing them.
+Cargo settings. Files directly in the `tests`, `benches` or `examples` folder of a crate are not part
+of the rules, so saving one builds nothing. Build errors leave the running rules intact. Save again
+after fixing them.
 
 The CLI stages immutable libraries under `.lyracore/dev-native-rules`. Keep this directory
 with the development database. The Host opens the last whole install again on restart.

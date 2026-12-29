@@ -583,20 +583,19 @@ impl Reload {
                 roots.insert(directory.to_path_buf());
             }
         }
-        // Cargo resolves every workspace member even when compiling just the Module.
+        // Cargo wants the root file of every target it knows, also of those this build leaves out.
         self.stubs.clear();
-        for package in packages
-            .iter()
-            .filter(|p| p["source"].is_null() && !selected.contains(p["id"].as_str().unwrap_or("")))
-        {
-            if let Some(path) = package["manifest_path"].as_str() {
+        for package in packages.iter().filter(|p| p["source"].is_null()) {
+            let built = selected.contains(package["id"].as_str().unwrap_or(""));
+            if let Some(path) = package["manifest_path"].as_str().filter(|_| !built) {
                 roots.insert(PathBuf::from(path));
             }
             if let Some(targets) = package["targets"].as_array() {
                 self.stubs.extend(
                     targets
                         .iter()
-                        .filter_map(|target| target["src_path"].as_str().map(PathBuf::from)),
+                        .filter_map(|target| target["src_path"].as_str().map(PathBuf::from))
+                        .filter(|path| !built || path.parent().is_some_and(holds_other_targets)),
                 );
             }
         }
@@ -696,6 +695,14 @@ fn hash_file(path: &Path, seen: &mut Seen) -> std::io::Result<blake3::Hash> {
     Ok(hash)
 }
 
+/// Whether each file here is a test, a bench or an example of its own. The rules contain none of them.
+fn holds_other_targets(directory: &Path) -> bool {
+    ["tests", "benches", "examples"]
+        .iter()
+        .any(|name| directory.ends_with(name))
+        && directory.with_file_name("Cargo.toml").is_file()
+}
+
 fn snapshot_with(project_root: &Path, roots: &[PathBuf], seen: &mut Seen) -> Result<Snapshot> {
     fn excluded(path: &Path) -> bool {
         path.components().any(|component| {
@@ -781,6 +788,9 @@ fn snapshot_with(project_root: &Path, roots: &[PathBuf], seen: &mut Seen) -> Res
                 }
             }
             paths.sort();
+            if holds_other_targets(path) {
+                paths.retain(|entry| entry.is_dir());
+            }
             for entry in paths {
                 let name = entry.file_name().unwrap_or_default().to_string_lossy();
                 if !name.starts_with('.') && !excluded(Path::new(name.as_ref())) {
@@ -1710,6 +1720,33 @@ mod tests {
             observed,
             snapshot(&fixture.project().root, &reload.roots).unwrap()
         );
+    }
+
+    #[test]
+    fn a_saved_test_builds_nothing_and_a_fixture_of_the_rules_does() {
+        let fixture = Fixture::new();
+        let module = fixture.project().module_sources().join("../");
+        let module = module.canonicalize().unwrap();
+        fs::create_dir_all(module.join("tests/fixtures")).unwrap();
+        fs::create_dir_all(module.join("src/tests")).unwrap();
+        let mut metadata = module_metadata(fixture.project());
+        metadata["packages"][0]["targets"] = serde_json::json!([
+            {"src_path": module.join("src/lib.rs")}, {"src_path": module.join("tests/one.rs")}
+        ]);
+        let stack = fixture
+            .stack
+            .clone()
+            .with_stdout("cargo metadata", &metadata.to_string());
+        let mut reload = Reload::new(fixture.project(), &stack.runner()).unwrap();
+        assert_eq!(reload.stubs, [module.join("tests/one.rs")]);
+        let mut changes = |file: &str| {
+            let before = reload.snapshot(fixture.project()).unwrap();
+            fs::write(module.join(file), "fn f() {}").unwrap();
+            reload.snapshot(fixture.project()).unwrap() != before
+        };
+        assert!(!changes("tests/one.rs"));
+        assert!(changes("tests/fixtures/one.rs"));
+        assert!(changes("src/tests/one.rs"));
     }
 
     #[test]
