@@ -29,9 +29,10 @@ pub(super) fn named(name: &str, project: &ProjectLayout) -> Vec<String> {
     ]
 }
 
-/// Where a whole build writes what the compiler recorded about the rules.
+/// Where a whole build writes what the compiler recorded about the rules. The compiler reads only a
+/// file whose name starts with `lib`.
 pub(super) fn metadata(project: &ProjectLayout) -> PathBuf {
-    built(project).join("lyracore-rules.rmeta")
+    built(project).join("liblyracore-rules.rmeta")
 }
 
 /// An empty library with the name of the base. The base itself has over a million symbols, and the
