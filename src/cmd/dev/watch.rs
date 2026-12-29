@@ -204,10 +204,14 @@ fn build_command(project: &ProjectLayout, name: Option<&str>) -> CommandSpec {
         .arg("-Cstrip=symbols")
         .env("CARGO_TARGET_DIR", target_dir(project).to_string_lossy());
     let Some(name) = name else { return command };
-    let command = command.arg("-Cprefer-dynamic=no").arg(format!(
-        "--emit=metadata={}",
-        link::metadata(project).display()
-    ));
+    let command = command
+        .env("RUSTC_BOOTSTRAP", "lyracore_module")
+        .arg(link::OWN_COPIES)
+        .arg("-Cprefer-dynamic=no")
+        .arg(format!(
+            "--emit=metadata={}",
+            link::metadata(project).display()
+        ));
     link::named(name, project)
         .into_iter()
         .fold(command, CommandSpec::arg)

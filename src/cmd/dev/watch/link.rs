@@ -5,6 +5,10 @@
 //! process and binds the patch to it, so nothing of the base exists twice.
 use super::*;
 
+/// Each build makes its own copies of generic functions. With one list of all copies in the base,
+/// about a million, the compiler reads that list for every patch.
+pub(super) const OWN_COPIES: &str = "-Zshare-generics=no";
+
 /// The last whole build, as the compiler and the linker need it.
 pub(super) struct Rules {
     externs: Vec<String>,
@@ -125,6 +129,8 @@ impl Rules {
             .arg("--cfg=feature=\"debug_reducers\"")
             .arg(format!("-Cmetadata={stamp}"))
             .arg("-Ccodegen-units=1")
+            .arg(OWN_COPIES)
+            .env("RUSTC_BOOTSTRAP", "lyracore_patch")
             .arg(format!(
                 "-Ldependency={}",
                 built(project).join("deps").display()
