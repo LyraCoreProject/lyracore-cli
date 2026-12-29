@@ -174,14 +174,16 @@ fn library(project: &ProjectLayout) -> PathBuf {
     ))
 }
 
-fn build_command(project: &ProjectLayout, fast: bool) -> CommandSpec {
-    preflight::module_command(project, "cargo")
+/// `name` is what the loader calls the library, None for rules that take no patches. A patch
+/// finds its base by that name, and the Host keeps older builds loaded, so each build needs its own.
+fn build_command(project: &ProjectLayout, name: Option<&str>) -> CommandSpec {
+    let command = preflight::module_command(project, "cargo")
         .cwd(source::root(project))
         .arg("rustc")
         .arg("--locked")
         .arg("--lib")
-        .arg(if fast {
-            "--crate-type=rlib,cdylib"
+        .arg(if name.is_some() {
+            "--crate-type=dylib,rlib"
         } else {
             "--crate-type=cdylib"
         })
@@ -191,12 +193,14 @@ fn build_command(project: &ProjectLayout, fast: bool) -> CommandSpec {
         .arg("dev-reload")
         .arg(ProjectLayout::DEPLOY_FEATURES)
         .arg("--")
-        .arg(if fast {
-            "-Cstrip=none"
-        } else {
-            "-Cstrip=symbols"
-        })
-        .env("CARGO_TARGET_DIR", target_dir(project).to_string_lossy())
+        .arg("-Cstrip=symbols")
+        .env("CARGO_TARGET_DIR", target_dir(project).to_string_lossy());
+    match name {
+        Some(name) => command
+            .arg("-Cprefer-dynamic=no")
+            .arg(format!("-Clink-arg=-Wl,-Bsymbolic,-soname,{name}")),
+        None => command,
+    }
 }
 
 /// Runs the repairs `dev up` runs, which seed a new table and arm its schedule.
@@ -239,7 +243,15 @@ impl Reload {
     ) -> Result<Candidate> {
         let source = source::digest(project, before);
         let fast = self.fast && self.can_patch();
-        let command = build_command(project, fast);
+        let name = format!(
+            "lyracore-rules-{}-{}.so",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros()
+        );
+        let command = build_command(project, fast.then_some(&*name));
         let mut metadata = serde_json::json!({
             "rustc": self.compiler, "target":self.platform, "sysroot": self.sysroot.trim(),
             "args":command.args(), "source":source,
@@ -247,7 +259,7 @@ impl Reload {
         });
         if fast {
             if let (Some(base), Some(host)) = (&self.base, &self.host) {
-                match base.build(project, before, host, runner)? {
+                match base.build(project, before, runner)? {
                     patch::Edit::Clear => {
                         return Ok(Candidate {
                             kind: "clear",
@@ -283,7 +295,7 @@ impl Reload {
         if result.is_err() && base.is_some() {
             println!("Checking the original source without development dispatch.");
             source::freeze(project, before, &self.stubs)?;
-            let plain = build_command(project, false);
+            let plain = build_command(project, None);
             metadata["args"] = serde_json::json!(plain.args());
             result = runner.run_streaming(&plain);
             base = None;
@@ -291,6 +303,10 @@ impl Reload {
         result
             .map_err(|error| Error::Process(format!("Build failed. No rules changed.\n{error}")))?;
         let artifact = install::stage(project, &library(project), &self.platform, &metadata)?;
+        if let Some(base) = &mut base {
+            let library = install::staged(project, &artifact);
+            base.rules = Some(link::Rules::read(project, library, &self.crates)?);
+        }
         Ok(Candidate {
             kind: "whole",
             source,
@@ -366,7 +382,7 @@ impl Reload {
                 Ok(receipt) => receipt,
                 Err(error) if kind!="whole" && client.status().is_ok_and(|status|status==*host) => {
                     eprintln!("Patch refused, rebuilding whole rules. {error}");
-                    self.fast=false;
+                    self.base = None;
                     return Ok(false);
                 }
                 Err(error) => return Err(Error::Process(format!(
@@ -804,7 +820,7 @@ mod tests {
             if url.contains("?request_id=") {
                 return Ok(self.last.borrow().clone());
             }
-            Ok(serde_json::json!({"session":self.session.get().to_string(),"shard":"shard","protocol":1,"kinds":["whole","replace","clear"],"patch_abi":2,"load_address":4096,
+            Ok(serde_json::json!({"session":self.session.get().to_string(),"shard":"shard","protocol":1,"kinds":["whole","replace","clear"],"patch_abi":2,
                 "generation": self.generation.get(),"patch_revision":self.revision.get(),"program":"rules"}).to_string())
         }
 
@@ -838,7 +854,6 @@ mod tests {
             receipt["patch_revision"] = self.revision.get().into();
             receipt["generation"] = self.generation.get().into();
             receipt["pause_us"] = 5.into();
-            receipt["load_address"] = 4096.into();
             receipt["columns_changed"] = self.columns.replace(false).into();
             receipt["program"] = "rules".into();
             self.last.replace(receipt.to_string());
@@ -937,7 +952,8 @@ mod tests {
 
         fn artifact(&self, bytes: &[u8]) -> Result<()> {
             let path = library(self.project());
-            fs::create_dir_all(path.parent().unwrap())?;
+            fs::create_dir_all(path.parent().unwrap().join("deps"))?;
+            fs::write(path.with_extension("rlib"), link::tests::archive(b""))?;
             fs::write(path, bytes)?;
             Ok(())
         }
@@ -950,10 +966,9 @@ mod tests {
 
     impl<F: Fn() -> Result<()>> ProcessRunner for Compiler<'_, F> {
         fn run_and_wait(&self, command: &CommandSpec) -> Result<String> {
-            if command.program() == "rustc"
-                && command.args().iter().any(|a| a == "--crate-type=cdylib")
-            {
-                fs::write(command.args().last().unwrap(), b"patch")?;
+            if command.program() == "cc" {
+                let output = command.args().iter().skip_while(|arg| *arg != "-o").nth(1);
+                fs::write(output.unwrap(), b"patch")?;
             }
             self.stack.runner().run_and_wait(command)
         }
@@ -1101,7 +1116,7 @@ mod tests {
     #[test]
     fn development_commands_build_a_native_library_from_a_copy() {
         let fixture = Fixture::new();
-        let build = build_command(fixture.project(), false);
+        let build = build_command(fixture.project(), None);
         assert_eq!(
             build.cwd_value(),
             Some(source::root(fixture.project()).as_path())
@@ -1438,6 +1453,36 @@ mod tests {
         assert!(save("fn hit()->u32 {2}").unwrap());
         assert_eq!(fixture.http.generation.get(), 1);
         assert_eq!(fixture.http.revision.get(), 0);
+    }
+
+    #[test]
+    fn a_refused_patch_builds_whole_and_the_next_edit_patches_again() {
+        let mut fixture = Fixture::new();
+        fixture.start();
+        let file = fixture.project().module_sources().join("lib.rs");
+        let compiler = fixture.compiler(|| fixture.artifact(b"whole"));
+        let mut reload = Reload::new(fixture.project(), &compiler).unwrap();
+        reload.fast = true;
+        reload.compiler = "release: 1.97.1".into();
+        let mut update = || {
+            reload.update(
+                fixture.project(),
+                &compiler,
+                &fixture.stack.inspector(),
+                &fixture.http,
+            )
+        };
+        fs::write(&file, "fn hit()->u32 {1}").unwrap();
+        assert!(update().unwrap());
+        fs::write(&file, "fn hit()->u32 {2}").unwrap();
+        fixture.http.refuse.set(true);
+        assert!(!update().unwrap());
+        assert!(update().unwrap());
+        assert_eq!(fixture.http.generation.get(), 1);
+        fs::write(&file, "fn hit()->u32 {3}").unwrap();
+        assert!(update().unwrap());
+        assert_eq!(fixture.http.generation.get(), 1);
+        assert_eq!(fixture.http.revision.get(), 1);
     }
 
     #[test]

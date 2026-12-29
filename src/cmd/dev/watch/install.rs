@@ -4,6 +4,12 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::io::Write;
 
+/// The library of an artifact.
+pub(super) fn staged(project: &ProjectLayout, digest: &str) -> PathBuf {
+    let library = Path::new("rules").with_extension(std::env::consts::DLL_EXTENSION);
+    rules_dir(project).join(digest).join(library)
+}
+
 pub(super) fn stage(
     project: &ProjectLayout,
     path: &Path,
@@ -66,7 +72,6 @@ pub(super) struct Host {
     pub(super) program: String,
     #[serde(default)]
     patch_abi: u32,
-    pub(super) load_address: Option<usize>,
 }
 
 impl Host {
@@ -90,7 +95,6 @@ struct Receipt {
     artifact: String,
     columns_changed: bool,
     pause_us: u64,
-    load_address: Option<usize>,
 }
 
 pub(super) struct Client<'a> {
@@ -227,9 +231,6 @@ impl<'a> Client<'a> {
         host.generation = reply.generation;
         host.patch_revision = reply.patch_revision;
         host.program = reply.program;
-        if kind == "whole" {
-            host.load_address = reply.load_address;
-        }
         Ok((reply.columns_changed, reply.pause_us))
     }
 }

@@ -1,6 +1,5 @@
 //! Source of the small crate that depends on the running Module.
 use super::*;
-use sha2::{Digest, Sha256};
 
 pub(super) enum Plan {
     Whole(String),
@@ -21,16 +20,16 @@ pub(super) struct Patch {
 }
 
 impl Patch {
-    pub(super) fn write(&self, dir: &Path, program: &str) -> Result<PathBuf> {
-        let base: [u8; 32] = Sha256::digest(program.as_bytes()).into();
-        let mut text = format!(
+    pub(super) fn write(&self, dir: &Path) -> Result<PathBuf> {
+        let mut text = String::from(
             r#"#![deny(non_snake_case, unreachable_patterns, bindings_with_variant_name)]
 #![allow(unused_imports, dead_code, non_upper_case_globals, non_camel_case_types)]
 #[macro_use]
 extern crate lyracore_module;
 #[unsafe(no_mangle)]
-pub static lyracore_base_v1: [u8;32] = {base:?};
-"#
+pub static lyracore_base_v1: lyracore_module::__lyra_live::Dispatch =
+    lyracore_module::__lyra_live::lyracore_dispatch_v2;
+"#,
         );
         let mut lookup = String::new();
         // Slots for one file are consecutive. The writer consults only that file for each slot.

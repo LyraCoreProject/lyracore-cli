@@ -1,7 +1,8 @@
-pub(crate) mod __lyra_live {
+pub mod __lyra_live {
     use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-    type Lookup = unsafe extern "C" fn(u32) -> *const ();
+    pub type Lookup = unsafe extern "C" fn(u32) -> *const ();
+    pub type Dispatch = unsafe extern "C" fn(bool, Option<Lookup>) -> bool;
     static SLOTS: [AtomicPtr<()>; __SLOTS__] = [const { AtomicPtr::new(std::ptr::null_mut()) }; __SLOTS__];
     static PANICKED: AtomicBool = AtomicBool::new(false);
 

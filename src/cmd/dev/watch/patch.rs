@@ -23,6 +23,8 @@ struct Source {
 
 pub(super) struct Base {
     snapshot: Snapshot,
+    /// None until the build is staged.
+    pub(super) rules: Option<super::link::Rules>,
     tree: Tree,
     sources: HashMap<PathBuf, Source>,
 }
@@ -89,6 +91,7 @@ impl Base {
         println!("Prepared {count} of {total} function bodies for development reload.");
         Ok(Self {
             snapshot: snapshot.clone(),
+            rules: None,
             sources,
             tree,
         })
@@ -186,7 +189,6 @@ impl Base {
         &self,
         project: &ProjectLayout,
         snapshot: &Snapshot,
-        host: &Host,
         runner: &dyn ProcessRunner,
     ) -> Result<Edit> {
         match self.changes(project, snapshot)? {
@@ -199,11 +201,12 @@ impl Base {
                 println!("Building {} changed function(s)...", patch.functions);
                 let dir = project.state_dir.join("dev-native-patch");
                 crate::project::create_private_dir(&dir)?;
-                let input = patch.write(&dir, &host.program)?;
+                let input = patch.write(&dir)?;
                 let output = dir
                     .join("patch")
                     .with_extension(std::env::consts::DLL_EXTENSION);
-                match super::link::compile(project, runner, &input, &output, host.load_address) {
+                let rules = self.rules.as_ref().expect("a staged build");
+                match rules.patch(project, runner, &input, &output) {
                     Ok(()) => Ok(Edit::Replace(output)),
                     Err(error) if mistake(&error.to_string()) => Err(error),
                     Err(error) => Ok(Edit::Whole(format!("the patch could not compile: {error}"))),
@@ -357,7 +360,7 @@ fn free(_:u32) -> u32 { 3 }
         assert!(!text.contains("2 =>"));
         assert!(text.contains("fn twice"));
         assert!(text.contains("::lyracore_module::fight"));
-        let file = patch.write(&project.state_dir, "base").unwrap();
+        let file = patch.write(&project.state_dir).unwrap();
         let entry = fs::read_to_string(file).unwrap();
         syn::parse_file(&entry).unwrap();
         assert!(entry.contains("0..=2 => changed_0::__lyra_lookup(slot)"));
