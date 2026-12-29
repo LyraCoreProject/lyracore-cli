@@ -1383,7 +1383,7 @@ A syntax or type error leaves the previous code serving. A reducer error or a pa
 through a replacement rolls back the call. The patch stays installed until you edit or revert
 it. A patch never runs the repair reducer. Restarting the Host restores the last whole build.
 Restarting the watcher installs the current sources. To bound retained libraries the Host
-accepts 256 replacements per session. After that watch builds whole until the Host restarts.
+accepts 4096 replacements per session. After that watch builds whole until the Host restarts.
 
 The watcher opens private items, fields and inherent methods in the frozen copy so the patch
 crate can use them. This can hide a privacy error or change which method or field wins over a

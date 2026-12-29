@@ -2,7 +2,6 @@ use super::*;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::io::Write;
 
 pub(super) fn stage(
     project: &ProjectLayout,
@@ -27,20 +26,14 @@ pub(super) fn stage(
         .path()
         .join("rules")
         .with_extension(std::env::consts::DLL_EXTENSION);
-    let mut library = File::create(&target)?;
+    // A filesystem that can share blocks between files does so here.
+    fs::copy(path, &target)?;
+    let library = File::open(&target)?;
     let mut hash = Sha256::new();
-    let mut input = std::io::BufReader::new(File::open(path)?);
-    use std::io::BufRead;
-    loop {
-        let bytes = input.fill_buf()?;
-        if bytes.is_empty() {
-            break;
-        }
-        hash.update(bytes);
-        library.write_all(bytes)?;
-        let count = bytes.len();
-        input.consume(count);
-    }
+    std::io::copy(
+        &mut std::io::BufReader::with_capacity(1 << 20, &library),
+        &mut hash,
+    )?;
     let mut permissions = library.metadata()?.permissions();
     permissions.set_readonly(true);
     library.set_permissions(permissions)?;
