@@ -300,7 +300,8 @@ impl Reload {
         source::freeze(project, before, &self.stubs)?;
         let mut base = if fast {
             fs::write(linker_script(project), NO_METADATA)?;
-            Some(patch::Base::prepare(project, before, &self.crates)?)
+            let last = self.base.take();
+            Some(patch::Base::prepare(project, before, &self.crates, last)?)
         } else {
             None
         };

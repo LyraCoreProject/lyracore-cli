@@ -23,7 +23,17 @@ const CRATE_SLOTS: u32 = 1 << 16;
 
 struct Source {
     text: String,
+    summary: Summary,
     slots: HashMap<usize, u32>,
+    opened: Option<Opened>,
+}
+
+/// The development copy of one file, with what else than its own text decides it.
+struct Opened {
+    text: String,
+    first: u32,
+    gated: bool,
+    functions: usize,
 }
 
 pub(super) struct Base {
@@ -31,19 +41,24 @@ pub(super) struct Base {
     /// None until the build is staged.
     pub(super) rules: Option<super::link::Rules>,
     tree: Tree,
+    crates: Vec<String>,
     sources: HashMap<PathBuf, Source>,
 }
 
 impl Base {
+    /// A file that did not change since the `last` build keeps its development copy.
     pub(super) fn prepare(
         project: &ProjectLayout,
         snapshot: &Snapshot,
         crates: &[String],
+        last: Option<Self>,
     ) -> Result<Self> {
         let root = source::root(project);
         let copy = |path: &Path| root.join(path.strip_prefix(&project.root).unwrap());
         let mut sources = HashMap::new();
-        let mut summaries = HashMap::new();
+        let (mut known, known_macros, known_crates) = last.map_or_else(Default::default, |last| {
+            (last.sources, last.tree.macros, last.crates)
+        });
         let packages = package_roots(project, snapshot);
         for path in snapshot.keys().filter(|path| {
             (path.starts_with(project.module_sources())
@@ -54,29 +69,36 @@ impl Base {
                 && path.is_file()
         }) {
             let text = fs::read_to_string(copy(path))?;
-            summaries.insert(path.clone(), Summary::of(&text));
-            sources.insert(
-                path.clone(),
-                Source {
-                    text,
-                    slots: HashMap::new(),
-                },
-            );
+            let source = known.remove(path).filter(|source| source.text == text);
+            let source = source.unwrap_or_else(|| Source {
+                summary: Summary::of(&text),
+                text,
+                slots: HashMap::new(),
+                opened: None,
+            });
+            sources.insert(path.clone(), source);
         }
         let features = enabled(
             &fs::read_to_string(copy(&project.module_manifest()))?,
             ProjectLayout::DEPLOY_FEATURES.trim_start_matches("--features="),
         );
         let lib = project.module_sources().join("lib.rs");
+        let mut top = sources.get(&lib).map(|source| Summary::of(&source.text));
         // The build script writes these declarations, so they are in no source file.
-        if let Some(summary) = summaries.get_mut(&lib) {
-            summary.mods.extend(
+        if let Some(top) = &mut top {
+            top.mods.extend(
                 packages
                     .iter()
                     .map(|(name, root)| Decl::at(name.clone(), root)),
             );
         }
-        let tree = Tree::read(&lib, &features, &mut |path| summaries.get(path));
+        let tree = Tree::read(&lib, &features, &mut |path| {
+            if path == lib {
+                return top.as_ref();
+            }
+            sources.get(path).map(|source| &source.summary)
+        });
+        let same = known_macros == tree.macros && known_crates == crates;
         let mut next = 0u32;
         let mut count = 0;
         let mut total = 0;
@@ -88,17 +110,32 @@ impl Base {
                 continue;
             }
             let source = sources.get_mut(path).unwrap();
-            let Ok(file) = syn::parse_file(&source.text) else {
-                continue;
+            let first = next;
+            let opened = match source.opened.take() {
+                Some(known) if same && known.first == first && known.gated == unit.gated => known,
+                _ => {
+                    let Ok(file) = syn::parse_file(&source.text) else {
+                        continue;
+                    };
+                    let (mut edits, mut end, mut functions) = (Vec::new(), first, 0);
+                    source.slots = if unit.gated {
+                        HashMap::new()
+                    } else {
+                        delta::instrument(&file, &mut edits, &mut end, &mut functions)
+                    };
+                    Opened {
+                        text: public::public(&source.text, &tree.macros, crates, &file, edits),
+                        first,
+                        gated: unit.gated,
+                        functions,
+                    }
+                }
             };
-            let mut edits = Vec::new();
-            if !unit.gated {
-                source.slots = delta::instrument(&file, &mut edits, &mut next, &mut total);
-                count += source.slots.len();
-                next = next.next_multiple_of(FILE_SLOTS);
-            }
-            let opened = public::public(&source.text, &tree.macros, crates, &file, edits);
-            fs::write(copy(path), opened)?;
+            fs::write(copy(path), &opened.text)?;
+            count += source.slots.len();
+            total += opened.functions;
+            next = (first + source.slots.len() as u32).next_multiple_of(FILE_SLOTS);
+            source.opened = Some(opened);
         }
         let lib = root.join("module/src/lib.rs");
         let mut text = fs::read_to_string(&lib)?;
@@ -112,6 +149,7 @@ impl Base {
         Ok(Self {
             snapshot: snapshot.clone(),
             rules: None,
+            crates: crates.to_vec(),
             sources,
             tree,
         })
@@ -371,9 +409,13 @@ mod tests {
     }
 
     fn prepare(project: &ProjectLayout) -> Base {
+        prepare_after(project, None)
+    }
+
+    fn prepare_after(project: &ProjectLayout, last: Option<Base>) -> Base {
         let before = snapshot(&project.root, &source_roots(project)).unwrap();
         source::freeze(project, &before, &[]).unwrap();
-        Base::prepare(project, &before, &[]).unwrap()
+        Base::prepare(project, &before, &[], last).unwrap()
     }
 
     #[test]
@@ -391,6 +433,47 @@ mod tests {
         fs::write(sources.join("early.rs"), "fn a() {}\nfn new() {}").unwrap();
         assert!(frozen("early.rs").contains("lookup(1)"));
         assert_eq!((frozen("lib.rs"), frozen("late.rs")), before);
+    }
+
+    #[test]
+    fn a_build_after_another_prepares_the_same_source_as_a_first_one() {
+        let (_dir, project) = fixture();
+        let sources = project.module_sources();
+        fs::write(
+            sources.join("late.rs"),
+            "pub(crate) use own;\npub fn b() {}",
+        )
+        .unwrap();
+        let mut last = None;
+        let many = "fn a() {}\n".repeat(FILE_SLOTS as usize + 1);
+        let with_macro = format!("macro_rules! own {{ () => {{}}; }}\n{many}");
+        // Each step changes one thing that the copy of `late.rs` depends on, and never its text.
+        for (cfg, early) in [
+            ("", "fn a() {}"),
+            ("", &*many),
+            ("", &*with_macro),
+            ("#[cfg(windows)]", &*with_macro),
+        ] {
+            fs::write(
+                sources.join("lib.rs"),
+                format!("mod early;\n{cfg}\nmod late;"),
+            )
+            .unwrap();
+            fs::write(sources.join("early.rs"), early).unwrap();
+            let seen = |last| {
+                let base = prepare_after(&project, last);
+                let copies = ["lib.rs", "early.rs", "late.rs"].map(|name| {
+                    let copy = source::root(&project).join("module/src").join(name);
+                    let slots = &base.sources[&sources.join(name)].slots;
+                    (fs::read_to_string(copy).unwrap(), slots.clone())
+                });
+                (base, copies)
+            };
+            let (base, after_another) = seen(last.take());
+            let (_, first) = seen(None);
+            assert_eq!(after_another, first);
+            last = Some(base);
+        }
     }
 
     #[test]
