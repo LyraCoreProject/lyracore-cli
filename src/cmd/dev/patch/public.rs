@@ -215,7 +215,10 @@ impl Public<'_> {
             let open = at > 0
                 && matches!(&tokens[at - 1], proc_macro2::TokenTree::Ident(before) if before == "pub");
             let scoped = at > 0 && matches!(&tokens[at - 1], proc_macro2::TokenTree::Group(_));
-            if ident == "static" && !open && !scoped {
+            // The lifetime `'static` is a quote and then the same word.
+            let lifetime = at > 0
+                && matches!(&tokens[at - 1], proc_macro2::TokenTree::Punct(quote) if quote.as_char() == '\'');
+            if ident == "static" && !open && !scoped && !lifetime {
                 let start = self.offsets.at(ident.span().start());
                 self.edits.push(Edit {
                     start,
@@ -388,8 +391,8 @@ mod tests {
 
     #[test]
     fn items_a_macro_writes_open_where_the_macro_names_their_reach() {
-        let source = "macro_rules! owned {\n    ($name:ident) => { pub(crate) fn $name() {} };\n}\nwrap! { pub(crate) use a::b; }\nthread_local! {\n    static SEEN: u8 = 0;\n    pub static OPEN: u8 = 0;\n}\n";
-        let expected = "macro_rules! owned {\n    ($name:ident) => { pub fn $name() {} };\n}\nwrap! { pub use a::b; }\nthread_local! {\n    pub static SEEN: u8 = 0;\n    pub static OPEN: u8 = 0;\n}\n";
+        let source = "macro_rules! owned {\n    ($name:ident) => { pub(crate) fn $name() {} };\n}\nwrap! { pub(crate) use a::b; }\nthread_local! {\n    static SEEN: &'static str = \"\";\n    pub static OPEN: u8 = 0;\n}\n";
+        let expected = "macro_rules! owned {\n    ($name:ident) => { pub fn $name() {} };\n}\nwrap! { pub use a::b; }\nthread_local! {\n    pub static SEEN: &'static str = \"\";\n    pub static OPEN: u8 = 0;\n}\n";
         assert_eq!(opened(source), expected);
     }
 }
