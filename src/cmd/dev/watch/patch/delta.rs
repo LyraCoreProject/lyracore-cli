@@ -56,6 +56,32 @@ fn after_colons(tokens: &[TokenTree], at: usize) -> bool {
     at >= 2 && colons(tokens, at - 2)
 }
 
+/// `use a::b::{self, c}` binds the name `b`, which the helper module in its place does not have.
+fn named_self(
+    tokens: &[TokenTree],
+    path_end: usize,
+    name: &str,
+    scope: &Scope,
+    edits: &mut Vec<Edit>,
+) {
+    let Some(TokenTree::Group(group)) = tokens.get(path_end + 3) else {
+        return;
+    };
+    let inner: Vec<TokenTree> = group.stream().into_iter().collect();
+    for (at, token) in inner.iter().enumerate() {
+        let alone = (at == 0 || punct(inner.get(at - 1), ','))
+            && (at + 1 == inner.len() || punct(inner.get(at + 1), ','));
+        if alone && matches!(token, TokenTree::Ident(ident) if ident == "self") {
+            let end = scope.offsets.range(token.span()).1;
+            edits.push(Edit {
+                start: end,
+                end,
+                text: format!(" as {name}"),
+            });
+        }
+    }
+}
+
 /// Collects the edits that make paths and `self` mean the same thing outside their crate and impl.
 fn rewrite(stream: TokenStream, scope: &Scope, edits: &mut Vec<Edit>) -> Result<(), String> {
     let tokens: Vec<TokenTree> = stream.into_iter().collect();
@@ -98,6 +124,8 @@ fn rewrite(stream: TokenStream, scope: &Scope, edits: &mut Vec<Edit>) -> Result<
                             end,
                             text: scope.up(scope.module.len() - matched),
                         });
+                        let name = &scope.module[matched - 1];
+                        named_self(&tokens, last, name, scope, edits);
                         at = last;
                     }
                 } else if ident == "super" && !after_colons(&tokens, at) {
@@ -118,6 +146,9 @@ fn rewrite(stream: TokenStream, scope: &Scope, edits: &mut Vec<Edit>) -> Result<
                         end,
                         text: scope.up(levels),
                     });
+                    if let Some(at) = (scope.module.len() - levels).checked_sub(1) {
+                        named_self(&tokens, last, &scope.module[at], scope, edits);
+                    }
                     at = last;
                 } else if ident == "self" && !after_colons(&tokens, at) {
                     if colons(&tokens, at + 1) {
@@ -1095,6 +1126,16 @@ mod tests {
             ),
             "{first}"
         );
+    }
+
+    #[test]
+    fn an_ancestor_imported_with_self_keeps_its_name() {
+        for path in ["crate::combat", "super"] {
+            let base = format!("use {path}::{{self, time, reach::{{self, Reach}}}};\nfn swing() -> u32 {{\n    combat::cost()\n}}\n");
+            let text = patch(&base, &base.replace("cost()", "cost() + 1"));
+            let import = "use self::__up1::{self as combat, time, reach::{self, Reach}};";
+            assert!(has(&text, import), "{text}");
+        }
     }
 
     #[test]
