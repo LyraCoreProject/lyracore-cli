@@ -26,7 +26,7 @@ pub struct WatchProbe {
     pub text: String,
 }
 
-#[spacetimedb::table(accessor = volatile_watch_probe, name = "volatile_watch_probe", public)]
+#[spacetimedb::table(accessor = watch_live, name = "volatile_watch_live", public)]
 pub struct LiveProbe {
     #[primary_key]
     pub id: u32,
@@ -35,7 +35,7 @@ pub struct LiveProbe {
 #[spacetimedb::reducer]
 pub fn debug_watch_probe(ctx: &spacetimedb::ReducerContext, id: u32) -> Result<(), String> {
     use spacetimedb::Table;
-    ctx.db.volatile_watch_probe().insert(LiveProbe { id });
+    ctx.db.watch_live().insert(LiveProbe { id });
     ctx.db.watch_probe().insert(WatchProbe { id, value: 0, text: String::new() });
     ctx.db.watch_probe().id().update(WatchProbe {
         id, value: gameobject::respawn_window_micros(1),
@@ -48,10 +48,22 @@ pub fn debug_watch_probe(ctx: &spacetimedb::ReducerContext, id: u32) -> Result<(
 REFUSAL = """
 fn check_written(ctx: &spacetimedb::ReducerContext, id: u32) -> Result<(), String> {
     let saved = ctx.db.watch_probe().id().find(id).ok_or("missing saved row")?;
-    ctx.db.volatile_watch_probe().id().find(id).ok_or("missing live row")?;
+    ctx.db.watch_live().id().find(id).ok_or("missing live row")?;
     Err(format!("refusing {}", saved.text))
 }
 """
+
+
+def add_probe(root):
+    with (root / "module/src/lib.rs").open("a") as file:
+        file.write("\nmod watch_fixture;\n")
+    (root / "module/src/watch_fixture.rs").write_text(PROBE)
+    # The start of a Shard refuses a Volatile Table that the rules do not list.
+    tables = root / "module/src/restart_tables.rs"
+    text = tables.read_text()
+    head = "pub const VOLATILE: &[Group] = &["
+    assert text.count(head) == 1
+    tables.write_text(text.replace(head, head + '("The probe of this test.", &["watch_live"]),'))
 
 
 def project(core, host, root):
@@ -65,9 +77,7 @@ def project(core, host, root):
             shutil.copyfile(source, root / name)
     # Isolate the test from the developer's Packages, data and Host build.
     (root / "packages").mkdir()
-    with (root / "module/src/lib.rs").open("a") as file:
-        file.write("\nmod watch_fixture;\n")
-    (root / "module/src/watch_fixture.rs").write_text(PROBE)
+    add_probe(root)
     (root / "native-host").mkdir(exist_ok=True)
     shutil.copyfile(core / "native-host/rust-toolchain.toml", root / "native-host/rust-toolchain.toml")
     (root / "native-host/prepare-host.py").write_text("# The caller supplied this test's prebuilt Host.\n")
@@ -79,7 +89,16 @@ def project(core, host, root):
 @contextmanager
 def watcher(cli, root, whole):
     command = [cli, "dev", "watch"] + (["--whole"] if whole else [])
-    process = subprocess.Popen(command, cwd=root, start_new_session=True)
+    process = subprocess.Popen(command, cwd=root, start_new_session=True, text=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    process.refused = False
+
+    def relay():
+        for line in process.stdout:
+            print(line, end="", flush=True)
+            process.refused |= line.startswith("Waiting for another source change")
+
+    threading.Thread(target=relay, daemon=True).start()
     try:
         yield process
     finally:
@@ -136,6 +155,7 @@ def run(cli, root, whole, count):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             assert process.poll() is None, "dev watch exited"
+            assert not process.refused, "dev watch refused an update"
             if check():
                 return
             time.sleep(interval)
@@ -235,7 +255,7 @@ def run(cli, root, whole, count):
                         else:
                             raise AssertionError("failed call committed")
                         assert status() == state, "a failed call must keep its patch"
-                        for table in ("watch_probe", "volatile_watch_probe"):
+                        for table in ("watch_probe", "watch_live"):
                             sql = f"SELECT id FROM {table} WHERE id = {key}"
                             assert not json.loads(request(host, "sql", sql))[0]["rows"]
                 fixture.write_text(PROBE)
