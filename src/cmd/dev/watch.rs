@@ -174,8 +174,8 @@ fn library(project: &ProjectLayout) -> PathBuf {
     ))
 }
 
-/// A Rust `dylib` carries the compiler's metadata, a quarter of the file. Patches read it from the
-/// `rlib`.
+/// A Rust `dylib` carries the compiler's metadata, a quarter of the file. Patches read it from a
+/// file of its own.
 const NO_METADATA: &str = "SECTIONS { /DISCARD/ : { *(.rustc) } } INSERT AFTER .comment;\n";
 
 fn linker_script(project: &ProjectLayout) -> PathBuf {
@@ -191,7 +191,7 @@ fn build_command(project: &ProjectLayout, name: Option<&str>) -> CommandSpec {
         .arg("--locked")
         .arg("--lib")
         .arg(if name.is_some() {
-            "--crate-type=dylib,rlib"
+            "--crate-type=dylib"
         } else {
             "--crate-type=cdylib"
         })
@@ -203,14 +203,14 @@ fn build_command(project: &ProjectLayout, name: Option<&str>) -> CommandSpec {
         .arg("--")
         .arg("-Cstrip=symbols")
         .env("CARGO_TARGET_DIR", target_dir(project).to_string_lossy());
-    match name {
-        Some(name) => command
-            .arg("-Cprefer-dynamic=no")
-            .arg(format!("-Clink-arg=-Wl,-Bsymbolic,-soname,{name}"))
-            .arg("-Clink-arg=-T")
-            .arg(format!("-Clink-arg={}", linker_script(project).display())),
-        None => command,
-    }
+    let Some(name) = name else { return command };
+    let command = command.arg("-Cprefer-dynamic=no").arg(format!(
+        "--emit=metadata={}",
+        link::metadata(project).display()
+    ));
+    link::named(name, project)
+        .into_iter()
+        .fold(command, CommandSpec::arg)
 }
 
 /// Runs the repairs `dev up` runs, which seed a new table and arm its schedule.
@@ -240,7 +240,7 @@ struct Candidate {
 
 impl Reload {
     fn can_patch(&self) -> bool {
-        self.platform == "x86_64-unknown-linux-gnu"
+        ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"].contains(&self.platform.as_str())
             && self.compiler.lines().any(|line| line == "release: 1.97.1")
             && self.host.as_ref().is_none_or(Host::supports_patches)
     }
@@ -963,7 +963,7 @@ mod tests {
         fn artifact(&self, bytes: &[u8]) -> Result<()> {
             let path = library(self.project());
             fs::create_dir_all(path.parent().unwrap().join("deps"))?;
-            fs::write(path.with_extension("rlib"), link::tests::archive(b""))?;
+            fs::write(link::metadata(self.project()), "")?;
             fs::write(path, bytes)?;
             Ok(())
         }

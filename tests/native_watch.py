@@ -266,6 +266,25 @@ def run(cli, root, whole, count):
                 probe(stream, key + 1, 1000000, "test")
                 probe(stream, key, 1000000, "test")
                 print("stale revision refused, reducer refusal and panic rolled back", flush=True)
+
+                # A new constant builds whole. The rows, the live rows and the connection stay.
+                start = time.monotonic()
+                fixture.write_text(PROBE.replace('" test "', "TEXT") + '\nconst TEXT: &str = "whole";\n')
+                wait(lambda: status() != state, 1800)
+                print(f"save to whole reload {time.monotonic() - start:.3f}s", flush=True)
+                state = (state[0], state[1] + 1, 0)
+                assert status() == state, status()
+                probe(stream, key + 2, 1000000, "whole")
+                for table in ("watch_probe", "watch_live"):
+                    rows = json.loads(request(host, "sql", f"SELECT id FROM {table}"))[0]["rows"]
+                    assert len(rows) == key + 3, (table, rows)
+                start = time.monotonic()
+                path.write_text(base.replace(old, "respawn_secs as u64 * 7"))
+                wait(lambda: status() != state, 600)
+                state = (state[0], state[1], 1)
+                assert status() == state, status()
+                probe(stream, key + 3, 7, "whole")
+                print(f"save to a patch on the new build {time.monotonic() - start:.3f}s", flush=True)
     assert status() == state, "Ctrl+C must leave the Shard running"
 
 

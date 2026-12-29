@@ -4,40 +4,55 @@
 //! patch can name. The patch only names that library as one it needs. The loader finds it in the
 //! process and binds the patch to it, so nothing of the base exists twice.
 use super::*;
-use std::io::{Read, Seek, SeekFrom};
 
 /// The last whole build, as the compiler and the linker need it.
 pub(super) struct Rules {
     externs: Vec<String>,
-    /// An empty library with the name of the base. The base itself has over a million symbols, and
-    /// a linker needs a second or two to read them.
-    stub: PathBuf,
+    /// What the linker reads in place of the running base.
+    base: PathBuf,
 }
 
 fn built(project: &ProjectLayout) -> PathBuf {
     target_dir(project).join("dev-reload")
 }
 
-/// What the compiler recorded about the crate in a Rust library.
-fn metadata(library: &Path) -> Result<Vec<u8>> {
-    let unread = || Error::Process(format!("{} has no metadata", library.display()));
-    let mut file = File::open(library)?;
-    file.seek(SeekFrom::Start(8))?;
-    // Each member of the archive has a header of 60 bytes, and starts at an even byte.
-    let mut header = [0; 60];
-    loop {
-        file.read_exact(&mut header).map_err(|_| unread())?;
-        let size = std::str::from_utf8(&header[48..58])
-            .ok()
-            .and_then(|size| size.trim().parse::<u64>().ok())
-            .ok_or_else(unread)?;
-        if header.starts_with(b"lib.rmeta/") {
-            let mut bytes = Vec::new();
-            file.take(size).read_to_end(&mut bytes)?;
-            return Ok(bytes);
-        }
-        file.seek(SeekFrom::Current((size + (size & 1)) as i64))?;
+/// The arguments that give a whole build the name `name` for the loader.
+pub(super) fn named(name: &str, project: &ProjectLayout) -> Vec<String> {
+    if cfg!(target_os = "macos") {
+        // The loader compares only an absolute name with the libraries it already holds.
+        return vec![format!("-Clink-arg=-Wl,-install_name,/{name}")];
     }
+    vec![
+        format!("-Clink-arg=-Wl,-Bsymbolic,-soname,{name}"),
+        "-Clink-arg=-T".into(),
+        format!("-Clink-arg={}", linker_script(project).display()),
+    ]
+}
+
+/// Where a whole build writes what the compiler recorded about the rules.
+pub(super) fn metadata(project: &ProjectLayout) -> PathBuf {
+    built(project).join("lyracore-rules.rmeta")
+}
+
+/// An empty library with the name of the base. The base itself has over a million symbols, and the
+/// linkers of Linux need up to two seconds to read them. On macOS each symbol belongs to the
+/// library the linker saw it in, so the linker must read the base.
+fn link_input(project: &ProjectLayout, runner: &dyn ProcessRunner, name: &str) -> Result<PathBuf> {
+    if cfg!(target_os = "macos") {
+        return Ok(library(project));
+    }
+    let stub = built(project).join("lyracore-rules-stub.so");
+    runner.run_and_wait(
+        &CommandSpec::new("cc")
+            .arg("-shared")
+            .arg("-nostdlib")
+            .arg(format!("-Wl,-soname,{name}"))
+            .arg("-o")
+            .arg(stub.to_string_lossy())
+            .arg("-xc")
+            .arg("/dev/null"),
+    )?;
+    Ok(stub)
 }
 
 /// The arguments that name the dependencies of the rules. Cargo builds a crate twice when a build
@@ -78,21 +93,11 @@ impl Rules {
         name: &str,
         crates: &[String],
     ) -> Result<Self> {
-        let rules = built(project).join("liblyracore_module.rlib");
-        let mut externs = externs(&metadata(&rules)?, &built(project).join("deps"), crates)?;
+        let rules = metadata(project);
+        let mut externs = externs(&fs::read(&rules)?, &built(project).join("deps"), crates)?;
         externs.push(format!("--extern=lyracore_module={}", rules.display()));
-        let stub = built(project).join("lyracore-rules-stub.so");
-        runner.run_and_wait(
-            &CommandSpec::new("cc")
-                .arg("-shared")
-                .arg("-nostdlib")
-                .arg(format!("-Wl,-soname,{name}"))
-                .arg("-o")
-                .arg(stub.to_string_lossy())
-                .arg("-xc")
-                .arg("/dev/null"),
-        )?;
-        Ok(Self { externs, stub })
+        let base = link_input(project, runner, name)?;
+        Ok(Self { externs, base })
     }
 
     /// Compiles the patch crate at `input` and links it to `output`. An error can be the fault of
@@ -141,39 +146,29 @@ impl Rules {
         runner.run_and_wait(
             &CommandSpec::new("cc")
                 .arg("-shared")
-                .arg("-Wl,--no-as-needed,-z,now")
+                .arg(if cfg!(target_os = "macos") {
+                    "-Wl,-bind_at_load"
+                } else {
+                    "-Wl,--no-as-needed,-z,now"
+                })
                 .arg("-o")
                 .arg(output.to_string_lossy())
                 .arg(object.to_string_lossy())
-                .arg(self.stub.to_string_lossy()),
+                .arg(self.base.to_string_lossy()),
         )?;
         Ok(())
     }
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use super::*;
-
-    /// A Rust library as far as this file reads one.
-    pub(in super::super) fn archive(metadata: &[u8]) -> Vec<u8> {
-        let mut library = b"!<arch>\n".to_vec();
-        for (name, body) in [("/", &b"odd"[..]), ("lib.rmeta/", metadata)] {
-            library.extend(format!("{name:<16}{:<32}{:<10}`\n", "", body.len()).bytes());
-            library.extend(body);
-            library.extend(&b"\n"[..body.len() & 1]);
-        }
-        library
-    }
 
     #[test]
     fn a_patch_gets_the_dependencies_the_rules_were_built_with() {
         let dir = tempfile::tempdir().unwrap();
-        let rules = dir.path().join("librules.rlib");
-        let names =
+        let metadata =
             b"\0\x11-00000000000000aa-build-00000000000000cc-00000000000000dd-00000000000000ee";
-        fs::write(&rules, archive(names)).unwrap();
-        let metadata = metadata(&rules).unwrap();
         for name in [
             "libhash-00000000000000aa.rlib",
             "libhash-00000000000000bb.rlib",
@@ -186,7 +181,7 @@ pub(super) mod tests {
         }
         let path = dir.path().join("libhash-00000000000000aa.rlib");
         assert_eq!(
-            externs(&metadata, dir.path(), &["hash".into(), "two".into()]).unwrap(),
+            externs(metadata, dir.path(), &["hash".into(), "two".into()]).unwrap(),
             [format!("--extern=hash={}", path.display())]
         );
     }
