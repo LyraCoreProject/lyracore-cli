@@ -1833,20 +1833,33 @@ A separate `import vmaps` clears content readiness on each changed Shard. Comple
 
 ## Measuring native rule changes
 
-On Linux x86_64 with Rust 1.97.1 we changed one line of `respawn_window_micros` in
-`gameobject.rs` and waited for the new value on an open subscription. Each time includes
-polling, debounce, compilation, staging, installation and the confirming call. The Module
-used the development profile, no debug info, incremental compilation, optimization level 0
-and stripped symbols. The CLI ran in release mode.
+On Linux x86_64 with Rust 1.97.1 we saved edits in a Core checkout while a subscription and a
+50 ms timer ran on a Realm without a world import. Each time runs from the save until the Host
+reports the new rules. It includes polling, debounce, compilation, staging and installation. The
+rules used the development profile and the CLI ran in release mode. Cargo had six jobs on a
+shared 28-thread machine with load averages between 4.5 and 7.7.
+
+| Edit | Save to active | Writer pause |
+| --- | ---: | ---: |
+| One function body, 20 edits in different systems | 0.57 to 0.79 s | under 1 ms |
+| 21 function bodies in 14 files | 0.92 and 1.13 s | 1.1 ms |
+| Revert of all changed bodies | 0.20 to 0.26 s | under 1 ms |
+| A Package file, builds whole | 65.5 s | 39 ms |
+| A changed signature and its callers, builds whole | 66.7 s | 26 ms |
+| A new column with a default, builds whole | 114.2 s | 49 ms |
+
+Cargo takes 62 s of the first two whole builds. The third ran beside other work and took 110 s in
+Cargo. The timer saved every tick, and the subscription received every row.
+
+An earlier comparison on a shared eight-thread machine with three Cargo jobs chose the linker.
+Both settings are warm whole builds after a one-line edit.
 
 | Codegen units and linker | Save 1 | Save 2 |
 | --- | ---: | ---: |
 | 256, rustc default LLD | 81.53 s | 73.74 s |
 | 1,024, LLD with `--threads=3 -O0` | 84.16 s | 78.95 s |
 
-The development profile uses the first setting. These are two warm edits per setting on a
-shared eight-thread machine with three Cargo jobs. One-minute load averages ranged from
-3.34 to 6.92 at the start of each edit. The comparison measures iteration time only.
+The development profile uses the first setting.
 
 Run the manual loopback check on a machine with the pinned toolchain, CLI and patched Host.
 Use a scratch directory with room for a second source tree and the native Cargo target.
