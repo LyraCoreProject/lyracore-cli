@@ -17,7 +17,7 @@ pub struct Decl {
 pub struct Summary {
     /// The `#![cfg]` attributes of the file.
     cfgs: Vec<Cfg>,
-    mods: Vec<Decl>,
+    pub mods: Vec<Decl>,
     macros: Vec<String>,
 }
 
@@ -149,6 +149,18 @@ fn decls(items: &[syn::Item], macros: &mut Vec<String>) -> Vec<Decl> {
         }
     }
     mods
+}
+
+impl Decl {
+    /// A module whose file is at `path`.
+    pub fn at(name: String, path: &Path) -> Self {
+        Decl {
+            name,
+            path: Some(path.to_string_lossy().into_owned()),
+            cfgs: Vec::new(),
+            inline: None,
+        }
+    }
 }
 
 impl Summary {

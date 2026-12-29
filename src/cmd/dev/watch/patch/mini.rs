@@ -34,8 +34,8 @@ pub static lyracore_base_v1: lyracore_module::__lyra_live::Dispatch =
         let mut lookup = String::new();
         // Slots for one file are consecutive. The writer consults only that file for each slot.
         for (index, change) in self.files.iter().enumerate() {
-            let path = Path::new("src").join(&change.path);
-            let file = dir.join(&path);
+            let path = &change.path;
+            let file = dir.join(path);
             fs::create_dir_all(file.parent().unwrap())?;
             fs::write(file, &change.text)?;
             text += &format!("#[path={path:?}] mod changed_{index};\n");

@@ -39,9 +39,15 @@ pub fn debug_watch_probe(ctx: &spacetimedb::ReducerContext, id: u32) -> Result<(
     ctx.db.watch_probe().insert(WatchProbe { id, value: 0, text: String::new() });
     ctx.db.watch_probe().id().update(WatchProbe {
         id, value: gameobject::respawn_window_micros(1),
-        text: chat::normalized_message(" test ").unwrap(),
+        text: crate::pkg_watch_test::shown(chat::normalized_message(" test ").unwrap()),
     });
     Ok(())
+}
+"""
+
+PACKAGE = """
+pub fn shown(text: String) -> String {
+    text
 }
 """
 
@@ -76,7 +82,9 @@ def project(core, host, root):
         elif source.exists():
             shutil.copyfile(source, root / name)
     # Isolate the test from the developer's Packages, data and Host build.
-    (root / "packages").mkdir()
+    package = root / "packages/watch-test/src"
+    package.mkdir(parents=True)
+    (package / "mod.rs").write_text(PACKAGE)
     add_probe(root)
     (root / "native-host").mkdir(exist_ok=True)
     shutil.copyfile(core / "native-host/rust-toolchain.toml", root / "native-host/rust-toolchain.toml")
@@ -225,6 +233,14 @@ def run(cli, root, whole, count):
                 assert status() == state
                 probe(stream, count + 3, 1000000, "test")
                 print("cumulative replace and clear passed", flush=True)
+                package = root / "packages/watch-test/src/mod.rs"
+                edited = PACKAGE.replace("    text\n", '    format!("package {text}")\n')
+                for number, (text, shown) in enumerate([(edited, "package test"), (PACKAGE, "test")]):
+                    package.write_text(text)
+                    wait(lambda: status() != state, 600)
+                    state = (state[0], state[1], state[2] + 1)
+                    assert status() == state, "a body in a Package must patch"
+                    probe(stream, count + 4 + number, 1000000, shown)
                 info = json.loads(request(host, "native/reload"))
                 stale = {key: info[key] for key in ("protocol", "session", "shard", "generation", "patch_revision")}
                 stale.update(kind="clear", request_id="stale", source="0" * 64, artifact="")
@@ -238,7 +254,7 @@ def run(cli, root, whole, count):
                 assert status() == state
 
                 fixture = root / "module/src/watch_fixture.rs"
-                key = count + 4
+                key = count + 6
                 for edit, error_message in [
                     (PROBE.replace("Ok(())", "check_written(ctx, id)") + REFUSAL, "refusing test"),
                     (PROBE.replace("Ok(())", 'panic!("watch fault")'), "development patch panicked"),

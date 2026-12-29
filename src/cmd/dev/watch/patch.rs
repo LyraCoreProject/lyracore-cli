@@ -8,7 +8,7 @@ mod tree;
 
 use super::*;
 use std::collections::HashSet;
-use tree::{Summary, Tree};
+use tree::{Decl, Summary, Tree};
 
 pub(super) enum Edit {
     Whole(String),
@@ -44,8 +44,12 @@ impl Base {
         let copy = |path: &Path| root.join(path.strip_prefix(&project.root).unwrap());
         let mut sources = HashMap::new();
         let mut summaries = HashMap::new();
+        let packages = package_roots(project, snapshot);
         for path in snapshot.keys().filter(|path| {
-            path.starts_with(project.module_sources())
+            (path.starts_with(project.module_sources())
+                || packages
+                    .iter()
+                    .any(|(_, root)| path.starts_with(root.parent().unwrap())))
                 && path.extension().is_some_and(|s| s == "rs")
                 && path.is_file()
         }) {
@@ -63,11 +67,16 @@ impl Base {
             &fs::read_to_string(copy(&project.module_manifest()))?,
             ProjectLayout::DEPLOY_FEATURES.trim_start_matches("--features="),
         );
-        let tree = Tree::read(
-            &project.module_sources().join("lib.rs"),
-            &features,
-            &mut |path| summaries.get(path),
-        );
+        let lib = project.module_sources().join("lib.rs");
+        // The build script writes these declarations, so they are in no source file.
+        if let Some(summary) = summaries.get_mut(&lib) {
+            summary.mods.extend(
+                packages
+                    .iter()
+                    .map(|(name, root)| Decl::at(name.clone(), root)),
+            );
+        }
+        let tree = Tree::read(&lib, &features, &mut |path| summaries.get(path));
         let mut next = 0u32;
         let mut count = 0;
         let mut total = 0;
@@ -175,10 +184,7 @@ impl Base {
                         .min()
                         .expect("a replacement has a slot");
                     patch.files.push(mini::Change {
-                        path: path
-                            .strip_prefix(project.module_sources())
-                            .unwrap()
-                            .to_owned(),
+                        path: path.strip_prefix(&project.root).unwrap().to_owned(),
                         text,
                         first,
                         last: first + base.slots.len() as u32 - 1,
@@ -230,6 +236,20 @@ impl Base {
             }
         }
     }
+}
+
+/// The module name and the root file of every enabled Package with Rust, as `module/build.rs` finds
+/// them.
+fn package_roots(project: &ProjectLayout, snapshot: &Snapshot) -> Vec<(String, PathBuf)> {
+    snapshot
+        .keys()
+        .filter_map(|path| {
+            let inside = path.strip_prefix(project.packages_dir()).ok()?;
+            let name = inside.parent()?.parent()?.to_str()?;
+            (inside == Path::new(name).join("src/mod.rs") && !name.contains('/'))
+                .then(|| (format!("pkg_{}", name.replace('-', "_")), path.clone()))
+        })
+        .collect()
 }
 
 /// The part of the compiler's output that starts with its first message.
@@ -414,6 +434,45 @@ fn free(_:u32) -> u32 { 3 }
         let entry = fs::read_to_string(file).unwrap();
         syn::parse_file(&entry).unwrap();
         assert!(entry.contains("0..=2 => changed_0::__lyra_lookup(slot)"));
+    }
+
+    #[test]
+    fn a_body_in_a_package_is_a_patch() {
+        let (_dir, project) = fixture();
+        fs::write(project.module_sources().join("rules.rs"), "").unwrap();
+        let package = project.packages_dir().join("two-words/src");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("mod.rs"),
+            "mod flee;\npub fn limit()->u32 { 15 }",
+        )
+        .unwrap();
+        let flee = package.join("flee.rs");
+        fs::write(
+            &flee,
+            "fn flees(health:u32)->bool { health < super::limit() }",
+        )
+        .unwrap();
+        let base = prepare(&project);
+        fs::write(
+            &flee,
+            "fn flees(health:u32)->bool { health < 2 * super::limit() }",
+        )
+        .unwrap();
+        let after = snapshot(&project.root, &source_roots(&project)).unwrap();
+        let mini::Plan::Patch(patch) = base.changes(&project, &after).unwrap() else {
+            panic!("expected a patch")
+        };
+        assert_eq!(patch.functions, 1);
+        let change = &patch.files[0];
+        assert_eq!(change.path, Path::new("packages/two-words/src/flee.rs"));
+        assert!(
+            change
+                .text
+                .contains("::lyracore_module::pkg_two_words::flee::flees"),
+            "{}",
+            change.text
+        );
     }
 
     #[test]

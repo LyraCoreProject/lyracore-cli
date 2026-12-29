@@ -1367,7 +1367,8 @@ functions in its own file can call it. Adding a helper does not count against th
 
 Watch prints the reason for a whole build. These changes build whole.
 
-- Changes outside `module/src`, including edits in Packages.
+- Changes outside the Rust sources of the Module and of enabled Packages, and a new or removed
+  Package.
 - A changed signature, type, constant, static, macro, attribute or import. Removing or renaming
   an item, adding a method or adding anything except a free helper also builds whole.
 - A new reducer, an `extern` helper or a new function with a name already used in that file.

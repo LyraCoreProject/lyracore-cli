@@ -124,11 +124,6 @@ impl Rules {
             .arg("--cfg=feature=\"debug_reducers\"")
             .arg(format!("-Cmetadata={stamp}"))
             .arg("-Ccodegen-units=1")
-            // Errors and panics then name the file the developer edits.
-            .arg(format!(
-                "--remap-path-prefix=src={}/src",
-                ProjectLayout::MODULE_DIR
-            ))
             .arg(format!(
                 "-Ldependency={}",
                 built(project).join("deps").display()
