@@ -1,7 +1,6 @@
 //! See docs/commands.md for local Realm startup and process ownership.
 
 pub(crate) mod native;
-pub mod patch;
 mod watch;
 
 use crate::cmd::{

@@ -4,6 +4,9 @@ use crate::{Error, Result};
 use std::time::Duration;
 
 pub trait HttpClient {
+    fn get_json(&self, _url: &str, _bearer: &str) -> Result<String> {
+        Err(Error::Http("authenticated GET unavailable".into()))
+    }
     // Keep the bearer separate from the URL and omit it from diagnostics.
     fn post_json(&self, url: &str, bearer: Option<&str>, body: &str) -> Result<String>;
     fn publish_module(&self, url: &str, bearer: &str, wasm: &[u8]) -> Result<()>;
@@ -95,6 +98,17 @@ impl LoopbackHttpClient {
 }
 
 impl HttpClient for LoopbackHttpClient {
+    fn get_json(&self, url: &str, bearer: &str) -> Result<String> {
+        self.request(
+            "GET",
+            url,
+            Some(bearer),
+            "application/json",
+            &[],
+            Duration::from_secs(180),
+        )
+    }
+
     fn post_json(&self, url: &str, bearer: Option<&str>, body: &str) -> Result<String> {
         self.request(
             "POST",
@@ -111,7 +125,11 @@ impl HttpClient for LoopbackHttpClient {
             "PUT",
             url,
             Some(bearer),
-            "application/wasm",
+            if url.contains("host_type=Native") {
+                "application/octet-stream"
+            } else {
+                "application/wasm"
+            },
             wasm,
             Duration::from_secs(180),
         )?;
@@ -227,6 +245,12 @@ pub mod fake {
     }
 
     impl HttpClient for FakeHttp {
+        fn get_json(&self, url: &str, bearer: &str) -> Result<String> {
+            let result = self.post_json(url, Some(bearer), "");
+            self.requests.lock().unwrap().last_mut().unwrap().method = "GET";
+            result
+        }
+
         fn publish_module(&self, url: &str, bearer: &str, wasm: &[u8]) -> Result<()> {
             let result = self.post_json(url, Some(bearer), &String::from_utf8_lossy(wasm));
             self.requests.lock().unwrap().last_mut().unwrap().method = "PUT";

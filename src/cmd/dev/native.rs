@@ -485,7 +485,11 @@ impl DevManager {
                 )
                 .cwd(&self.project.root);
             if mode == NativeMode::HotReload {
-                command = command.env("LYRACORE_NATIVE_DEV", "1");
+                let rules = super::watch::rules_dir(&self.project);
+                crate::project::create_private_dir(&rules)?;
+                command = command
+                    .env("LYRACORE_NATIVE_DEV", "1")
+                    .env("LYRACORE_RULES_DIR", rules.to_string_lossy());
             } else {
                 command = command.env_remove("LYRACORE_NATIVE_DEV");
             }
