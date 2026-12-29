@@ -1,0 +1,45 @@
+mod __lyra_live {
+    use std::sync::atomic::{AtomicPtr, Ordering};
+
+    type Lookup = unsafe extern "C" fn(u32) -> *const ();
+    type Emit = extern "C" fn(*mut (), *const u8, usize);
+    type Rule = unsafe extern "C" fn(*const u64, *mut u64, *mut (), Emit) -> bool;
+    static LOOKUP: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn lyracore_dispatch_v1(set: bool, lookup: Option<Lookup>) -> bool {
+        if set {
+            LOOKUP.store(lookup.map_or(std::ptr::null_mut(), |f| f as *mut ()), Ordering::Release);
+        }
+        !LOOKUP.load(Ordering::Acquire).is_null()
+    }
+
+    pub fn lookup(slot: u32) -> Option<Rule> {
+        let pointer = LOOKUP.load(Ordering::Acquire);
+        if pointer.is_null() {
+            return None;
+        }
+        // The writer only installs a pinned lookup compiled for this exact whole program.
+        let lookup = unsafe { std::mem::transmute::<*mut (), Lookup>(pointer) };
+        let rule = unsafe { lookup(slot) };
+        (!rule.is_null()).then(|| unsafe { std::mem::transmute::<*const (), Rule>(rule) })
+    }
+
+    extern "C" fn copy(output: *mut (), bytes: *const u8, len: usize) {
+        // Only the generated adapter calls this with a borrowed Rust string.
+        unsafe {
+            let string = std::str::from_utf8_unchecked(std::slice::from_raw_parts(bytes, len));
+            *output.cast::<Option<String>>() = Some(string.to_owned());
+        }
+    }
+
+    pub fn call(rule: Rule, args: &[u64]) -> (u64, Option<String>) {
+        let mut number = 0;
+        let mut text: Option<String> = None;
+        if !unsafe { rule(args.as_ptr(), &mut number, (&raw mut text).cast(), copy) } {
+            LOOKUP.store(std::ptr::null_mut(), Ordering::Release);
+            panic!("development patch panicked and was removed");
+        }
+        (number, text)
+    }
+}

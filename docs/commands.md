@@ -1353,6 +1353,26 @@ that adds a table or columns the watcher calls `debug_repair_after_publish`. A f
 remains due at the next reload. If the Host refuses a schema change, restore the old definition
 or make the change additive. Watch never clears your database.
 
+### Patched functions
+
+Linux x86-64 with Rust 1.97.1 can replace up to 256 changed functions per save. Only the
+development copy contains the dispatch calls. A replacement library receives integer words
+and borrowed text. It returns integer words or copies a string through a callback. No Rust
+allocation or panic crosses the library boundary.
+
+Eligible functions are independent, ordinary free functions at file scope in `module/src`.
+Arguments may be integers up to 64 bits, booleans or borrowed strings. Results may be integers,
+booleans, `String` or `Option<String>`. A body can use same-file integer constants. Changes
+outside these bodies, generic or attributed functions, methods, reducers and Packages build
+whole. The watcher also builds whole if it cannot compile a body on its own. Use
+`./lyracore dev watch --whole` to build the original files on every save.
+
+Edits accumulate against the last acknowledged whole Module. Reverting all edits clears the
+patch. A panic in a replacement clears the set and rolls the call back. Correct the source and
+save again. Restarting the Host restores only the whole Module. Restarting the watcher installs
+the current sources. To bound retained patch libraries the Host accepts 256 replacements per
+Shard session. After that, watch builds whole until you restart the development Host.
+
 ## Startup for older Core checkouts
 
 1. Starts SpacetimeDB on `127.0.0.1:3000`, **or reuses one already listening there.** A node the CLI

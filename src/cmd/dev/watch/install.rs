@@ -12,6 +12,8 @@ pub(super) fn stage(
 ) -> Result<String> {
     let root = rules_dir(project);
     crate::project::create_private_dir(&root)?;
+    #[cfg(unix)]
+    crate::project::restrict_state_dir(&root)?;
     let dir = tempfile::Builder::new()
         .prefix(".stage-")
         .tempdir_in(&root)?;
@@ -62,6 +64,26 @@ pub(super) struct Host {
     generation: u64,
     patch_revision: u64,
     program: String,
+    #[serde(default)]
+    patch_panicked: bool,
+}
+
+impl Host {
+    pub(super) fn cleared_after_panic(&self, last: &Self) -> bool {
+        self.patch_panicked
+            && self.session == last.session
+            && self.shard == last.shard
+            && self.program == last.program
+            && self.generation == last.generation
+            && self.patch_revision == last.patch_revision + 1
+    }
+
+    pub(super) fn patch_program(&self) -> Option<&str> {
+        ["replace", "clear"]
+            .iter()
+            .all(|kind| self.kinds.iter().any(|k| k == kind))
+            .then_some(self.program.as_str())
+    }
 }
 
 #[derive(Deserialize)]
@@ -159,6 +181,7 @@ impl<'a> Client<'a> {
     pub(super) fn install(
         &self,
         host: &mut Host,
+        kind: &str,
         source: &str,
         artifact: &str,
     ) -> Result<(bool, u64)> {
@@ -175,15 +198,21 @@ impl<'a> Client<'a> {
         let request = json!({
             "protocol": host.protocol, "shard": host.shard, "session": host.session,
             "generation": host.generation, "patch_revision": host.patch_revision,
-            "kind": "whole", "request_id": id, "source": source, "artifact": artifact
+            "kind": kind, "request_id": id, "source": source, "artifact": artifact
         });
+        let (generation, revision) = if kind == "whole" {
+            (host.generation + 1, 0)
+        } else {
+            (host.generation, host.patch_revision + 1)
+        };
         let decode = |body: String| -> Result<Receipt> {
             let reply: Receipt = serde_json::from_str(&body)?;
             if reply.session != host.session
                 || reply.shard != host.shard
                 || reply.request_id != id
-                || reply.generation != host.generation + 1
-                || reply.patch_revision != 0
+                || reply.generation != generation
+                || reply.patch_revision != revision
+                || (kind != "whole" && (reply.program != host.program || reply.columns_changed))
                 || reply.source != source
                 || reply.artifact != artifact
                 || reply.program.is_empty()
@@ -205,6 +234,7 @@ impl<'a> Client<'a> {
         host.generation = reply.generation;
         host.patch_revision = reply.patch_revision;
         host.program = reply.program;
+        host.patch_panicked = false;
         Ok((reply.columns_changed, reply.pause_us))
     }
 }

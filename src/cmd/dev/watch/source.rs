@@ -29,23 +29,24 @@ fn prune(directory: &Path, keep: &BTreeSet<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn freeze(
-    project: &ProjectLayout,
-    files: &Snapshot,
-    stubs: &[PathBuf],
-) -> Result<String> {
-    let directory = project.state_dir.join("dev-native-source");
-    crate::project::create_private_dir(&directory)?;
-    let mut kept = BTreeSet::new();
+pub(super) fn digest(project: &ProjectLayout, files: &Snapshot) -> String {
     let mut source = Sha256::new();
     for (path, hash) in files {
-        if !path.is_file() {
-            continue;
-        }
         let relative = path.strip_prefix(&project.root).unwrap_or(path);
         source.update(relative.as_os_str().as_encoded_bytes());
         source.update([0]);
         source.update(hash.as_bytes());
+    }
+    format!("{:x}", source.finalize())
+}
+
+pub(super) fn freeze(project: &ProjectLayout, files: &Snapshot, stubs: &[PathBuf]) -> Result<()> {
+    let directory = project.state_dir.join("dev-native-source");
+    crate::project::create_private_dir(&directory)?;
+    #[cfg(unix)]
+    crate::project::restrict_state_dir(&directory)?;
+    let mut kept = BTreeSet::new();
+    for path in files.keys().filter(|p| p.is_file()) {
         kept.insert(mirror(project, path));
     }
     kept.extend(stubs.iter().map(|path| mirror(project, path)));
@@ -75,5 +76,5 @@ pub(super) fn freeze(
         fs::create_dir_all(output.parent().unwrap())?;
         fs::write(output, bytes)?;
     }
-    Ok(format!("{:x}", source.finalize()))
+    Ok(())
 }
