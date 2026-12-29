@@ -53,6 +53,11 @@ fn server_of(url: &str) -> &str {
 }
 
 impl<T: HttpClient> HttpClient for OwnHost<'_, T> {
+    fn get_json(&self, url: &str, bearer: &str) -> Result<String> {
+        self.check(Some(server_of(url)))?;
+        self.inner.get_json(url, bearer)
+    }
+
     fn post_json(&self, url: &str, bearer: Option<&str>, body: &str) -> Result<String> {
         if bearer.is_some() {
             self.check(Some(server_of(url)))?;

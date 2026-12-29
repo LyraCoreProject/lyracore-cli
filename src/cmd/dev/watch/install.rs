@@ -124,10 +124,10 @@ impl<'a> Client<'a> {
         Ok(host)
     }
 
-    pub(super) fn attach(&self, starting: bool) -> Result<Option<Host>> {
+    pub(super) fn attach(&self) -> Result<Option<Host>> {
         match self.status() {
             Ok(host) => Ok(Some(host)),
-            Err(Error::Http(reason)) if starting && reason.contains("answered HTTP 404") => {
+            Err(Error::Http(reason)) if reason.contains("answered HTTP 404") => {
                 // A missing route on an older Host must never trigger a publish over a live Shard.
                 match self.http.get_json(&self.url, self.credential.token()) {
                     Err(Error::Http(missing)) if missing.contains("answered HTTP 404") => Ok(None),
@@ -139,7 +139,7 @@ impl<'a> Client<'a> {
     }
 
     pub(super) fn create(&self, artifact: &str) -> Result<Host> {
-        if self.attach(true)?.is_some() {
+        if self.attach()?.is_some() {
             return Err(Error::Process(
                 "A Shard appeared during the build. Restart dev watch.".into(),
             ));

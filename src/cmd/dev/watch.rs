@@ -58,7 +58,11 @@ impl DevManager {
         if whole {
             println!("Building whole modules on every save.");
         }
-        reload.host = Client::new(&self.project, inspector, http)?.attach(initialize.is_some())?;
+        reload.host = Client::new(&self.project, inspector, http)?.attach()?;
+        // Ctrl+C during the first build leaves a healthy Host without a Shard.
+        if reload.host.is_none() && initialize.is_none() {
+            initialize = Some(crate::token::native_owner(&self.project)?);
+        }
         let mut checked = Instant::now();
         let mut observed = reload.snapshot(&self.project)?;
         let mut pending = true;
@@ -259,8 +263,11 @@ impl Reload {
         let build = total.elapsed();
         let client = Client::new(project, inspector, http)?;
         let pause = if let Some(host) = &mut self.host {
-            let (changed,pause) = client.install(host,&source,&artifact).map_err(|err|
-                Error::Process(format!("Reload not confirmed. For an incompatible table change, restore the old layout or use an additive migration.\n{err}")))?;
+            let (changed, pause) = client.install(host, &source, &artifact).map_err(|error| {
+                Error::Process(format!(
+                    "Reload not confirmed. For an incompatible table change, restore the old layout or use an additive migration.\n{error}"
+                ))
+            })?;
             if changed {
                 self.repair_due = true;
                 File::create(project.state_dir.join("dev-repair-due"))?;
@@ -437,7 +444,9 @@ fn source_roots(project: &ProjectLayout) -> Vec<PathBuf> {
         "rust-toolchain",
         ".cargo/config",
         ".cargo/config.toml",
-        "datascripts/runtime-scripts/events.json",
+        "datascripts/runtime-scripts",
+        "native-host/src/motion_opcodes.rs",
+        "native-host/src/delivery_rows.rs",
     ]
     .iter()
     .map(|path| project.root.join(path))
@@ -582,6 +591,7 @@ fn snapshot_with(project_root: &Path, roots: &[PathBuf], seen: &mut Seen) -> Res
         } else if path.is_file() {
             let name = path.file_name().unwrap_or_default();
             if path.extension().is_some_and(|ext| ext == "rs")
+                || path.starts_with(project_root.join("module/src"))
                 || path
                     .strip_prefix(project_root.join("packages"))
                     .is_ok_and(|relative| {
@@ -1170,6 +1180,19 @@ mod tests {
     }
 
     #[test]
+    fn reattach_can_finish_creation_after_an_interrupted_first_build() {
+        let mut fixture = Fixture::new();
+        fixture.start();
+        let client =
+            Client::new(fixture.project(), &fixture.stack.inspector(), &fixture.http).unwrap();
+        assert!(client.attach().unwrap().is_none());
+        client.create(&"a".repeat(64)).unwrap();
+        assert!(client.attach().unwrap().is_some());
+        assert!(client.create(&"b".repeat(64)).is_err());
+        assert_eq!(fixture.publish_count(), 1);
+    }
+
+    #[test]
     fn an_old_host_or_an_unknown_protocol_is_not_a_fresh_shard() {
         let mut fixture = Fixture::new();
         fixture.start();
@@ -1179,7 +1202,7 @@ mod tests {
         ] {
             let http = FakeHttp::answering("/native/reload", &[reply.to_owned()]);
             let client = Client::new(fixture.project(), &fixture.stack.inspector(), &http).unwrap();
-            assert!(client.attach(true).is_err());
+            assert!(client.attach().is_err());
             assert!(http
                 .requests()
                 .iter()
@@ -1262,6 +1285,10 @@ mod tests {
         fs::write(root.join("module/build_support/input.txt"), "A").unwrap();
         fs::create_dir_all(root.join("datascripts/runtime-scripts")).unwrap();
         fs::write(root.join("datascripts/runtime-scripts/events.json"), "[]").unwrap();
+        fs::write(root.join("datascripts/runtime-scripts/event-names.rs"), "").unwrap();
+        fs::write(root.join("module/src/weather_seed.in"), "&[]").unwrap();
+        fs::create_dir_all(root.join("native-host/src")).unwrap();
+        fs::write(root.join("native-host/src/motion_opcodes.rs"), "").unwrap();
         let external = TempDir::new().unwrap();
         fs::write(external.path().join("Cargo.toml"), "[package]").unwrap();
         fs::write(external.path().join("lib.rs"), "fn external() {}").unwrap();
@@ -1281,6 +1308,9 @@ mod tests {
         for path in [
             root.join("module/build_support/input.txt"),
             root.join("datascripts/runtime-scripts/events.json"),
+            root.join("datascripts/runtime-scripts/event-names.rs"),
+            root.join("module/src/weather_seed.in"),
+            root.join("native-host/src/motion_opcodes.rs"),
             external.path().join("lib.rs"),
             external.path().join("Cargo.toml"),
         ] {

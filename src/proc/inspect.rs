@@ -272,12 +272,60 @@ fn lsof_holds_listener(pid: u32, address: std::net::SocketAddr) -> std::io::Resu
 #[cfg(not(target_os = "linux"))]
 use lsof_holds_listener as holds_listener;
 
+// A native watchdog starts the same executable as its only direct child.
+#[cfg(target_os = "linux")]
+fn native_child(pid: u32) -> Option<u32> {
+    let exe = |pid| std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+    let parent = exe(pid)?;
+    if parent.file_name()? != "spacetimedb-standalone" {
+        return None;
+    }
+    let children = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).ok()?;
+    let child = children.trim().parse().ok()?;
+    (exe(child)? == parent).then_some(child)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn native_child(pid: u32) -> Option<u32> {
+    let output = Command::new("ps")
+        .args(["-axo", "pid=,ppid=,comm="])
+        .output()
+        .ok()?;
+    let text = std::str::from_utf8(&output.stdout).ok()?;
+    let processes = text
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            Some((
+                fields.next()?.parse::<u32>().ok()?,
+                fields.next()?.parse::<u32>().ok()?,
+                fields.collect::<Vec<_>>().join(" "),
+            ))
+        })
+        .collect::<Vec<_>>();
+    let (_, _, name) = processes.iter().find(|(id, _, _)| *id == pid)?;
+    if std::path::Path::new(name).file_name()? != "spacetimedb-standalone" {
+        return None;
+    }
+    let mut matching = processes
+        .iter()
+        .filter(|(_, parent, command)| *parent == pid && command == name);
+    let child = matching.next()?.0;
+    matching.next().is_none().then_some(child)
+}
+
 impl ProcessInspector for RealProcessInspector {
     fn listens(&self, pid: u32, host: &str, port: u16) -> bool {
         let Ok(mut addresses) = (host, port).to_socket_addrs() else {
             return false;
         };
-        addresses.any(|address| holds_listener(pid, address).unwrap_or(false))
+        addresses.any(|address| {
+            holds_listener(pid, address).unwrap_or(false)
+                || native_child(pid).is_some_and(|child| {
+                    holds_listener(child, address).unwrap_or(false)
+                        && native_child(pid) == Some(child)
+                })
+        })
     }
 
     #[cfg(target_os = "linux")]

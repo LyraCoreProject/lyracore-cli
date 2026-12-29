@@ -4,6 +4,9 @@ use crate::{Error, Result};
 use std::time::Duration;
 
 pub trait HttpClient {
+    #[cfg(not(test))]
+    fn get_json(&self, url: &str, bearer: &str) -> Result<String>;
+    #[cfg(test)]
     fn get_json(&self, _url: &str, _bearer: &str) -> Result<String> {
         Err(Error::Http("authenticated GET unavailable".into()))
     }
