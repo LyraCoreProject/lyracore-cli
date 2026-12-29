@@ -1355,23 +1355,41 @@ or make the change additive. Watch never clears your database.
 
 ### Patched functions
 
-Linux x86-64 with Rust 1.97.1 can replace up to 256 changed functions per save. Only the
-development copy contains the dispatch calls. A replacement library receives integer words
-and borrowed text. It returns integer words or copies a string through a callback. No Rust
-allocation or panic crosses the library boundary.
+The watcher builds the whole Module once. On a body edit it compiles the changed functions
+against that exact build. It can patch reducers, methods, private functions, table reads and
+writes, and functions that call other Module code. The development copy checks a redirect
+at the start of each eligible function. A replacement takes its original Rust arguments and
+returns its original result. The Host switches the full set of redirects between calls.
 
-Eligible functions are independent, ordinary free functions at file scope in `module/src`.
-Arguments may be integers up to 64 bits, booleans or borrowed strings. Results may be integers,
-booleans, `String` or `Option<String>`. A body can use same-file integer constants. Changes
-outside these bodies, generic or attributed functions, methods, reducers and Packages build
-whole. The watcher also builds whole if it cannot compile a body on its own. Use
-`./lyracore dev watch --whole` to build the original files on every save.
+Watch counts every function that differs from the last acknowledged whole build. Reverting
+all edits clears the set. A new helper can be generic and can have `#[inline]`. Only changed
+functions in its own file can call it. Adding a helper does not count against the limit.
 
-Edits accumulate against the last acknowledged whole Module. Reverting all edits clears the
-patch. A panic in a replacement clears the set and rolls the call back. Correct the source and
-save again. Restarting the Host restores only the whole Module. Restarting the watcher installs
-the current sources. To bound retained patch libraries the Host accepts 256 replacements per
-Shard session. After that, watch builds whole until you restart the development Host.
+Watch prints the reason for a whole build. These changes build whole.
+
+- Changes outside `module/src`, including edits in Packages.
+- A changed signature, type, constant, static, macro, attribute or import. Removing or renaming
+  an item, adding a method or adding anything except a free helper also builds whole.
+- A new reducer, an `extern` helper or a new function with a name already used in that file.
+- A generic, `const`, `async` or `extern` function, an `impl Trait` signature, or a function
+  with attributes beyond `doc`, `cfg`, `reducer`, `must_use`, `cold` and lint attributes.
+- A generic or unsafe impl, a `Drop` impl, a method that names an associated type through
+  `Self` or contains an impl or trait, or a function with a static inside it.
+- An undecided file-level `cfg`, such as a target condition. Watch understands `test` and the
+  Module features, including `debug_reducers`.
+- More than 256 changed bodies or a patch that cannot resolve names or link to the base.
+
+A syntax or type error leaves the previous code serving. A reducer error or a panic unwinding
+through a replacement rolls back the call. The patch stays installed until you edit or revert
+it. A patch never runs the repair reducer. Restarting the Host restores the last whole build.
+Restarting the watcher installs the current sources. To bound retained libraries the Host
+accepts 256 replacements per session. After that watch builds whole until the Host restarts.
+
+The watcher opens private items, fields and inherent methods in the frozen copy so the patch
+crate can use them. This can hide a privacy error or change which method or field wins over a
+trait or dereference. A glob import in another file keeps its old meaning when you add a helper.
+A patched function's `module_path!()` names the patch crate. For the ordinary visibility and
+name checks use `./lyracore dev watch --whole` or a regular build.
 
 ## Startup for older Core checkouts
 
@@ -1840,12 +1858,7 @@ python3 -B tests/native_watch.py "$CLI" "$CORE" "$HOST" "$SCRATCH" --count 5
 python3 -B tests/native_watch.py "$CLI" "$CORE" "$HOST" "$SCRATCH" --whole
 ```
 
-The first command checks the same subscription through integer and chat edits, partial revert,
-clear, a stale revision and a panicking call. The probe writes a row before the panic and reuses
-the same primary key on retry to verify rollback. The second command checks whole reloads.
-Both stop the watcher with Ctrl+C and check that the same Host session still answers.
-
-On Core `73d5581c5` with the development dispatch, five function edits on the same machine
-took 4.318, 0.611, 0.632, 0.649 and 0.600 seconds from save to the changed response.
-The writer paused for one or two microseconds on each replacement. These measurements cover
-the save loop. They do not measure game throughput or the initial build.
+The first command checks the same subscription through cumulative edits, partial revert,
+clear, revision checks, a failed reducer after table writes and a panic. The test reuses the
+same primary key after rollback. The second command checks whole reloads. Both stop the
+watcher with Ctrl+C and check that the same Host session still answers.

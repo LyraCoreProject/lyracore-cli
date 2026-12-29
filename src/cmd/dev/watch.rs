@@ -1,5 +1,6 @@
 use super::native::NativeMode;
 mod install;
+mod link;
 mod patch;
 mod source;
 use super::*;
@@ -33,6 +34,7 @@ struct Reload {
     compiler: String,
     sysroot: String,
     stubs: Vec<PathBuf>,
+    crates: Vec<String>,
     host: Option<Host>,
     fast: bool,
     base: Option<patch::Base>,
@@ -172,20 +174,28 @@ fn library(project: &ProjectLayout) -> PathBuf {
     ))
 }
 
-fn build_command(project: &ProjectLayout) -> CommandSpec {
+fn build_command(project: &ProjectLayout, fast: bool) -> CommandSpec {
     preflight::module_command(project, "cargo")
         .cwd(source::root(project))
         .arg("rustc")
         .arg("--locked")
         .arg("--lib")
-        .arg("--crate-type=cdylib")
+        .arg(if fast {
+            "--crate-type=rlib,cdylib"
+        } else {
+            "--crate-type=cdylib"
+        })
         .arg("-p")
         .arg(ProjectLayout::MODULE_PACKAGE)
         .arg("--profile")
         .arg("dev-reload")
         .arg(ProjectLayout::DEPLOY_FEATURES)
         .arg("--")
-        .arg("-Cstrip=symbols")
+        .arg(if fast {
+            "-Cstrip=none"
+        } else {
+            "-Cstrip=symbols"
+        })
         .env("CARGO_TARGET_DIR", target_dir(project).to_string_lossy())
 }
 
@@ -218,31 +228,26 @@ impl Reload {
     fn can_patch(&self) -> bool {
         self.platform == "x86_64-unknown-linux-gnu"
             && self.compiler.lines().any(|line| line == "release: 1.97.1")
-            && self
-                .host
-                .as_ref()
-                .is_none_or(|host| host.patch_program().is_some())
+            && self.host.as_ref().is_none_or(Host::supports_patches)
     }
 
     fn build(
-        &self,
+        &mut self,
         project: &ProjectLayout,
         runner: &dyn ProcessRunner,
         before: &Snapshot,
     ) -> Result<Candidate> {
         let source = source::digest(project, before);
-        let command = build_command(project);
+        let fast = self.fast && self.can_patch();
+        let command = build_command(project, fast);
         let mut metadata = serde_json::json!({
             "rustc": self.compiler, "target":self.platform, "sysroot": self.sysroot.trim(),
             "args":command.args(), "source":source,
             "dependencies":before.get(&project.root.join("Cargo.lock")).map(blake3::Hash::to_string)
         });
-        let fast = self.fast && self.can_patch();
         if fast {
-            if let (Some(base), Some(program)) =
-                (&self.base, self.host.as_ref().and_then(Host::patch_program))
-            {
-                match base.build(project, before, program, runner)? {
+            if let (Some(base), Some(host)) = (&self.base, &self.host) {
+                match base.build(project, before, host, runner)? {
                     patch::Edit::Clear => {
                         return Ok(Candidate {
                             kind: "clear",
@@ -252,7 +257,7 @@ impl Reload {
                         })
                     }
                     patch::Edit::Replace(path) => {
-                        metadata["base"] = program.into();
+                        metadata["base"] = host.program.as_str().into();
                         let artifact = install::stage(project, &path, &self.platform, &metadata)?;
                         return Ok(Candidate {
                             kind: "replace",
@@ -261,22 +266,26 @@ impl Reload {
                             base: None,
                         });
                     }
-                    patch::Edit::Whole => println!("Change outside a supported function body."),
+                    patch::Edit::Whole(why) => println!("Building whole rules because {why}."),
                 }
             }
         }
         println!("Building the whole development Module...");
         source::freeze(project, before, &self.stubs)?;
         let mut base = if fast {
-            Some(patch::Base::prepare(project, before)?)
+            Some(patch::Base::prepare(project, before, &self.crates)?)
         } else {
             None
         };
+        // Cargo can replace the metadata even if this candidate never reaches the writer.
+        self.base = None;
         let mut result = runner.run_streaming(&command);
         if result.is_err() && base.is_some() {
             println!("Checking the original source without development dispatch.");
             source::freeze(project, before, &self.stubs)?;
-            result = runner.run_streaming(&command);
+            let plain = build_command(project, false);
+            metadata["args"] = serde_json::json!(plain.args());
+            result = runner.run_streaming(&plain);
             base = None;
         }
         result
@@ -300,6 +309,7 @@ impl Reload {
             compiler: String::new(),
             sysroot: String::new(),
             stubs: Vec::new(),
+            crates: Vec::new(),
             host: None,
             fast: false,
             base: None,
@@ -331,9 +341,10 @@ impl Reload {
             before = self.snapshot(project)?;
             self.manifests = Some(manifests(&before));
         }
+        let roots = self.roots.clone();
         let (result, stale) = monitored_build(
             &project.root,
-            &self.roots,
+            &roots,
             before.clone(),
             self.seen.clone(),
             || self.build(project, runner, &before),
@@ -401,10 +412,7 @@ impl Reload {
     ) -> Result<()> {
         if let Some(host) = &mut self.host {
             let current = Client::new(project, inspector, http)?.status()?;
-            if current.cleared_after_panic(host) {
-                *host = current;
-                eprintln!("A changed rule panicked. The Host restored the last whole build. Fix the rule and save again.");
-            } else if *host != current {
+            if *host != current {
                 return Err(Error::Process("Host session or installed rules changed. Restart `lyracore dev watch` to reattach.".into()));
             }
         }
@@ -452,6 +460,20 @@ impl Reload {
             .iter()
             .filter_map(|node| node["id"].as_str().map(|id| (id, node)))
             .collect();
+        self.crates = nodes
+            .get(module)
+            .and_then(|node| node["deps"].as_array())
+            .into_iter()
+            .flatten()
+            .filter(|dep| {
+                dep["dep_kinds"]
+                    .as_array()
+                    .is_some_and(|kinds| kinds.iter().any(|kind| kind["kind"].is_null()))
+            })
+            .filter_map(|dep| dep["name"].as_str().map(str::to_owned))
+            .collect();
+        self.crates
+            .push(ProjectLayout::MODULE_PACKAGE.replace('-', "_"));
         let mut selected = BTreeSet::new();
         let mut pending = vec![module];
         while let Some(id) = pending.pop() {
@@ -782,7 +804,7 @@ mod tests {
             if url.contains("?request_id=") {
                 return Ok(self.last.borrow().clone());
             }
-            Ok(serde_json::json!({"session":self.session.get().to_string(),"shard":"shard","protocol":1,"kinds":["whole","replace","clear"],
+            Ok(serde_json::json!({"session":self.session.get().to_string(),"shard":"shard","protocol":1,"kinds":["whole","replace","clear"],"patch_abi":2,"load_address":4096,
                 "generation": self.generation.get(),"patch_revision":self.revision.get(),"program":"rules"}).to_string())
         }
 
@@ -816,6 +838,7 @@ mod tests {
             receipt["patch_revision"] = self.revision.get().into();
             receipt["generation"] = self.generation.get().into();
             receipt["pause_us"] = 5.into();
+            receipt["load_address"] = 4096.into();
             receipt["columns_changed"] = self.columns.replace(false).into();
             receipt["program"] = "rules".into();
             self.last.replace(receipt.to_string());
@@ -1078,7 +1101,7 @@ mod tests {
     #[test]
     fn development_commands_build_a_native_library_from_a_copy() {
         let fixture = Fixture::new();
-        let build = build_command(fixture.project());
+        let build = build_command(fixture.project(), false);
         assert_eq!(
             build.cwd_value(),
             Some(source::root(fixture.project()).as_path())
@@ -1388,6 +1411,33 @@ mod tests {
             .map(|r| serde_json::from_str::<serde_json::Value>(&r.body).unwrap()["kind"].clone())
             .collect();
         assert_eq!(kinds, ["replace", "clear", "whole"]);
+    }
+
+    #[test]
+    fn rejected_whole_builds_cannot_supply_metadata_to_a_patch_of_the_previous_generation() {
+        let mut fixture = Fixture::new();
+        fixture.start();
+        let file = fixture.project().module_sources().join("lib.rs");
+        let compiler = fixture.compiler(|| fixture.artifact(b"whole"));
+        let mut reload = Reload::new(fixture.project(), &compiler).unwrap();
+        reload.fast = true;
+        reload.compiler = "release: 1.97.1".into();
+        let mut save = |source: &str| {
+            fs::write(&file, source).unwrap();
+            reload.update(
+                fixture.project(),
+                &compiler,
+                &fixture.stack.inspector(),
+                &fixture.http,
+            )
+        };
+        assert!(save("fn hit()->u32 {1}").unwrap());
+        fixture.http.refuse.set(true);
+        assert!(save("fn hit()->u64 {1}").is_err());
+        assert_eq!(fixture.http.generation.get(), 0);
+        assert!(save("fn hit()->u32 {2}").unwrap());
+        assert_eq!(fixture.http.generation.get(), 1);
+        assert_eq!(fixture.http.revision.get(), 0);
     }
 
     #[test]

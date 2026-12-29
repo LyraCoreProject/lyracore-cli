@@ -26,14 +26,30 @@ pub struct WatchProbe {
     pub text: String,
 }
 
+#[spacetimedb::table(accessor = volatile_watch_probe, name = "volatile_watch_probe", public)]
+pub struct LiveProbe {
+    #[primary_key]
+    pub id: u32,
+}
+
 #[spacetimedb::reducer]
-pub fn debug_watch_probe(ctx: &spacetimedb::ReducerContext, id: u32) {
+pub fn debug_watch_probe(ctx: &spacetimedb::ReducerContext, id: u32) -> Result<(), String> {
     use spacetimedb::Table;
+    ctx.db.volatile_watch_probe().insert(LiveProbe { id });
     ctx.db.watch_probe().insert(WatchProbe { id, value: 0, text: String::new() });
     ctx.db.watch_probe().id().update(WatchProbe {
         id, value: gameobject::respawn_window_micros(1),
         text: chat::normalized_message(" test ").unwrap(),
     });
+    Ok(())
+}
+"""
+
+REFUSAL = """
+fn check_written(ctx: &spacetimedb::ReducerContext, id: u32) -> Result<(), String> {
+    let saved = ctx.db.watch_probe().id().find(id).ok_or("missing saved row")?;
+    ctx.db.volatile_watch_probe().id().find(id).ok_or("missing live row")?;
+    Err(format!("refusing {}", saved.text))
 }
 """
 
@@ -112,6 +128,8 @@ def run(cli, root, whole, count):
 
     def status():
         result = json.loads(request(host, "native/reload"))
+        if not whole:
+            assert result["patch_abi"] == 2
         return result["session"], result["generation"], result["patch_revision"]
 
     def wait(check, timeout, interval=0.02):
@@ -199,22 +217,35 @@ def run(cli, root, whole, count):
                     raise AssertionError("stale patch revision accepted")
                 assert status() == state
 
-                chat.write_text(original.replace(line, 'panic!("watch fault")'))
-                wait(lambda: status() != state, 600)
-                try:
-                    request(host, "call/debug_watch_probe", json.dumps([count + 4]))
-                except AssertionError as error:
-                    assert "development patch panicked" in str(error), error
-                else:
-                    raise AssertionError("panicking call committed")
-                state = (state[0], state[1], state[2] + 2)
-                assert status() == state, (status(), state)
-                probe(stream, count + 4, 1000000, "test")
-                chat.write_text(original)
+                fixture = root / "module/src/watch_fixture.rs"
+                key = count + 4
+                for edit, error_message in [
+                    (PROBE.replace("Ok(())", "check_written(ctx, id)") + REFUSAL, "refusing test"),
+                    (PROBE.replace("Ok(())", 'panic!("watch fault")'), "development patch panicked"),
+                ]:
+                    fixture.write_text(edit)
+                    wait(lambda: status() != state, 600)
+                    state = (state[0], state[1], state[2] + 1)
+                    assert status() == state, "the reducer edit must patch"
+                    for _ in range(2):
+                        try:
+                            request(host, "call/debug_watch_probe", json.dumps([key]))
+                        except AssertionError as error:
+                            assert error_message in str(error), error
+                        else:
+                            raise AssertionError("failed call committed")
+                        assert status() == state, "a failed call must keep its patch"
+                        for table in ("watch_probe", "volatile_watch_probe"):
+                            sql = f"SELECT id FROM {table} WHERE id = {key}"
+                            assert not json.loads(request(host, "sql", sql))[0]["rows"]
+                fixture.write_text(PROBE)
                 wait(lambda: status() != state, 600)
                 state = (state[0], state[1], state[2] + 1)
                 assert status() == state
-                print("stale revision refused and panic cleared", flush=True)
+                # A different key first exposes any delta leaked by a rolled-back call.
+                probe(stream, key + 1, 1000000, "test")
+                probe(stream, key, 1000000, "test")
+                print("stale revision refused, reducer refusal and panic rolled back", flush=True)
     assert status() == state, "Ctrl+C must leave the Shard running"
 
 

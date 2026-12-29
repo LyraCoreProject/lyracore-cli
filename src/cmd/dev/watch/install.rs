@@ -63,26 +63,18 @@ pub(super) struct Host {
     shard: String,
     generation: u64,
     patch_revision: u64,
-    program: String,
+    pub(super) program: String,
     #[serde(default)]
-    patch_panicked: bool,
+    patch_abi: u32,
+    pub(super) load_address: Option<usize>,
 }
 
 impl Host {
-    pub(super) fn cleared_after_panic(&self, last: &Self) -> bool {
-        self.patch_panicked
-            && self.session == last.session
-            && self.shard == last.shard
-            && self.program == last.program
-            && self.generation == last.generation
-            && self.patch_revision == last.patch_revision + 1
-    }
-
-    pub(super) fn patch_program(&self) -> Option<&str> {
-        ["replace", "clear"]
-            .iter()
-            .all(|kind| self.kinds.iter().any(|k| k == kind))
-            .then_some(self.program.as_str())
+    pub(super) fn supports_patches(&self) -> bool {
+        self.patch_abi == 2
+            && ["replace", "clear"]
+                .iter()
+                .all(|kind| self.kinds.iter().any(|k| k == kind))
     }
 }
 
@@ -98,6 +90,7 @@ struct Receipt {
     artifact: String,
     columns_changed: bool,
     pause_us: u64,
+    load_address: Option<usize>,
 }
 
 pub(super) struct Client<'a> {
@@ -234,7 +227,9 @@ impl<'a> Client<'a> {
         host.generation = reply.generation;
         host.patch_revision = reply.patch_revision;
         host.program = reply.program;
-        host.patch_panicked = false;
+        if kind == "whole" {
+            host.load_address = reply.load_address;
+        }
         Ok((reply.columns_changed, reply.pause_us))
     }
 }

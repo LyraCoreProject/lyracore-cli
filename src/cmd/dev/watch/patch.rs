@@ -1,369 +1,383 @@
-//! The compiler builds independent function bodies behind a small C interface.
-//! A body that needs other Module code goes through the normal whole build.
-use super::*;
-use quote::ToTokens;
-use sha2::{Digest, Sha256};
-use std::ops::Range;
-use syn::{FnArg, Item, ItemFn, Pat, ReturnType};
+//! The frozen whole build owns the values and code a patch can name. Each patch
+//! replaces every body changed since that build, including changes from earlier saves.
+mod delta;
+mod mini;
+mod public;
+mod redirect;
+mod tree;
 
-const DISPATCH: &str = include_str!("dispatch.rs.in");
+use super::*;
+use std::collections::HashSet;
+use tree::{Summary, Tree};
 
 pub(super) enum Edit {
-    Whole,
+    Whole(String),
     Clear,
     Replace(PathBuf),
 }
 
+struct Source {
+    text: String,
+    slots: HashMap<usize, u32>,
+}
+
 pub(super) struct Base {
     snapshot: Snapshot,
-    sources: BTreeMap<PathBuf, (u32, String)>,
-}
-
-struct Rule {
-    slot: u32,
-    body: Range<usize>,
-    hook: String,
-    adapter: String,
-}
-
-fn integer(ty: &str) -> bool {
-    matches!(
-        ty,
-        "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize"
-    )
-}
-
-fn rule(item: &ItemFn, slot: u32) -> Option<Rule> {
-    let sig = &item.sig;
-    if sig.asyncness.is_some()
-        || sig.abi.is_some()
-        || sig.constness.is_some()
-        || sig.unsafety.is_some()
-        || sig.variadic.is_some()
-        || !sig.generics.params.is_empty()
-        || sig.generics.where_clause.is_some()
-        || item.attrs.iter().any(|a| !a.path().is_ident("doc"))
-    {
-        return None;
-    }
-    let mut words = Vec::new();
-    let mut arguments = Vec::new();
-    for input in &sig.inputs {
-        let FnArg::Typed(input) = input else {
-            return None;
-        };
-        let Pat::Ident(pattern) = &*input.pat else {
-            return None;
-        };
-        if pattern.by_ref.is_some() || pattern.subpat.is_some() || !input.attrs.is_empty() {
-            return None;
-        }
-        let name = &pattern.ident;
-        let index = words.len();
-        let ty = input.ty.to_token_stream().to_string();
-        let arg = match ty.as_str() {
-            "& str" => {
-                words.push(format!("{name}.as_ptr() as u64"));
-                words.push(format!("{name}.len() as u64"));
-                format!("unsafe {{ std::str::from_utf8_unchecked(std::slice::from_raw_parts(*args.add({index}) as *const u8, *args.add({}) as usize)) }}",index+1)
-            }
-            "bool" => {
-                words.push(format!("{name} as u64"));
-                format!("unsafe {{ *args.add({index}) != 0 }}")
-            }
-            _ if integer(&ty) => {
-                words.push(format!("{name} as u64"));
-                format!("unsafe {{ *args.add({index}) as {ty} }}")
-            }
-            _ => return None,
-        };
-        arguments.push(arg);
-    }
-    let ReturnType::Type(_, ty) = &sig.output else {
-        return None;
-    };
-    let ty = ty.to_token_stream().to_string();
-    let (convert, output) = match ty.as_str() {
-        "String" => (
-            "__text.unwrap()".into(),
-            "emit(context, value.as_ptr(), value.len());",
-        ),
-        "Option < String >" => (
-            "__text".into(),
-            "if let Some(s) = value { emit(context, s.as_ptr(), s.len()); }",
-        ),
-        "bool" => ("__number != 0".into(), "unsafe { *out = value as u64; }"),
-        _ if integer(&ty) => (
-            format!("__number as {ty}"),
-            "unsafe { *out = value as u64; }",
-        ),
-        _ => return None,
-    };
-    let hook = format!(
-        "if let Some(__rule) = crate::__lyra_live::lookup({slot}) {{
-        let (__number,__text) = crate::__lyra_live::call(__rule,&[{}]); return {convert}; }}",
-        words.join(",")
-    );
-    let adapter = format!(
-        r#"
-        pub unsafe extern "C" fn run(args:*const u64,out:*mut u64,context:*mut (),emit:extern "C" fn(*mut (),*const u8,usize))->bool {{
-            std::panic::catch_unwind(|| {{
-                let value = {}({});
-                {output}
-            }}).is_ok()
-        }}"#,
-        sig.ident,
-        arguments.join(",")
-    );
-    let body = item.block.brace_token.span.join().byte_range();
-    Some(Rule {
-        slot,
-        body,
-        hook,
-        adapter,
-    })
-}
-
-fn parse(text: &str, start: u32) -> Option<(syn::File, Vec<Rule>)> {
-    let file = syn::parse_file(text).ok()?;
-    let mut rules = Vec::new();
-    for item in &file.items {
-        if let Item::Fn(function) = item {
-            if let Some(rule) = rule(function, start + rules.len() as u32) {
-                if !text.get(rule.body.clone())?.starts_with('{') {
-                    return None;
-                }
-                rules.push(rule);
-            }
-        }
-    }
-    Some((file, rules))
+    tree: Tree,
+    sources: HashMap<PathBuf, Source>,
 }
 
 impl Base {
-    pub(super) fn prepare(project: &ProjectLayout, snapshot: &Snapshot) -> Result<Self> {
+    pub(super) fn prepare(
+        project: &ProjectLayout,
+        snapshot: &Snapshot,
+        crates: &[String],
+    ) -> Result<Self> {
         let root = source::root(project);
-        let mut sources = BTreeMap::new();
-        let mut slot = 0;
+        let copy = |path: &Path| root.join(path.strip_prefix(&project.root).unwrap());
+        let mut sources = HashMap::new();
+        let mut summaries = HashMap::new();
         for path in snapshot.keys().filter(|path| {
             path.starts_with(project.module_sources())
                 && path.extension().is_some_and(|s| s == "rs")
                 && path.is_file()
         }) {
-            let copy = root.join(path.strip_prefix(&project.root).unwrap());
-            let text = fs::read_to_string(&copy)?;
-            let Some((_, rules)) = parse(&text, slot) else {
+            let text = fs::read_to_string(copy(path))?;
+            summaries.insert(path.clone(), Summary::of(&text));
+            sources.insert(
+                path.clone(),
+                Source {
+                    text,
+                    slots: HashMap::new(),
+                },
+            );
+        }
+        let features = enabled(
+            &fs::read_to_string(copy(&project.module_manifest()))?,
+            ProjectLayout::DEPLOY_FEATURES.trim_start_matches("--features="),
+        );
+        let tree = Tree::read(
+            &project.module_sources().join("lib.rs"),
+            &features,
+            &mut |path| summaries.get(path),
+        );
+        let mut count = 0;
+        let mut total = 0;
+        for path in snapshot.keys() {
+            let Some(unit) = tree.files.get(path) else {
                 continue;
             };
-            if rules.is_empty() {
+            if unit.test_only {
                 continue;
             }
-            let mut instrumented = text.clone();
-            for rule in rules.iter().rev() {
-                instrumented.insert_str(rule.body.start + 1, &rule.hook);
+            let source = sources.get_mut(path).unwrap();
+            let Ok(file) = syn::parse_file(&source.text) else {
+                continue;
+            };
+            let mut edits = Vec::new();
+            if !unit.gated {
+                source.slots = delta::instrument(&file, &mut edits, &mut count, &mut total);
             }
-            fs::write(copy, instrumented)?;
-            sources.insert(path.clone(), (slot, text));
-            slot += rules.len() as u32;
+            let opened = public::public(&source.text, &tree.macros, crates, &file, edits);
+            fs::write(copy(path), opened)?;
         }
         let lib = root.join("module/src/lib.rs");
         let mut text = fs::read_to_string(&lib)?;
         text.push('\n');
-        text.push_str(DISPATCH);
+        text.push_str(&include_str!("dispatch.rs.in").replace("__SLOTS__", &count.to_string()));
         fs::write(lib, text)?;
-        println!("Prepared {slot} function bodies for development reload.");
+        println!("Prepared {count} of {total} function bodies for development reload.");
         Ok(Self {
             snapshot: snapshot.clone(),
             sources,
+            tree,
         })
     }
 
-    fn changed(&self, snapshot: &Snapshot) -> Option<Vec<(u32, String)>> {
-        if self.snapshot.keys().ne(snapshot.keys()) {
-            return None;
-        }
-        let mut edits = Vec::new();
-        for (path, hash) in snapshot {
-            if self.snapshot.get(path) == Some(hash) {
+    fn changes(&self, project: &ProjectLayout, snapshot: &Snapshot) -> Result<mini::Plan> {
+        let lookup = |module: &[String]| {
+            self.tree
+                .modules
+                .get(module)
+                .and_then(|path| self.sources.get(path))
+                .map(|source| source.text.clone())
+        };
+        let changed = snapshot
+            .iter()
+            .filter(|(path, hash)| self.snapshot.get(*path) != Some(*hash))
+            .map(|(path, _)| path)
+            .chain(
+                self.snapshot
+                    .keys()
+                    .filter(|path| !snapshot.contains_key(*path)),
+            );
+        let mut patch = mini::Patch::default();
+        for path in changed {
+            let shown = path.strip_prefix(&project.root).unwrap_or(path).display();
+            let Some(unit) = self.tree.files.get(path) else {
+                return Ok(mini::Plan::Whole(format!(
+                    "{shown} changed outside a known Module file"
+                )));
+            };
+            if unit.test_only {
                 continue;
             }
-            let (start, original) = self.sources.get(path)?;
-            let current = fs::read_to_string(path).ok()?;
-            if blake3::hash(current.as_bytes()) != *hash {
-                return None;
+            if unit.gated {
+                return Ok(mini::Plan::Whole(format!(
+                    "{shown} is behind an unknown cfg"
+                )));
             }
-            edits.extend(changes(original, &current, *start)?);
-            if edits.len() > 256 {
-                return None;
+            if !snapshot.contains_key(path) {
+                return Ok(mini::Plan::Whole(format!("{shown} was removed")));
+            }
+            let current = fs::read_to_string(path)?;
+            if blake3::hash(current.as_bytes()) != snapshot[path] {
+                return Err(Error::Process(format!(
+                    "{shown} changed during the snapshot"
+                )));
+            }
+            let base = &self.sources[path];
+            match delta::delta(
+                &base.text,
+                &current,
+                &unit.module,
+                "__lyra_lookup",
+                &lookup,
+                &self.tree.macros,
+                &|at| base.slots.get(&at).copied(),
+            ) {
+                delta::Outcome::Broken(error) => {
+                    return Err(Error::Process(format!("{shown}:{error}")))
+                }
+                delta::Outcome::Rebuild(why) => {
+                    return Ok(mini::Plan::Whole(format!("{shown}: {why}")))
+                }
+                delta::Outcome::Unchanged => {}
+                delta::Outcome::Patch { text, functions } => {
+                    let first = base
+                        .slots
+                        .values()
+                        .copied()
+                        .min()
+                        .expect("a replacement has a slot");
+                    patch.files.push(mini::Change {
+                        path: path
+                            .strip_prefix(project.module_sources())
+                            .unwrap()
+                            .to_owned(),
+                        text,
+                        first,
+                        last: first + base.slots.len() as u32 - 1,
+                    });
+                    patch.functions += functions;
+                }
             }
         }
-        Some(edits)
+        if patch.functions > 256 {
+            return Ok(mini::Plan::Whole(format!(
+                "{} changed functions exceed the limit of 256",
+                patch.functions
+            )));
+        }
+        Ok(mini::Plan::Patch(patch))
     }
 
     pub(super) fn build(
         &self,
         project: &ProjectLayout,
         snapshot: &Snapshot,
-        program: &str,
+        host: &Host,
         runner: &dyn ProcessRunner,
     ) -> Result<Edit> {
-        let Some(changes) = self.changed(snapshot) else {
-            return Ok(Edit::Whole);
-        };
-        if changes.is_empty() {
-            println!("Restoring the last whole build.");
-            return Ok(Edit::Clear);
-        }
-        println!("Building {} changed function(s)...", changes.len());
-        let dir = project.state_dir.join("dev-native-patch");
-        crate::project::create_private_dir(&dir)?;
-        let input = dir.join("lib.rs");
-        let output = dir
-            .join("patch")
-            .with_extension(std::env::consts::DLL_EXTENSION);
-        fs::write(&input, library(program, &changes))?;
-        let command = preflight::module_command(project, "rustc")
-            .arg("--edition=2021")
-            .arg("--crate-type=cdylib")
-            .arg("-Cstrip=symbols")
-            .arg("-Cpanic=unwind")
-            .arg(input.to_string_lossy())
-            .arg("-o")
-            .arg(output.to_string_lossy());
-        if runner.run_and_wait(&command).is_err() {
-            println!("The edited body needs the Module. Checking the whole build.");
-            return Ok(Edit::Whole);
-        }
-        Ok(Edit::Replace(output))
-    }
-}
-
-// State and location-sensitive macros belong to the original crate.
-fn needs_crate(tokens: proc_macro2::TokenStream) -> bool {
-    tokens.into_iter().any(|token| match token {
-        proc_macro2::TokenTree::Group(group) => needs_crate(group.stream()),
-        proc_macro2::TokenTree::Ident(name) => matches!(
-            name.to_string().as_str(),
-            "static"
-                | "unsafe"
-                | "thread_local"
-                | "macro_rules"
-                | "cfg"
-                | "cfg_attr"
-                | "env"
-                | "option_env"
-                | "include"
-                | "include_str"
-                | "include_bytes"
-                | "module_path"
-                | "line"
-                | "file"
-                | "column"
-                | "super"
-                | "crate"
-        ),
-        _ => false,
-    })
-}
-
-fn changes(old: &str, new: &str, start: u32) -> Option<Vec<(u32, String)>> {
-    let (_, before) = parse(old, start)?;
-    let (file, after) = parse(new, start)?;
-    if before.len() != after.len() {
-        return None;
-    }
-    let (mut left, mut right) = (0, 0);
-    let mut changed = Vec::new();
-    for (a, b) in before.iter().zip(&after) {
-        if old.get(left..a.body.start)? != new.get(right..b.body.start)? {
-            return None;
-        }
-        left = a.body.end;
-        right = b.body.end;
-        let body = new.get(b.body.clone())?;
-        if old.get(a.body.clone())? == body {
-            continue;
-        }
-        let function = file.items.iter().find_map(|item| match item {
-            Item::Fn(f) if f.block.brace_token.span.join().byte_range() == b.body => Some(f),
-            _ => None,
-        })?;
-        if needs_crate(function.block.to_token_stream())
-            || needs_crate(old.get(a.body.clone())?.parse().ok()?)
-        {
-            return None;
-        }
-        let mut code = String::new();
-        for item in &file.items {
-            if let Item::Const(c) = item {
-                if c.attrs.is_empty()
-                    && integer(&c.ty.to_token_stream().to_string())
-                    && body.contains(&c.ident.to_string())
-                {
-                    code.push_str(&c.to_token_stream().to_string());
+        match self.changes(project, snapshot)? {
+            mini::Plan::Whole(why) => Ok(Edit::Whole(why)),
+            mini::Plan::Patch(patch) if patch.functions == 0 => {
+                println!("Restoring the last whole build.");
+                Ok(Edit::Clear)
+            }
+            mini::Plan::Patch(patch) => {
+                println!("Building {} changed function(s)...", patch.functions);
+                let dir = project.state_dir.join("dev-native-patch");
+                crate::project::create_private_dir(&dir)?;
+                let input = patch.write(&dir, &host.program)?;
+                let output = dir
+                    .join("patch")
+                    .with_extension(std::env::consts::DLL_EXTENSION);
+                match super::link::compile(project, runner, &input, &output, host.load_address) {
+                    Ok(()) => Ok(Edit::Replace(output)),
+                    Err(error) if mistake(&error.to_string()) => Err(error),
+                    Err(error) => Ok(Edit::Whole(format!("the patch could not compile: {error}"))),
                 }
             }
         }
-        code.push_str(&function.to_token_stream().to_string());
-        code.push_str(&b.adapter);
-        changed.push((b.slot, code));
     }
-    (old.get(left..)? == new.get(right..)?).then_some(changed)
 }
 
-fn library(program: &str, changes: &[(u32, String)]) -> String {
-    let base: [u8; 32] = Sha256::digest(program.as_bytes()).into();
-    let mut text = format!("#![allow(unused)]\n#[unsafe(no_mangle)] pub static lyracore_base_v1: [u8;32] = {base:?};\n");
-    for (slot, body) in changes {
-        text.push_str(&format!("mod slot{slot} {{ {body} }}\n"));
+/// Errors that say the edited code is wrong wherever it is compiled: types, borrows, arguments,
+/// fields and patterns.
+const MISTAKES: &[&str] = &[
+    "E0004", "E0005", "E0023", "E0026", "E0027", "E0029", "E0040", "E0054", "E0057", "E0060",
+    "E0061", "E0062", "E0063", "E0069", "E0070", "E0071", "E0107", "E0277", "E0282", "E0283",
+    "E0308", "E0369", "E0373", "E0381", "E0382", "E0384", "E0499", "E0502", "E0503", "E0505",
+    "E0506", "E0507", "E0515", "E0559", "E0560", "E0596", "E0597", "E0599", "E0600", "E0604",
+    "E0605", "E0606", "E0607", "E0608", "E0609", "E0610", "E0614", "E0615", "E0618", "E0620",
+    "E0716",
+];
+
+/// A missing import can be the fault of the generated crate. Check the whole build then.
+fn mistake(output: &str) -> bool {
+    let mut coded = false;
+    for line in output.lines() {
+        let Some(rest) = line.strip_prefix("error") else {
+            continue;
+        };
+        match rest.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+            Some((code, _)) if MISTAKES.contains(&code) => coded = true,
+            Some(_) => return false,
+            None if rest.starts_with(": could not compile") || rest.starts_with(": aborting") => {}
+            None => return false,
+        }
     }
-    text.push_str("#[unsafe(no_mangle)] pub extern \"C\" fn lyracore_lookup_v1(slot:u32)->*const () { match slot {\n");
-    for (slot, _) in changes {
-        text.push_str(&format!("{slot}=>slot{slot}::run as *const (),\n"));
+    coded && !output.contains("private") && !output.contains("in scope")
+}
+
+fn sections(manifest: &str, wanted: impl Fn(&str) -> bool) -> String {
+    let mut out = String::new();
+    let mut inside = false;
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            inside = wanted(trimmed);
+        }
+        if inside {
+            out += line;
+            out.push('\n');
+        }
     }
-    text.push_str("_=>std::ptr::null(), } }");
-    text
+    out
+}
+
+/// A false negative would lose edits. Treat uncertain feature names as enabled.
+fn enabled(manifest: &str, wanted: &str) -> HashSet<String> {
+    // Each feature and the quoted names in its list, which can span lines.
+    let mut implied: Vec<(String, Vec<String>)> = Vec::new();
+    for line in sections(manifest, |header| header == "[features]").lines() {
+        let line = line.split('#').next().unwrap_or_default();
+        let quoted = |c| c == '"' || c == '\'';
+        let list = match line.split_once('=') {
+            Some((name, list)) => {
+                implied.push((name.trim().trim_matches(quoted).to_owned(), Vec::new()));
+                list
+            }
+            None => line,
+        };
+        if let Some((_, names)) = implied.last_mut() {
+            names.extend(list.split(quoted).skip(1).step_by(2).map(str::to_owned));
+        }
+    }
+    let mut on = HashSet::new();
+    let mut next: Vec<String> = wanted.split(',').map(str::to_owned).collect();
+    next.push("default".to_owned());
+    while let Some(feature) = next.pop() {
+        if !on.insert(feature.clone()) {
+            continue;
+        }
+        let names = implied.iter().find(|(name, _)| *name == feature);
+        for name in names.iter().flat_map(|(_, names)| names) {
+            // `dependency/feature` turns on the feature an optional dependency is, and
+            // `dep:dependency` does not.
+            if !name.starts_with("dep:") {
+                let name = name.split('/').next().unwrap_or_default();
+                next.push(name.trim_end_matches('?').to_owned());
+            }
+        }
+    }
+    on
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_slot_is_stable_across_unicode_and_an_edit_to_an_earlier_body() {
-        let old =
-            "// Ω\nfn a(i:u32)->u32 { i }\nfn b(msg:&str)->Option<String> { Some(msg.into()) }";
-        let new = old
-            .replace("{ i }", "{ i + 7 }")
-            .replace("Some(msg.into())", "None");
-        let edits = changes(old, &new, 2).unwrap();
-        assert_eq!(
-            edits.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(),
-            vec![2, 3]
-        );
-        assert_eq!(changes(old, old, 2).unwrap().len(), 0);
-        let patch = library("program", &edits);
-        syn::parse_file(&patch).unwrap();
-        assert!(patch.contains("from_utf8_unchecked"));
-        assert!(patch.contains("catch_unwind"));
+    fn fixture() -> (tempfile::TempDir, ProjectLayout) {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(dir.path().join("Cargo.toml"), "[workspace]").unwrap();
+        let project = ProjectLayout::from_root(dir.path()).unwrap();
+        project.ensure_dirs().unwrap();
+        fs::create_dir_all(project.module_sources()).unwrap();
+        fs::write(project.module_manifest(), "[features]\ndebug_reducers = []").unwrap();
+        fs::write(
+            project.module_sources().join("lib.rs"),
+            "#[cfg(feature=\"debug_reducers\")] mod rules;",
+        )
+        .unwrap();
+        (dir, project)
+    }
+
+    fn prepare(project: &ProjectLayout) -> Base {
+        let before = snapshot(&project.root, &source_roots(project)).unwrap();
+        source::freeze(project, &before, &[]).unwrap();
+        Base::prepare(project, &before, &[]).unwrap()
     }
 
     #[test]
-    fn non_body_edits_and_unsupported_signatures_require_a_whole_build() {
-        let base = "fn hit(x:u32)->u32 { x }";
-        for changed in [
-            base.replace("u32", "i32"),
-            format!("{base}\nstruct Added;"),
-            format!("#[inline]\n{base}"),
-        ] {
-            assert!(changes(base, &changed, 0).is_none());
-        }
-        for old in [
-            "fn generic<T>(x:T)->T { x }",
-            "fn f(x:&Player)->u32 { x.health }",
-            "#[inline] fn i(x:u32)->u32 { x }",
-        ] {
-            assert!(changes(old, &old.replace("{ x", "{ 1 + x"), 0).is_none());
-        }
+    fn slots_follow_the_original_bodies_across_helpers_and_multibyte_edits() {
+        let (_dir, project) = fixture();
+        let rules = project.module_sources().join("rules.rs");
+        let old = r#"// Ω
+struct Unit { power:u32 }
+impl Unit { fn hit(&mut self, (a,b):(u32,u32)) { self.power += a + b; } }
+#[spacetimedb::reducer]
+fn swing(ctx:&ReducerContext) { crate::fight(ctx, 2); }
+fn free(_:u32) -> u32 { 3 }
+"#;
+        fs::write(&rules, old).unwrap();
+        let base = prepare(&project);
+        let opened =
+            fs::read_to_string(source::root(&project).join("module/src/rules.rs")).unwrap();
+        assert!(opened.contains("pub struct Unit { pub power:u32 }"));
+        assert!(opened.contains("lookup(0)"));
+        assert!(opened.contains("lookup(1)"));
+        assert!(opened.contains("lookup(2)"));
+        syn::parse_file(&opened).unwrap();
+        assert_eq!(fs::read_to_string(&rules).unwrap(), old);
+        let new = old
+            .replace("a + b", "a * b + 9")
+            .replace("ctx, 2", "ctx, twice(2)");
+        fs::write(&rules, format!("fn twice(x:u32)->u32 {{ 2*x }}\n{new}")).unwrap();
+        let after = snapshot(&project.root, &source_roots(&project)).unwrap();
+        let mini::Plan::Patch(patch) = base.changes(&project, &after).unwrap() else {
+            panic!("expected a patch")
+        };
+        assert_eq!(patch.functions, 2);
+        let text = &patch.files[0].text;
+        syn::parse_file(text).unwrap();
+        assert!(text.contains("0 =>"));
+        assert!(text.contains("1 =>"));
+        assert!(!text.contains("2 =>"));
+        assert!(text.contains("fn twice"));
+        assert!(text.contains("::lyracore_module::fight"));
+        let file = patch.write(&project.state_dir, "base").unwrap();
+        let entry = fs::read_to_string(file).unwrap();
+        syn::parse_file(&entry).unwrap();
+        assert!(entry.contains("0..=2 => changed_0::__lyra_lookup(slot)"));
+    }
+
+    #[test]
+    fn syntax_errors_keep_the_base_for_the_next_save() {
+        let (_dir, project) = fixture();
+        let file = project.module_sources().join("rules.rs");
+        fs::write(&file, "fn hit()->u32 { 1 }").unwrap();
+        let base = prepare(&project);
+        let changes = || {
+            base.changes(
+                &project,
+                &snapshot(&project.root, &source_roots(&project)).unwrap(),
+            )
+        };
+        fs::write(&file, "fn hit()->u32 {").unwrap();
+        assert!(changes().err().unwrap().to_string().contains("rules.rs:1:"));
+        fs::write(&file, "fn hit()->u32 { 2 }").unwrap();
+        assert!(matches!(changes(),Ok(mini::Plan::Patch(patch)) if patch.functions==1));
     }
 }
