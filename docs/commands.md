@@ -1348,9 +1348,11 @@ Cargo settings. Build errors leave the running rules intact. Save again after fi
 
 The CLI stages immutable libraries under `.lyracore/dev-native-rules`. Keep this directory
 with the development database. The Host opens the last whole install again on restart.
-Requests carry digests only. A lost response is looked up by request ID. After an install
-that adds a table or columns the watcher calls `debug_repair_after_publish`. A failed repair
-remains due at the next reload. If the Host refuses a schema change, restore the old definition
+Requests carry digests only. If the Host does not answer an install, the watcher sends the same
+request ID again, and the Host carries it out once. A status request waits 5 seconds and is then
+sent again on a new connection. The watcher names every step that takes longer than 3 seconds.
+After an install that adds a table or columns the watcher calls `debug_repair_after_publish`. A
+failed repair remains due at the next reload. If the Host refuses a schema change, restore the old definition
 or make the change additive. Watch never clears your database.
 
 ### Patched functions

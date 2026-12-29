@@ -3,6 +3,13 @@
 use crate::{Error, Result};
 use std::time::Duration;
 
+/// How long one GET waits. The caller asks again on a new connection.
+const ANSWER: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(5)
+};
+
 pub trait HttpClient {
     #[cfg(not(test))]
     fn get_json(&self, url: &str, bearer: &str) -> Result<String>;
@@ -68,7 +75,7 @@ impl LoopbackHttpClient {
                 ureq::Error::Timeout(_) => "request timed out".into(),
                 _ => "HTTP request failed".into(),
             };
-            Error::Http(format!(
+            Error::NoAnswer(format!(
                 "cannot complete request to {url}: {reason}{unknown}"
             ))
         })?;
@@ -78,7 +85,7 @@ impl LoopbackHttpClient {
             .with_config()
             .limit(1024 * 1024)
             .read_to_string()
-            .map_err(|_| Error::Http(format!("cannot read response from {url}{unknown}")))?;
+            .map_err(|_| Error::NoAnswer(format!("cannot read response from {url}{unknown}")))?;
         if status.is_success() {
             return Ok(body);
         }
@@ -102,14 +109,7 @@ impl LoopbackHttpClient {
 
 impl HttpClient for LoopbackHttpClient {
     fn get_json(&self, url: &str, bearer: &str) -> Result<String> {
-        self.request(
-            "GET",
-            url,
-            Some(bearer),
-            "application/json",
-            &[],
-            Duration::from_secs(180),
-        )
+        self.request("GET", url, Some(bearer), "application/json", &[], ANSWER)
     }
 
     fn post_json(&self, url: &str, bearer: Option<&str>, body: &str) -> Result<String> {

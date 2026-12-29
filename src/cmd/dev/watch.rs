@@ -17,6 +17,8 @@ const POLL: Duration = Duration::from_millis(50);
 const DEBOUNCE: Duration = Duration::from_millis(100);
 // The coarsest modification time a supported filesystem keeps.
 const TIMESTAMP_GRAIN: Duration = Duration::from_secs(2);
+/// How long a step may take before the watcher says what it waits for.
+const SILENCE: Duration = Duration::from_secs(3);
 
 type Snapshot = BTreeMap<PathBuf, blake3::Hash>;
 
@@ -123,6 +125,33 @@ impl DevManager {
             sleep(POLL);
         }
     }
+}
+
+/// Runs one step of the watcher, and names it in the terminal if it does not end.
+fn step<T>(what: &str, work: impl FnOnce() -> T) -> T {
+    step_with(&|line| eprintln!("{line}"), SILENCE, what, work)
+}
+
+fn step_with<T>(
+    say: &(dyn Fn(String) + Sync),
+    silence: Duration,
+    what: &str,
+    work: impl FnOnce() -> T,
+) -> T {
+    std::thread::scope(|scope| {
+        let (done, running) = mpsc::channel::<()>();
+        scope.spawn(move || {
+            let (start, mut wait) = (Instant::now(), silence);
+            while running.recv_timeout(wait) == Err(mpsc::RecvTimeoutError::Timeout) {
+                let waited = start.elapsed();
+                say(format!("Still {what} after {} s.", waited.as_secs()));
+                wait = waited;
+            }
+        });
+        let result = work();
+        drop(done);
+        result
+    })
 }
 
 fn require_reload_checkout(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<()> {
@@ -276,7 +305,7 @@ impl Reload {
         });
         if fast {
             if let (Some(base), Some(host)) = (&self.base, &self.host) {
-                match base.build(project, before, runner)? {
+                match step("building the patch", || base.build(project, before, runner))? {
                     patch::Edit::Clear => {
                         return Ok(Candidate {
                             kind: "clear",
@@ -287,7 +316,9 @@ impl Reload {
                     }
                     patch::Edit::Replace(path) => {
                         metadata["base"] = host.program.as_str().into();
-                        let artifact = install::stage(project, &path, &self.platform, &metadata)?;
+                        let artifact = step("writing the patch to disk", || {
+                            install::stage(project, &path, &self.platform, &metadata)
+                        })?;
                         return Ok(Candidate {
                             kind: "replace",
                             source,
@@ -304,7 +335,9 @@ impl Reload {
         let mut base = if fast {
             fs::write(linker_script(project), NO_METADATA)?;
             let last = self.base.take();
-            Some(patch::Base::prepare(project, before, &self.crates, last)?)
+            Some(step("preparing the source", || {
+                patch::Base::prepare(project, before, &self.crates, last)
+            })?)
         } else {
             None
         };
@@ -321,9 +354,13 @@ impl Reload {
         }
         result
             .map_err(|error| Error::Process(format!("Build failed. No rules changed.\n{error}")))?;
-        let artifact = install::stage(project, &library(project), &self.platform, &metadata)?;
+        let artifact = step("writing the rules to disk", || {
+            install::stage(project, &library(project), &self.platform, &metadata)
+        })?;
         if let Some(base) = &mut base {
-            base.rules = Some(link::Rules::read(project, runner, &name, &self.crates)?);
+            base.rules = Some(step("reading the names in the rules", || {
+                link::Rules::read(project, runner, &name, &self.crates)
+            })?);
         }
         Ok(Candidate {
             kind: "whole",
@@ -355,7 +392,9 @@ impl Reload {
     }
 
     fn snapshot(&mut self, project: &ProjectLayout) -> Result<Snapshot> {
-        snapshot_with(&project.root, &self.roots, &mut self.seen)
+        step("reading the watched source", || {
+            snapshot_with(&project.root, &self.roots, &mut self.seen)
+        })
     }
 
     /// False means sources changed during compilation; retry after they settle.
@@ -396,7 +435,7 @@ impl Reload {
         let build = total.elapsed();
         let client = Client::new(project, inspector, http)?;
         let pause = if let Some(host) = &mut self.host {
-            let (changed, pause) = match client.install(host,kind,&source,&artifact) {
+            let (changed, pause) = match step("waiting for the Host to install the rules", || client.install(host,kind,&source,&artifact)) {
                 Ok(receipt) => receipt,
                 Err(error) if kind!="whole" && client.status().is_ok_and(|status|status==*host) => {
                     eprintln!("Patch refused, rebuilding whole rules. {error}");
@@ -413,7 +452,9 @@ impl Reload {
             }
             pause
         } else {
-            self.host = Some(client.create(&artifact)?);
+            self.host = Some(step("waiting for the Host to create the Shard", || {
+                client.create(&artifact)
+            })?);
             0
         };
         if kind == "whole" {
@@ -422,7 +463,7 @@ impl Reload {
         }
         self.installed_sources = before;
         if self.repair_due {
-            repair(project, runner, http).map_err(|error| {
+            step("repairing the tables", || repair(project, runner, http)).map_err(|error| {
                 Error::Process(format!(
                     "Rules installed. Repair failed, the next reload runs it again.\n{error}"
                 ))
@@ -445,7 +486,9 @@ impl Reload {
         http: &dyn HttpClient,
     ) -> Result<()> {
         if let Some(host) = &mut self.host {
-            let current = Client::new(project, inspector, http)?.status()?;
+            let current = step("asking the Host for its status", || {
+                Client::new(project, inspector, http)?.status()
+            })?;
             if *host != current {
                 return Err(Error::Process("Host session or installed rules changed. Restart `lyracore dev watch` to reattach.".into()));
             }
@@ -583,8 +626,7 @@ fn monitored_build<T>(
         });
         let built = build();
         let _ = stop.send(());
-        let stale = monitor
-            .join()
+        let stale = step("reading the watched source", || monitor.join())
             .map_err(|_| Error::Process("source monitor stopped unexpectedly".into()))??;
         Ok((built, stale))
     })
@@ -835,9 +877,6 @@ mod tests {
             if !self.exists.get() {
                 return Err(Error::Http("answered HTTP 404".into()));
             }
-            if url.contains("?request_id=") {
-                return Ok(self.last.borrow().clone());
-            }
             Ok(serde_json::json!({"session":self.session.get().to_string(),"shard":"shard","protocol":1,"kinds":["whole","replace","clear"],"patch_abi":2,
                 "generation": self.generation.get(),"patch_revision":self.revision.get(),"program":"rules"}).to_string())
         }
@@ -861,6 +900,10 @@ mod tests {
                 return Err(Error::Http("incompatible table".into()));
             }
             let mut receipt: serde_json::Value = serde_json::from_str(body)?;
+            let last = self.last.borrow().clone();
+            if last.contains(receipt["request_id"].as_str().unwrap()) {
+                return Ok(last);
+            }
             assert_eq!(receipt["generation"], self.generation.get());
             assert_eq!(receipt["patch_revision"], self.revision.get());
             if receipt["kind"] == "whole" {
@@ -876,7 +919,7 @@ mod tests {
             receipt["program"] = "rules".into();
             self.last.replace(receipt.to_string());
             if self.lost.replace(false) {
-                return Err(Error::Http("connection reset".into()));
+                return Err(Error::NoAnswer("connection reset".into()));
             }
             Ok(receipt.to_string())
         }
@@ -1381,6 +1424,21 @@ mod tests {
     }
 
     #[test]
+    fn a_step_that_does_not_end_is_named_and_a_quick_one_is_not() {
+        let said = std::sync::Mutex::new(Vec::new());
+        let say = |line| said.lock().unwrap().push(line);
+        let silence = Duration::from_millis(50);
+        assert_eq!(step_with(&say, silence, "waiting", || 1), 1);
+        assert!(said.lock().unwrap().is_empty());
+        step_with(&say, silence, "waiting", || {
+            while said.lock().unwrap().len() < 2 {
+                sleep(Duration::from_millis(1));
+            }
+        });
+        assert_eq!(said.lock().unwrap()[0], "Still waiting after 0 s.");
+    }
+
+    #[test]
     fn a_lost_reply_uses_the_recorded_receipt_and_a_new_session_requires_reattach() {
         let mut fixture = Fixture::new();
         fixture.start();
@@ -1392,7 +1450,8 @@ mod tests {
         update(&mut reload).unwrap();
         fixture.http.lost.set(true);
         update(&mut reload).unwrap();
-        assert_eq!(fixture.publish_count(), 2);
+        assert_eq!(fixture.publish_count(), 3);
+        assert_eq!(fixture.http.generation.get(), 1);
         reload
             .check_host(fixture.project(), &inspector, &fixture.http)
             .unwrap();

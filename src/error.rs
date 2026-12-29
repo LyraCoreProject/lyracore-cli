@@ -33,6 +33,10 @@ pub enum Error {
     #[error("{0}")]
     Http(String),
 
+    /// No complete answer arrived, so the node may or may not have done what the request asked.
+    #[error("{0}")]
+    NoAnswer(String),
+
     /// `down` found the recorded PID belongs to something else. Never kill it.
     #[error("refusing to stop {component}: {explanation}")]
     ForeignProcess {
