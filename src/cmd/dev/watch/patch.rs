@@ -16,6 +16,11 @@ pub(super) enum Edit {
     Replace(PathBuf),
 }
 
+/// The number of a function is a constant in its code. A file gets its numbers in blocks, and the
+/// table of the crate has room, so a new function changes the code of its own file only.
+const FILE_SLOTS: u32 = 64;
+const CRATE_SLOTS: u32 = 1 << 16;
+
 struct Source {
     text: String,
     slots: HashMap<usize, u32>,
@@ -63,6 +68,7 @@ impl Base {
             &features,
             &mut |path| summaries.get(path),
         );
+        let mut next = 0u32;
         let mut count = 0;
         let mut total = 0;
         for path in snapshot.keys() {
@@ -78,7 +84,9 @@ impl Base {
             };
             let mut edits = Vec::new();
             if !unit.gated {
-                source.slots = delta::instrument(&file, &mut edits, &mut count, &mut total);
+                source.slots = delta::instrument(&file, &mut edits, &mut next, &mut total);
+                count += source.slots.len();
+                next = next.next_multiple_of(FILE_SLOTS);
             }
             let opened = public::public(&source.text, &tree.macros, crates, &file, edits);
             fs::write(copy(path), opened)?;
@@ -86,7 +94,10 @@ impl Base {
         let lib = root.join("module/src/lib.rs");
         let mut text = fs::read_to_string(&lib)?;
         text.push('\n');
-        text.push_str(&include_str!("dispatch.rs.in").replace("__SLOTS__", &count.to_string()));
+        text.push_str(
+            &include_str!("dispatch.rs.in")
+                .replace("__SLOTS__", &next.next_multiple_of(CRATE_SLOTS).to_string()),
+        );
         fs::write(lib, text)?;
         println!("Prepared {count} of {total} function bodies for development reload.");
         Ok(Self {
@@ -343,6 +354,23 @@ mod tests {
         let before = snapshot(&project.root, &source_roots(project)).unwrap();
         source::freeze(project, &before, &[]).unwrap();
         Base::prepare(project, &before, &[]).unwrap()
+    }
+
+    #[test]
+    fn a_new_function_leaves_the_code_of_other_files_alone() {
+        let (_dir, project) = fixture();
+        let sources = project.module_sources();
+        fs::write(sources.join("lib.rs"), "mod early;\nmod late;").unwrap();
+        fs::write(sources.join("early.rs"), "fn a() {}").unwrap();
+        fs::write(sources.join("late.rs"), "fn b() {}").unwrap();
+        let frozen = |name| {
+            prepare(&project);
+            fs::read_to_string(source::root(&project).join("module/src").join(name)).unwrap()
+        };
+        let before = (frozen("lib.rs"), frozen("late.rs"));
+        fs::write(sources.join("early.rs"), "fn a() {}\nfn new() {}").unwrap();
+        assert!(frozen("early.rs").contains("lookup(1)"));
+        assert_eq!((frozen("lib.rs"), frozen("late.rs")), before);
     }
 
     #[test]

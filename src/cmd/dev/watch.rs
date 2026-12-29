@@ -174,6 +174,14 @@ fn library(project: &ProjectLayout) -> PathBuf {
     ))
 }
 
+/// A Rust `dylib` carries the compiler's metadata, a quarter of the file. Patches read it from the
+/// `rlib`.
+const NO_METADATA: &str = "SECTIONS { /DISCARD/ : { *(.rustc) } } INSERT AFTER .comment;\n";
+
+fn linker_script(project: &ProjectLayout) -> PathBuf {
+    project.state_dir.join("dev-rules.ld")
+}
+
 /// `name` is what the loader calls the library, None for rules that take no patches. A patch
 /// finds its base by that name, and the Host keeps older builds loaded, so each build needs its own.
 fn build_command(project: &ProjectLayout, name: Option<&str>) -> CommandSpec {
@@ -198,7 +206,9 @@ fn build_command(project: &ProjectLayout, name: Option<&str>) -> CommandSpec {
     match name {
         Some(name) => command
             .arg("-Cprefer-dynamic=no")
-            .arg(format!("-Clink-arg=-Wl,-Bsymbolic,-soname,{name}")),
+            .arg(format!("-Clink-arg=-Wl,-Bsymbolic,-soname,{name}"))
+            .arg("-Clink-arg=-T")
+            .arg(format!("-Clink-arg={}", linker_script(project).display())),
         None => command,
     }
 }
@@ -285,6 +295,7 @@ impl Reload {
         println!("Building the whole development Module...");
         source::freeze(project, before, &self.stubs)?;
         let mut base = if fast {
+            fs::write(linker_script(project), NO_METADATA)?;
             Some(patch::Base::prepare(project, before, &self.crates)?)
         } else {
             None
