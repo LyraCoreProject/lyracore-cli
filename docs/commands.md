@@ -1829,3 +1829,23 @@ and stripped symbols. The CLI ran in release mode.
 The development profile uses the first setting. These are two warm edits per setting on a
 shared eight-thread machine with three Cargo jobs. One-minute load averages ranged from
 3.34 to 6.92 at the start of each edit. The comparison measures iteration time only.
+
+Run the manual loopback check on a machine with the pinned toolchain, CLI and patched Host.
+Use a scratch directory with room for a second source tree and the native Cargo target.
+The test uses the local development ports and a disposable Realm. It adds a probe reducer only
+to the copy. No world import is needed.
+
+```sh
+python3 -B tests/native_watch.py "$CLI" "$CORE" "$HOST" "$SCRATCH" --count 5
+python3 -B tests/native_watch.py "$CLI" "$CORE" "$HOST" "$SCRATCH" --whole
+```
+
+The first command checks the same subscription through integer and chat edits, partial revert,
+clear, a stale revision and a panicking call. The probe writes a row before the panic and reuses
+the same primary key on retry to verify rollback. The second command checks whole reloads.
+Both stop the watcher with Ctrl+C and check that the same Host session still answers.
+
+On Core `73d5581c5` with the development dispatch, five function edits on the same machine
+took 4.318, 0.611, 0.632, 0.649 and 0.600 seconds from save to the changed response.
+The writer paused for one or two microseconds on each replacement. These measurements cover
+the save loop. They do not measure game throughput or the initial build.
