@@ -304,8 +304,7 @@ impl Reload {
             .map_err(|error| Error::Process(format!("Build failed. No rules changed.\n{error}")))?;
         let artifact = install::stage(project, &library(project), &self.platform, &metadata)?;
         if let Some(base) = &mut base {
-            let library = install::staged(project, &artifact);
-            base.rules = Some(link::Rules::read(project, library, &self.crates)?);
+            base.rules = Some(link::Rules::read(project, runner, &name, &self.crates)?);
         }
         Ok(Candidate {
             kind: "whole",

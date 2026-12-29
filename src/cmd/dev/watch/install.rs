@@ -4,12 +4,6 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::io::Write;
 
-/// The library of an artifact.
-pub(super) fn staged(project: &ProjectLayout, digest: &str) -> PathBuf {
-    let library = Path::new("rules").with_extension(std::env::consts::DLL_EXTENSION);
-    rules_dir(project).join(digest).join(library)
-}
-
 pub(super) fn stage(
     project: &ProjectLayout,
     path: &Path,

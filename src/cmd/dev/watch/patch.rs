@@ -208,12 +208,34 @@ impl Base {
                 let rules = self.rules.as_ref().expect("a staged build");
                 match rules.patch(project, runner, &input, &output) {
                     Ok(()) => Ok(Edit::Replace(output)),
-                    Err(error) if mistake(&error.to_string()) => Err(error),
-                    Err(error) => Ok(Edit::Whole(format!("the patch could not compile: {error}"))),
+                    Err(Error::SubprocessFailed { message, .. }) if mistake(&message) => {
+                        Err(Error::Process(messages(&message).to_owned()))
+                    }
+                    Err(error) => Ok(Edit::Whole(format!(
+                        "the patch could not be built: {}",
+                        cause(&error)
+                    ))),
                 }
             }
         }
     }
+}
+
+/// The part of the compiler's output that starts with its first message.
+fn messages(output: &str) -> &str {
+    let first = |kind: &str| {
+        let line = output.find(&format!("\n{kind}")).map(|at| at + 1);
+        output.starts_with(kind).then_some(0).or(line)
+    };
+    &output[first("error").or_else(|| first("warning")).unwrap_or(0)..]
+}
+
+fn cause(error: &Error) -> String {
+    let text = match error {
+        Error::SubprocessFailed { message, .. } => messages(message).to_owned(),
+        error => error.to_string(),
+    };
+    text.lines().next().unwrap_or_default().to_owned()
 }
 
 /// Errors that say the edited code is wrong wherever it is compiled: types, borrows, arguments,
@@ -364,6 +386,24 @@ fn free(_:u32) -> u32 { 3 }
         let entry = fs::read_to_string(file).unwrap();
         syn::parse_file(&entry).unwrap();
         assert!(entry.contains("0..=2 => changed_0::__lyra_lookup(slot)"));
+    }
+
+    #[test]
+    fn a_type_error_is_the_answer_and_a_missing_name_builds_whole() {
+        let output = |code: &str| {
+            format!(
+                "warning: unused\n --> a.rs\nerror[{code}]: no\n --> a.rs:5:1\n\nerror: aborting due to 1 previous error\n"
+            )
+        };
+        assert!(mistake(&output("E0308")));
+        assert!(messages(&output("E0308")).starts_with("error[E0308]: no\n --> a.rs"));
+        assert!(!mistake(&output("E0425")));
+        let failed = Error::SubprocessFailed {
+            command: "rustc".into(),
+            code: 1,
+            message: output("E0425"),
+        };
+        assert_eq!(cause(&failed), "error[E0425]: no");
     }
 
     #[test]
