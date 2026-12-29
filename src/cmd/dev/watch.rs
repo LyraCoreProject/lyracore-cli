@@ -170,8 +170,6 @@ fn build_command(project: &ProjectLayout) -> CommandSpec {
         .arg(ProjectLayout::MODULE_PACKAGE)
         .arg("--profile")
         .arg("dev-reload")
-        .arg("--config")
-        .arg("profile.dev-reload.package.lyracore-module.codegen-units=256")
         .arg(ProjectLayout::DEPLOY_FEATURES)
         .arg("--")
         .arg("-Cstrip=symbols")

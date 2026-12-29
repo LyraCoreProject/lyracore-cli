@@ -1792,3 +1792,20 @@ In a Source Checkout, `doctor` exits nonzero only for launch-blocking failures. 
 usually belongs to your own running stack and triggers a warning.
 
 A separate `import vmaps` clears content readiness on each changed Shard. Complete a full world import with the same profile assignments, then run `import check` before playing.
+
+## Measuring native rule changes
+
+On Linux x86_64 with Rust 1.97.1 we changed one line of `respawn_window_micros` in
+`gameobject.rs` and waited for the new value on an open subscription. Each time includes
+polling, debounce, compilation, staging, installation and the confirming call. The Module
+used the development profile, no debug info, incremental compilation, optimization level 0
+and stripped symbols. The CLI ran in release mode.
+
+| Codegen units and linker | Save 1 | Save 2 |
+| --- | ---: | ---: |
+| 256, rustc default LLD | 81.53 s | 73.74 s |
+| 1,024, LLD with `--threads=3 -O0` | 84.16 s | 78.95 s |
+
+The development profile uses the first setting. These are two warm edits per setting on a
+shared eight-thread machine with three Cargo jobs. One-minute load averages ranged from
+3.34 to 6.92 at the start of each edit. The comparison measures iteration time only.
