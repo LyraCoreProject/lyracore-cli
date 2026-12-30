@@ -648,18 +648,19 @@ Name collisions fail before anything moves, on the Rust identifier rather than t
 disabled `foo_bar` cannot be enabled next to an enabled `foo-bar`, because both fold onto
 `pkg_foo_bar`.
 
-**In a Source Checkout, `disable` refuses a Package with tables once the Realm has data.** The next build
-would have no such table, and the Native Host refuses rules that remove one, also an empty one. So
-every later publish would fail. `disable` empties and moves nothing then. If you never published the
-Package, move its folder to `.lyracore/packages-disabled/` yourself.
+**In a Source Checkout, `disable` refuses a Package whose tables the Realm has.** The next build would have no
+such table, and the Native Host refuses rules that remove one, also an empty one. So every later publish
+would fail. `disable` empties and moves nothing then. It asks the running Realm for the tables, because
+the folder can have changed since the publish. If the Realm has data and does not run, `disable` refuses
+too. If you never published the Package, move its folder to `.lyracore/packages-disabled/` yourself.
 
 **A Custom Release refuses to disable a Package that it has built in.** Its rules contain the Package with
 or without the folder. After a Package Teardown, only rules without the Package can start it again, and a
 Release has no other rules. Disable the Package in the Source Checkout that builds the Release, and build
 a new Release.
 
-**`disable` runs Package Teardown for the other compiled Packages before it moves them.** When the Realm
-runs, `disable` calls `teardown_package` first. Teardown does these steps:
+**`disable` runs Package Teardown for the other compiled Packages before it moves them.** It calls
+`teardown_package`, which does these steps:
 
 - It empties the Package's tables and deletes its Package Config.
 - It stops the Package's hooks and tick passes until a build without the Package runs.
@@ -667,7 +668,7 @@ runs, `disable` calls `teardown_package` first. Teardown does these steps:
   entities, and their Accounts and Characters stay.
 
 `disable` asks before the teardown, and `--yes` answers in advance. If the Realm refuses, nothing
-moves. When the Realm does not run, `disable` moves the folder without a teardown.
+moves. If no Realm ever ran here, `disable` moves the folder without a teardown.
 
 For a Package without compiled Rust, `disable` moves the folder without calling Package
 Teardown. Data, Package Config, and Runtime Scripts already applied to the Realm remain in place.

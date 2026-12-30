@@ -1,6 +1,6 @@
 //! First collision rollout for a single-Shard Release import.
 
-use crate::cmd::dev::call_as_operator;
+use crate::cmd::dev::{call_as_operator, query_as_operator};
 use crate::http::HttpClient;
 use crate::proc::ProcessRunner;
 use crate::project::ProjectLayout;
@@ -78,21 +78,7 @@ impl<'a> Rollout<'a> {
     }
 
     fn query<T: serde::de::DeserializeOwned>(&self, sql: &str) -> Result<Vec<T>> {
-        #[derive(serde::Deserialize)]
-        struct Reply<T> {
-            rows: Vec<T>,
-        }
-
-        let url = format!(
-            "{}/v1/database/{}/sql",
-            self.project.stdb_uri(),
-            self.database
-        );
-        let body = self
-            .http
-            .post_json(&url, Some(self.credential.token()), sql)?;
-        let [reply]: [Reply<T>; 1] = serde_json::from_str(&body)?;
-        Ok(reply.rows)
+        query_as_operator(self.project, self.http, self.credential, self.database, sql)
     }
 
     fn has_players(&self) -> Result<bool> {

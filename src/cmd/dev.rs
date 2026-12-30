@@ -839,6 +839,25 @@ pub(crate) fn reducer_url(project: &ProjectLayout, database: &str, reducer: &str
     )
 }
 
+/// The rows of one SQL query, also from private tables.
+pub(crate) fn query_as_operator<T: serde::de::DeserializeOwned>(
+    project: &ProjectLayout,
+    http: &dyn HttpClient,
+    credential: &Credential,
+    shard: &str,
+    sql: &str,
+) -> Result<Vec<T>> {
+    #[derive(serde::Deserialize)]
+    struct Reply<T> {
+        rows: Vec<T>,
+    }
+
+    let url = format!("{}/v1/database/{shard}/sql", project.stdb_uri());
+    let body = http.post_json(&url, Some(credential.token()), sql)?;
+    let [reply]: [Reply<T>; 1] = serde_json::from_str(&body)?;
+    Ok(reply.rows)
+}
+
 pub(crate) fn call_as_operator(
     project: &ProjectLayout,
     runner: &dyn ProcessRunner,
