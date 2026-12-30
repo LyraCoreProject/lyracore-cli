@@ -177,7 +177,7 @@ pub(crate) fn refusal(record: &ProjectRecord, this: &str, fit: Fit) -> Error {
         Fit::OtherLine => format!(
             "this project folder needs LyraCore {made_by}, not LyraCore {this}. LyraCore \
              {made_by} still runs it when it is installed. A Realm moves only to a later release of \
-             its line, and from the latest one to the next line. The releases are at {RELEASES_URL}."
+             its line. The releases are at {RELEASES_URL}."
         ),
     })
 }
@@ -265,10 +265,10 @@ mod tests {
             ("0.1.0", "0.1.3", "run `lyracore update`"),
             ("0.1.2", "0.1.1", "cannot go back"),
             ("0.1.1", "0.1.1-rc.1", "cannot go back"),
-            ("0.1.0", "0.2.0", "to the next line"),
-            ("0.2.0", "0.1.1", "to the next line"),
-            ("0.1.0-alpha.1", "0.1.0", "to the next line"),
-            ("custom-01234567", "0.1.1", "to the next line"),
+            ("0.1.0", "0.2.0", "later release of its line"),
+            ("0.2.0", "0.1.1", "later release of its line"),
+            ("0.1.0-alpha.1", "0.1.0", "later release of its line"),
+            ("custom-01234567", "0.1.1", "later release of its line"),
         ] {
             let tmp = TempDir::new().unwrap();
             let of = |version: &str, commit: &str| {

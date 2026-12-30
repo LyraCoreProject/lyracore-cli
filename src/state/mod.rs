@@ -52,6 +52,9 @@ pub struct RuntimeState {
     pub native_runtime: bool,
     #[serde(default)]
     pub native_hot_reload: bool,
+    /// This Native Host runs, but the start that launched it did not come to its end.
+    #[serde(default)]
+    pub native_start_unfinished: bool,
     /// Where this Native Host's output begins in the append-only process log.
     #[serde(default)]
     pub native_log_start: Option<u64>,

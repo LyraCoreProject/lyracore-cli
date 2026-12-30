@@ -99,7 +99,7 @@ fn notify(socket: &std::ffi::OsStr) -> Result<()> {
     Ok(())
 }
 
-enum ReleaseStart {
+enum NativeStart {
     Started(LoggedChild),
     AlreadyRan,
     /// Another command stopped the new Host before the Realm was ready, and the Host saved.
@@ -262,17 +262,17 @@ impl DevManager {
         http: &dyn HttpClient,
         bind: ClientBind,
     ) -> Result<()> {
-        match self.start_release(runner, inspector, http, bind)? {
-            ReleaseStart::Started(host) => {
+        match self.start_native(runner, inspector, http, bind)? {
+            NativeStart::Started(host) => {
                 notify_ready()?;
                 self.wait_for_end(host)
             }
-            ReleaseStart::AlreadyRan => Err(Error::Process(format!(
+            NativeStart::AlreadyRan => Err(Error::Process(format!(
                 "the Realm already runs, so this command cannot watch its Host. Run `{}` first",
                 self.project.stop_command()
             ))),
             // systemd starts a service again if it ends before it is ready, even with exit code 0.
-            ReleaseStart::Stopped => notify_ready(),
+            NativeStart::Stopped => notify_ready(),
         }
     }
 
@@ -284,13 +284,14 @@ impl DevManager {
         Ok(())
     }
 
-    fn start_release(
+    fn start_native(
         &mut self,
         runner: &dyn ProcessRunner,
         inspector: &dyn ProcessInspector,
         http: &dyn HttpClient,
         bind: ClientBind,
-    ) -> Result<ReleaseStart> {
+    ) -> Result<NativeStart> {
+        self.project.ensure_dirs()?;
         // A second start must not rotate the log while the first is launching its Host.
         let _lock = RealmStartLock::acquire(&self.project.state_dir)?;
         // An update can have run since this command looked at the folder.
@@ -308,7 +309,7 @@ impl DevManager {
             &mut spawned,
         );
         let Err(error) = result else {
-            return Ok(spawned.map_or(ReleaseStart::AlreadyRan, ReleaseStart::Started));
+            return Ok(spawned.map_or(NativeStart::AlreadyRan, NativeStart::Started));
         };
         let Some(child) = spawned else {
             return Err(error);
@@ -335,7 +336,7 @@ impl DevManager {
             )));
         }
         if stopped {
-            Ok(ReleaseStart::Stopped)
+            Ok(NativeStart::Stopped)
         } else {
             Err(error)
         }
@@ -349,18 +350,13 @@ impl DevManager {
         bind: ClientBind,
         topology: Topology,
     ) -> Result<()> {
-        if self.project.release().is_some() {
-            return match self.start_release(runner, inspector, http, bind)? {
-                ReleaseStart::Started(_) | ReleaseStart::AlreadyRan => Ok(()),
-                ReleaseStart::Stopped => Err(Error::Process(
+        if self.project.has_native_host() {
+            return match self.start_native(runner, inspector, http, bind)? {
+                NativeStart::Started(_) | NativeStart::AlreadyRan => Ok(()),
+                NativeStart::Stopped => Err(Error::Process(
                     "the Realm does not run, because another command stopped it".into(),
                 )),
             };
-        }
-        if self.project.has_native_host() {
-            return self
-                .up_native(runner, inspector, http, bind, native::NativeMode::Normal)
-                .map(|_| ());
         }
         self.project.ensure_dirs()?;
         self.state.database = ProjectLayout::DATABASE.to_string();

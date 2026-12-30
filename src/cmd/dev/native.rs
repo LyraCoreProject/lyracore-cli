@@ -403,6 +403,7 @@ impl DevManager {
         if current == ComponentStatus::Healthy
             && inspector.world_ready(&self.bind.host(), ProjectLayout::WORLD_PORT)
             && inspector.serving(&self.bind.host(), ProjectLayout::LOGON_PORT)
+            && !self.state.native_start_unfinished
         {
             println!("Native Realm is already running.");
             self.print_native_status(runner, inspector)?;
@@ -507,6 +508,8 @@ impl DevManager {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(0),
                 Err(_) => None,
             };
+            // The watcher finishes its own start.
+            self.state.native_start_unfinished = mode == NativeMode::Normal;
             // Persist the boundary even if the Host exits before we can record its identity.
             self.state.save(&self.project.state_file())?;
             let (record, child) =
@@ -540,6 +543,8 @@ impl DevManager {
         }
         self.publish(runner, http)?;
         self.initialize_native(runner, inspector, http, &credential)?;
+        self.state.native_start_unfinished = false;
+        self.state.save(&self.project.state_file())?;
         Ok(None)
     }
 
@@ -1554,26 +1559,61 @@ mod tests {
     }
 
     #[test]
-    fn failed_publish_keeps_the_host_record_so_down_can_stop_it() {
+    fn a_failed_start_of_a_checkout_fails_again_until_its_cause_is_gone() {
         let tmp = TempDir::new().unwrap();
-        let project = project(&tmp);
-        let state_file = project.state_file();
-        let mut dev = DevManager::new(project).unwrap();
         let stack = FakeStack::new();
-        assert!(dev
-            .up(
+        let up = |http: &FakeHttp| {
+            let mut dev = DevManager::new(project(&tmp)).unwrap();
+            guarded_up(&mut dev, &stack, http)
+        };
+        for hosts in 1..=2 {
+            let http = FakeHttp::refusing("/pre_publish?", "cannot change the native program kind");
+            let error = up(&http).unwrap_err().to_string();
+            assert!(error.contains("from LyraCore 0.1"), "{error}");
+            assert!(error.contains("Keep using the matching 0.1"), "{error}");
+            assert_eq!(stack.terminated().len(), hosts);
+        }
+        let http = FakeHttp::new();
+        up(&http).unwrap();
+        assert_eq!(http.published().len(), 1);
+    }
+
+    #[test]
+    fn a_start_goes_on_where_an_interrupted_one_ended() {
+        struct Interrupted;
+        impl HttpClient for Interrupted {
+            fn post_json(&self, url: &str, bearer: Option<&str>, body: &str) -> Result<String> {
+                FakeHttp::new().post_json(url, bearer, body)
+            }
+            fn publish_module(&self, _: &str, _: &str, _: &[u8]) -> Result<()> {
+                panic!("Ctrl+C")
+            }
+        }
+        let tmp = TempDir::new().unwrap();
+        let stack = FakeStack::new();
+        let up = |http: &dyn HttpClient| {
+            DevManager::new(project(&tmp)).unwrap().up(
                 &stack.runner(),
                 &stack.inspector(),
-                &FakeHttp::refusing("?host_type=Native", "publish failed"),
+                http,
                 ClientBind::Loopback,
-                Topology::Single
+                Topology::Single,
             )
-            .is_err());
-        let state = RuntimeState::load(&state_file).unwrap();
-        assert!(state.spacetime.is_some());
-        dev.down(&stack.runner(), &stack.inspector(), false)
-            .unwrap();
-        assert_eq!(stack.terminated().len(), 1);
+        };
+        let interrupted = std::panic::AssertUnwindSafe(|| up(&Interrupted));
+        assert!(std::panic::catch_unwind(interrupted).is_err());
+        // Its Host still runs, with the rules from before.
+        assert!(stack.terminated().is_empty());
+        let http = FakeHttp::new();
+        up(&http).unwrap();
+        assert_eq!(http.published().len(), 1);
+        up(&http).unwrap();
+        assert_eq!(http.published().len(), 1, "the Realm is up");
+        let spawns = stack.calls().into_iter();
+        assert_eq!(
+            spawns.filter(|c| matches!(c, Call::Spawn { .. })).count(),
+            1
+        );
     }
 
     #[test]
