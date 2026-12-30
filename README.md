@@ -57,9 +57,8 @@ line](docs/commands.md#update-a-project-folder).
 
 ## Older checkouts and host administration
 
-Older Core checkouts use a Gateway and four Shards by default. Use `dev up --single` for one Shard.
-Run `lyracore bindings` before a direct editor check. `dev up` prepares bindings automatically.
-See the [bindings contract](docs/commands.md#bindings).
+This CLI runs a Core checkout that has a Native Host. For an older checkout, use the CLI that the
+checkout pins in `.lyracore-cli-rev`.
 
 `lyracore production status` inspects an explicitly named production topology without changing it.
 Root-only systemd reconciliation lives in the separate `lyracore-ops` binary and uses the selected

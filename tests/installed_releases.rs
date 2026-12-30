@@ -17,8 +17,21 @@ const NEXT_LINE: &str = "lyracore-0.2.0-linux-x86_64";
 fn manifest(version: &str, commit: &str) -> serde_json::Value {
     serde_json::json!({
         "version": version, "core_commit": commit.repeat(40), "os": "linux",
-        "arch": "x86_64", "module_features": [], "packages": []
+        "arch": "x86_64", "module_features": [], "packages": [],
+        "rules_sha256": sha256(version.as_bytes())
     })
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The rules of a test Release hold only its version.
+fn write_rules(release: &Path, version: &str) {
+    std::fs::create_dir_all(release.join("share")).unwrap();
+    let name = format!("share/rules{}", std::env::consts::DLL_SUFFIX);
+    std::fs::write(release.join(name), version).unwrap();
 }
 
 struct Machine {
@@ -102,7 +115,7 @@ esac
 
     fn release(&self, version: &str, commit: &str) -> PathBuf {
         let dir = self.releases().join(format!("lyracore-{version}"));
-        std::fs::create_dir_all(&dir).unwrap();
+        write_rules(&dir, version);
         std::fs::write(
             dir.join("release.json"),
             manifest(version, commit).to_string(),
@@ -131,6 +144,7 @@ esac
         let served = self.served();
         let release = served.join(dirname);
         std::fs::create_dir_all(release.join("bin")).unwrap();
+        write_rules(&release, version);
         std::fs::write(
             release.join("release.json"),
             manifest(version, "c").to_string(),
@@ -145,10 +159,7 @@ esac
             .status()
             .unwrap();
         assert!(packed.success());
-        let digest: String = Sha256::digest(std::fs::read(served.join(&name)).unwrap())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let digest = sha256(&std::fs::read(served.join(&name)).unwrap());
         std::fs::write(
             served.join(format!("{name}.sha256")),
             format!("{digest}  {name}\n"),
@@ -499,7 +510,7 @@ fn a_release_two_lines_ahead_is_neither_offered_nor_accepted() {
     let output = machine.run(&folder, &["update", "--version", "0.3.0"]);
     assert!(!output.status.success(), "{output:?}");
     assert!(
-        text(&output.stderr).contains("from the latest one to the next line"),
+        text(&output.stderr).contains("only to a later release of its line"),
         "{output:?}"
     );
     machine.assert_no_download();

@@ -5,13 +5,14 @@ use std::path::Path;
 use crate::cmd::import::{self, Prompt};
 use crate::cmd::packages::artifact::{self, Artifact, SPELL_FAMILY};
 use crate::cmd::packages::script::{self, ScriptArtifact, SCRIPT_FAMILY};
+use crate::cmd::packages::shard_list;
 use crate::cmd::packages::{check, inventory};
-use crate::cmd::packages::{recorded_databases, shard_list};
 use crate::cmd::publish::validate_database;
 use crate::cmd::{preflight, publish};
 use crate::http::HttpClient;
 use crate::proc::{CommandSpec, ProcessInspector, ProcessRunner};
 use crate::project::ProjectLayout;
+use crate::rules;
 use crate::{Error, Result};
 
 /// The reducer that applies one family's whole enabled plan in one transaction.
@@ -20,7 +21,7 @@ const APPLY_REDUCER: &str = "apply_package_deltas";
 /// What `packages apply` was asked to do.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ApplyOptions {
-    /// Empty selects the native Shard or the recorded legacy development topology.
+    /// Empty selects the Shard of the local Realm.
     pub databases: Vec<String>,
     pub client_data: Option<String>,
     /// Prepare locally and check the plan without Realm writes.
@@ -354,16 +355,16 @@ fn resume_command(shards: &[String], options: &ApplyOptions) -> String {
     line
 }
 
-/// One Module for all these Shards, after each of them agreed to take it.
-fn fitting_module(
+/// The digest of one library for all these Shards, after each of them agreed to take it.
+fn fitting_rules(
     project: &ProjectLayout,
     runner: &dyn ProcessRunner,
     http: &dyn HttpClient,
     shards: &[String],
-) -> Result<publish::Module> {
-    let module = publish::Module::prepare(project, runner)?;
-    module.require_fit(project, http, &project.stdb_uri(), shards)?;
-    Ok(module)
+) -> Result<String> {
+    let digest = rules::prepare(project, runner)?;
+    rules::require_fit(project, http, &project.stdb_uri(), shards, &digest)?;
+    Ok(digest)
 }
 
 /// Apply every enabled Package's Delta across the named Shards.
@@ -376,7 +377,7 @@ pub fn run(
     options: &ApplyOptions,
 ) -> Result<()> {
     let shards = if options.databases.is_empty() {
-        recorded_databases(project)?
+        vec![ProjectLayout::DATABASE.to_owned()]
     } else {
         options.databases.clone()
     };
@@ -542,10 +543,7 @@ pub fn run(
     if options.check {
         if !publish_shards.is_empty() {
             preflight::run(project, runner)?;
-            if !project.has_native_host() {
-                publish::require_loot_roll_upgrade_ready(project, runner, &publish_shards)?;
-            }
-            fitting_module(project, runner, http, &publish_shards)?;
+            fitting_rules(project, runner, http, &publish_shards)?;
         }
         println!();
         println!("=== check: the plan, per Shard, writing nothing ===");
@@ -620,14 +618,11 @@ pub fn run(
     if wanted.iter().any(|t| t.spell.is_none()) {
         import::prepare_importer(project, runner)?;
     }
-    let module = if publish_shards.is_empty() {
+    let digest = if publish_shards.is_empty() {
         None
     } else {
         preflight::run(project, runner)?;
-        if !project.has_native_host() {
-            publish::require_loot_roll_upgrade_ready(project, runner, &publish_shards)?;
-        }
-        Some(fitting_module(project, runner, http, &publish_shards)?)
+        Some(fitting_rules(project, runner, http, &publish_shards)?)
     };
 
     let mut completed = Vec::new();
@@ -647,8 +642,8 @@ pub fn run(
         println!();
         println!("==> applying {}", target.database);
         let publishes = publish_shards.contains(&target.database);
-        if let Some(module) = module.as_ref().filter(|_| publishes) {
-            publish::publish_and_repair(project, runner, inspector, http, module, &target.database)
+        if let Some(digest) = digest.as_ref().filter(|_| publishes) {
+            publish::publish_and_repair(project, runner, inspector, http, digest, &target.database)
                 .map_err(|error| {
                     let remaining: Vec<_> = pending_targets[index + 1..]
                         .iter()
@@ -910,8 +905,8 @@ mod tests {
     const HASH_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const BASE_SHA: &str = "b9d1e0aa11223344b9d1e0aa11223344b9d1e0aa11223344b9d1e0aa11223344";
 
-    /// A checkout with a client-data directory, an enabled Package Inventory, and nothing else the
-    /// verb needs.
+    /// A checkout with a client-data directory, an enabled Package Inventory, a recorded Native Host
+    /// and nothing else the verb needs.
     struct Checkout {
         tmp: TempDir,
         project: ProjectLayout,
@@ -942,6 +937,19 @@ mod tests {
             .unwrap();
             std::fs::create_dir_all(project.datascript_types_dir()).unwrap();
             std::fs::write(project.base_snapshot_file(), "{}").unwrap();
+            std::fs::create_dir_all(root.join("native-host")).unwrap();
+            std::fs::write(root.join("native-host/prepare-host.py"), "").unwrap();
+            crate::token::keep_for_test(&project);
+            crate::state::RuntimeState {
+                native_runtime: true,
+                spacetime: Some(crate::state::ProcessRecord {
+                    pid: 42,
+                    identity: "native host".into(),
+                }),
+                ..Default::default()
+            }
+            .save(&project.state_file())
+            .unwrap();
             Self { tmp, project }
         }
 
@@ -1042,6 +1050,13 @@ mod tests {
     }
 
     /// A `spacetime sql` answer in the tabular shape the real CLI prints.
+    /// The recorded Native Host runs.
+    fn realm() -> FakeStack {
+        FakeStack::new()
+            .with_process(42, "native host")
+            .with_port(3000)
+    }
+
     fn sql_rows(header: &[&str], rows: &[Vec<String>]) -> String {
         let mut out = format!(" {} \n", header.join(" | "));
         for row in rows {
@@ -1149,26 +1164,7 @@ mod tests {
             .with_script("greeter", 100300, "greeter.login");
         checkout.with_package("bolt", 133, 1500);
         let project = &checkout.project;
-        std::fs::create_dir_all(project.root.join("native-host")).unwrap();
-        std::fs::write(project.root.join("native-host/prepare-host.py"), "").unwrap();
-        std::fs::create_dir_all(&project.state_dir).unwrap();
-        crate::token::keep_for_test(project);
-        crate::state::RuntimeState {
-            native_runtime: true,
-            spacetime: Some(crate::state::ProcessRecord {
-                pid: 42,
-                identity: "native host".into(),
-            }),
-            ..Default::default()
-        }
-        .save(&project.state_file())
-        .unwrap();
-        let stack = fresh_shard(
-            FakeStack::new()
-                .with_process(42, "native host")
-                .with_port(3000),
-            "lyracore",
-        );
+        let stack = fresh_shard(realm(), "lyracore");
         run(
             project,
             &stack.runner(),
@@ -1225,23 +1221,8 @@ mod tests {
             .with_rust()
             .with_script("greeter", 100300, "greeter.login");
         let project = &checkout.project;
-        std::fs::create_dir_all(project.root.join("native-host")).unwrap();
-        std::fs::write(project.root.join("native-host/prepare-host.py"), "").unwrap();
-        crate::token::keep_for_test(project);
-        crate::state::RuntimeState {
-            native_runtime: true,
-            spacetime: Some(crate::state::ProcessRecord {
-                pid: 42,
-                identity: "native host".into(),
-            }),
-            ..Default::default()
-        }
-        .save(&project.state_file())
-        .unwrap();
         for (refusing, check) in [(true, true), (true, false), (false, false)] {
-            let stack = FakeStack::new()
-                .with_process(42, "native host")
-                .with_port(3000);
+            let stack = realm();
             let http = if refusing {
                 FakeHttp::refusing("/two/pre_publish?", "non-additive native migration")
             } else {
@@ -1280,9 +1261,7 @@ mod tests {
     fn native_package_apply_requires_credentials_and_a_live_host_before_starting_processes() {
         let checkout = Checkout::new();
         let project = &checkout.project;
-        std::fs::create_dir_all(project.root.join("native-host")).unwrap();
-        std::fs::write(project.root.join("native-host/prepare-host.py"), "").unwrap();
-        std::fs::create_dir_all(&project.state_dir).unwrap();
+        std::fs::remove_dir_all(&project.state_dir).unwrap();
         let stack = FakeStack::new().with_port(3000);
         for with_config in [false, true] {
             if with_config {
@@ -1313,7 +1292,7 @@ mod tests {
     fn every_named_shard_is_applied_in_order() {
         let checkout = Checkout::new();
         checkout.with_package("bolt", 133, 1500);
-        let mut stack = FakeStack::new();
+        let mut stack = realm();
         for shard in ["lyracore", "lyracore-kalimdor", "lyracore-instances"] {
             stack = fresh_shard(stack, shard);
         }
@@ -1347,7 +1326,7 @@ mod tests {
     fn a_failure_between_two_shards_stops_the_run_and_places_every_shard() {
         let checkout = Checkout::new();
         checkout.with_package("bolt", 133, 1500);
-        let mut stack = FakeStack::new();
+        let mut stack = realm();
         for shard in ["lyracore", "lyracore-kalimdor", "lyracore-instances"] {
             stack = fresh_shard(stack, shard);
         }
@@ -1400,7 +1379,7 @@ mod tests {
         checkout.with_package("bolt", 133, 1500);
         let hash = checkout.artifact_hash("bolt");
         let stack = applied_shard(
-            fresh_shard(FakeStack::new(), "lyracore"),
+            fresh_shard(realm(), "lyracore"),
             "lyracore-kalimdor",
             "bolt",
             &hash,
@@ -1433,7 +1412,7 @@ mod tests {
             .with_script("bolt", 100_001, "bolt.greet");
         // A spell reload invalidates the previously applied artifact digest but keeps the base SHA.
         let stack = scripted_shard(
-            applied_shard(FakeStack::new(), "lyracore", "bolt", ""),
+            applied_shard(realm(), "lyracore", "bolt", ""),
             "lyracore",
             "bolt",
             &checkout.script_hash("bolt"),
@@ -1460,7 +1439,7 @@ mod tests {
         let checkout = Checkout::new();
         checkout.with_package("bolt", 133, 1500);
         let hash = checkout.artifact_hash("bolt");
-        let stack = applied_shard(FakeStack::new(), "lyracore-kalimdor", "bolt", &hash);
+        let stack = applied_shard(realm(), "lyracore-kalimdor", "bolt", &hash);
         let options = ApplyOptions {
             force_all: true,
             ..checkout.options(&["lyracore-kalimdor"])
@@ -1487,7 +1466,7 @@ mod tests {
         checkout.with_package("bolt", 133, 1500);
         let hash = checkout.artifact_hash("bolt");
         let stack = with_spell_provenance(
-            fresh_shard(FakeStack::new(), "lyracore-kalimdor"),
+            fresh_shard(realm(), "lyracore-kalimdor"),
             "lyracore-kalimdor",
             &[vec![
                 "bolt".to_string(),
@@ -1520,7 +1499,7 @@ mod tests {
         let bolt = checkout.artifact_hash("bolt");
         // `lyracore-kalimdor` also recorded `ember`, which is no longer enabled in this checkout.
         let stack = with_spell_provenance(
-            fresh_shard(FakeStack::new(), "lyracore-kalimdor"),
+            fresh_shard(realm(), "lyracore-kalimdor"),
             "lyracore-kalimdor",
             &[
                 vec!["bolt".to_string(), bolt, BASE_SHA.to_string()],
@@ -1561,13 +1540,14 @@ mod tests {
         for check in [false, true] {
             let checkout = Checkout::new();
             checkout.with_package("bolt", 133, 1500);
-            let stack = fresh_shard(FakeStack::new(), "lyracore").with_stdout(
+            let stack = fresh_shard(realm(), "lyracore").with_stdout(
                 "SELECT family, source_sha FROM game_import_meta",
                 &sql_rows(
                     &["family", "source_sha"],
                     &[vec!["creatures".into(), "classic-db-revision".into()]],
                 ),
             );
+            let http = FakeHttp::new();
             let options = ApplyOptions {
                 check,
                 force_all: true,
@@ -1577,7 +1557,7 @@ mod tests {
                 &checkout.project,
                 &stack.runner(),
                 &stack.inspector(),
-                &FakeHttp::new(),
+                &http,
                 &ScriptedPrompt::new(&[]),
                 &options,
             )
@@ -1587,10 +1567,7 @@ mod tests {
             assert!(error.contains("lyracore import"), "{error}");
             assert!(applies(&stack).is_empty());
             assert!(script_applies(&stack).is_empty());
-            assert!(!stack
-                .rendered()
-                .iter()
-                .any(|call| call.contains("spacetime publish")));
+            assert!(http.published().is_empty());
         }
     }
 
@@ -1599,7 +1576,7 @@ mod tests {
         let checkout = Checkout::new();
         checkout.with_package("bolt", 133, 1500);
         let snapshot = import::world_snapshot(&checkout.project).unwrap();
-        let stack = fresh_shard(FakeStack::new(), "lyracore").with_stdout(
+        let stack = fresh_shard(realm(), "lyracore").with_stdout(
             "SELECT family, source_sha FROM game_import_meta",
             &sql_rows(
                 &["family", "source_sha"],
@@ -1622,7 +1599,7 @@ mod tests {
     fn check_runs_the_whole_plan_and_renders_no_apply() {
         let checkout = Checkout::new();
         checkout.with_package("bolt", 133, 1500);
-        let mut stack = FakeStack::new();
+        let mut stack = realm();
         for shard in ["lyracore", "lyracore-kalimdor"] {
             stack = fresh_shard(stack, shard);
         }
@@ -1659,7 +1636,7 @@ mod tests {
         let checkout = Checkout::new();
         checkout.with_package("bolt", 133, 1500);
         let hash = checkout.artifact_hash("bolt");
-        let stack = applied_shard(FakeStack::new(), "lyracore-kalimdor", "bolt", &hash);
+        let stack = applied_shard(realm(), "lyracore-kalimdor", "bolt", &hash);
         let options = ApplyOptions {
             check: true,
             ..checkout.options(&["lyracore-kalimdor"])
@@ -1691,7 +1668,7 @@ mod tests {
     fn an_empty_enabled_inventory_states_what_it_clears_before_it_applies() {
         let checkout = Checkout::new();
         // Nothing enabled, but the Shard still records a Package from an earlier run.
-        let stack = applied_shard(FakeStack::new(), "lyracore", "bolt", "stale-digest");
+        let stack = applied_shard(realm(), "lyracore", "bolt", "stale-digest");
         let prompt = ScriptedPrompt::new(&["yes"]);
 
         run(
@@ -1727,7 +1704,7 @@ mod tests {
     #[test]
     fn an_empty_inventory_over_a_shard_that_never_applied_one_is_already_complete() {
         let checkout = Checkout::new();
-        let stack = fresh_shard(FakeStack::new(), "lyracore");
+        let stack = fresh_shard(realm(), "lyracore");
 
         run(
             &checkout.project,
@@ -1750,7 +1727,7 @@ mod tests {
         let checkout = Checkout::new();
         checkout.with_package("bolt", 133, 1500);
         checkout.with_package("ember", 133, 3000);
-        let stack = fresh_shard(FakeStack::new(), "lyracore");
+        let stack = fresh_shard(realm(), "lyracore");
 
         let error = run(
             &checkout.project,
@@ -1765,10 +1742,7 @@ mod tests {
         assert_eq!(error.exit_code(), crate::error::EXIT_USAGE);
         assert!(error.to_string().contains("claim conflict"), "{error}");
         assert!(
-            stack
-                .rendered()
-                .iter()
-                .all(|call| !call.contains("spacetime sql")),
+            stack.rendered().iter().all(|call| !call.contains(" sql ")),
             "no Shard may be read before the artifacts are cleared: {:?}",
             stack.rendered()
         );
@@ -1778,7 +1752,7 @@ mod tests {
     fn an_unreachable_shard_fails_the_run_before_any_shard_is_written() {
         let checkout = Checkout::new();
         checkout.with_package("bolt", 133, 1500);
-        let stack = fresh_shard(FakeStack::new(), "lyracore")
+        let stack = fresh_shard(realm(), "lyracore")
             .fail_on("lyracore-kalimdor SELECT", "connection refused");
 
         let error = run(
@@ -1803,7 +1777,7 @@ mod tests {
     fn a_refused_confirmation_applies_nothing() {
         let checkout = Checkout::new();
         checkout.with_package("bolt", 133, 1500);
-        let stack = fresh_shard(FakeStack::new(), "lyracore");
+        let stack = fresh_shard(realm(), "lyracore");
 
         let error = run(
             &checkout.project,
@@ -1826,7 +1800,7 @@ mod tests {
     fn the_provenance_queries_carry_no_order_by_and_no_subquery() {
         let checkout = Checkout::new();
         checkout.with_package("bolt", 133, 1500);
-        let stack = fresh_shard(FakeStack::new(), "lyracore");
+        let stack = fresh_shard(realm(), "lyracore");
 
         run(
             &checkout.project,
@@ -1841,7 +1815,7 @@ mod tests {
         let queries: Vec<String> = stack
             .rendered()
             .into_iter()
-            .filter(|r| r.contains("spacetime sql"))
+            .filter(|r| r.contains(" sql "))
             .collect();
         assert_eq!(queries.len(), 5, "{queries:?}");
         for query in &queries {
@@ -1866,7 +1840,7 @@ mod tests {
     fn the_script_family_reaches_every_named_shard_in_one_run() {
         let checkout = Checkout::new();
         checkout.with_script("bolt", 100_001, "bolt.greet");
-        let mut stack = FakeStack::new();
+        let mut stack = realm();
         for shard in ["lyracore", "lyracore-kalimdor"] {
             stack = fresh_shard(stack, shard);
         }
@@ -1898,7 +1872,7 @@ mod tests {
     fn the_script_plan_travels_as_json_arguments_carrying_the_canonical_artifact() {
         let checkout = Checkout::new();
         checkout.with_script("bolt", 100_001, "bolt.greet");
-        let stack = fresh_shard(FakeStack::new(), "lyracore");
+        let stack = fresh_shard(realm(), "lyracore");
 
         run(
             &checkout.project,
@@ -1931,10 +1905,7 @@ mod tests {
         checkout.with_script("bolt", 100_001, "bolt.greet");
         let hash = checkout.script_hash("bolt");
         let stack = scripted_shard(
-            fresh_shard(
-                fresh_shard(FakeStack::new(), "lyracore"),
-                "lyracore-kalimdor",
-            ),
+            fresh_shard(fresh_shard(realm(), "lyracore"), "lyracore-kalimdor"),
             "lyracore-kalimdor",
             "bolt",
             &hash,
@@ -1960,12 +1931,7 @@ mod tests {
         let checkout = Checkout::new();
         checkout.with_script("bolt", 100_001, "bolt.greet");
         let hash = checkout.script_hash("bolt");
-        let stack = scripted_shard(
-            fresh_shard(FakeStack::new(), "lyracore"),
-            "lyracore",
-            "bolt",
-            &hash,
-        );
+        let stack = scripted_shard(fresh_shard(realm(), "lyracore"), "lyracore", "bolt", &hash);
         let options = ApplyOptions {
             force_all: true,
             ..checkout.options(&["lyracore"])
@@ -1990,7 +1956,7 @@ mod tests {
     fn an_empty_script_plan_is_still_applied_where_a_package_script_is_recorded() {
         let checkout = Checkout::new();
         let stack = scripted_shard(
-            fresh_shard(FakeStack::new(), "lyracore"),
+            fresh_shard(realm(), "lyracore"),
             "lyracore",
             "bolt",
             "whatever-bolt-hashed-to",
@@ -2031,7 +1997,7 @@ mod tests {
     #[test]
     fn an_empty_script_plan_over_a_shard_holding_no_package_script_is_already_complete() {
         let checkout = Checkout::new();
-        let stack = fresh_shard(FakeStack::new(), "lyracore");
+        let stack = fresh_shard(realm(), "lyracore");
 
         run(
             &checkout.project,
@@ -2053,7 +2019,7 @@ mod tests {
     fn a_refused_script_plan_stops_the_run_naming_the_shard_the_family_and_the_refusal() {
         let checkout = Checkout::new();
         checkout.with_script("bolt", 100_001, "bolt.greet");
-        let mut stack = FakeStack::new();
+        let mut stack = realm();
         for shard in ["lyracore", "lyracore-kalimdor", "lyracore-instances"] {
             stack = fresh_shard(stack, shard);
         }
@@ -2102,7 +2068,7 @@ mod tests {
     fn a_refusal_reports_what_the_module_said_rather_than_the_rendered_payload() {
         let checkout = Checkout::new();
         checkout.with_script("bolt", 100_001, "bolt.greet");
-        let stack = fresh_shard(FakeStack::new(), "lyracore")
+        let stack = fresh_shard(realm(), "lyracore")
             .fail_on(APPLY_REDUCER, "script 100001 is not in the Package band");
 
         let error = run(
@@ -2128,7 +2094,7 @@ mod tests {
         let checkout = Checkout::new();
         checkout.with_script("bolt", 100_001, "shared.greet");
         checkout.with_script("ember", 100_002, "shared.greet");
-        let stack = fresh_shard(FakeStack::new(), "lyracore");
+        let stack = fresh_shard(realm(), "lyracore");
 
         let error = run(
             &checkout.project,
@@ -2146,10 +2112,7 @@ mod tests {
             "{error}"
         );
         assert!(
-            stack
-                .rendered()
-                .iter()
-                .all(|call| !call.contains("spacetime sql")),
+            stack.rendered().iter().all(|call| !call.contains(" sql ")),
             "no Shard may be read before the artifacts are cleared: {:?}",
             stack.rendered()
         );
@@ -2160,7 +2123,7 @@ mod tests {
         let checkout = Checkout::new();
         checkout.with_script("bolt", 100_001, "bolt.greet");
         checkout.remove_client_data();
-        let stack = fresh_shard(FakeStack::new(), "lyracore");
+        let stack = fresh_shard(realm(), "lyracore");
         let options = ApplyOptions {
             check: true,
             yes: false,
@@ -2195,7 +2158,7 @@ mod tests {
         let checkout = Checkout::new();
         checkout.with_script("bolt", 100_001, "bolt.greet");
         checkout.remove_client_data();
-        let stack = fresh_shard(FakeStack::new(), "lyracore");
+        let stack = fresh_shard(realm(), "lyracore");
 
         run(
             &checkout.project,
@@ -2224,12 +2187,7 @@ mod tests {
         checkout.with_script("bolt", 100_001, "bolt.greet");
         let hash = checkout.script_hash("bolt");
         checkout.remove_client_data();
-        let stack = scripted_shard(
-            fresh_shard(FakeStack::new(), "lyracore"),
-            "lyracore",
-            "bolt",
-            &hash,
-        );
+        let stack = scripted_shard(fresh_shard(realm(), "lyracore"), "lyracore", "bolt", &hash);
 
         run(
             &checkout.project,
@@ -2260,8 +2218,8 @@ mod tests {
         let checkout = Checkout::new();
         checkout.with_package("bolt", 133, 1500);
         checkout.with_script("bolt", 100_001, "bolt.greet");
-        let stack = fresh_shard(FakeStack::new(), "lyracore")
-            .fail_on(APPLY_REDUCER, "the script plan was refused");
+        let stack =
+            fresh_shard(realm(), "lyracore").fail_on(APPLY_REDUCER, "the script plan was refused");
 
         let error = run(
             &checkout.project,
@@ -2294,7 +2252,7 @@ mod tests {
         checkout.with_package("bolt", 133, 1500);
         checkout.with_script("bolt", 100_001, "bolt.greet");
         let hash = checkout.artifact_hash("bolt");
-        let stack = applied_shard(FakeStack::new(), "lyracore", "bolt", &hash);
+        let stack = applied_shard(realm(), "lyracore", "bolt", &hash);
 
         run(
             &checkout.project,
@@ -2318,6 +2276,7 @@ mod tests {
             stack.rendered()
         );
     }
+
     impl Checkout {
         fn with_module(&self) -> &Self {
             use crate::proc::fake::{FAKE_RUST_VERSION, FAKE_SPACETIME_VERSION};
@@ -2420,7 +2379,8 @@ mod tests {
     fn missing_script_artifacts_build_and_activate_in_one_command() {
         let checkout = Checkout::new();
         checkout.with_script_source();
-        let stack = FakeStack::new().with_stdout("bun --version", "1.3.7");
+        let stack = realm().with_stdout("bun --version", "1.3.7");
+        let http = FakeHttp::new();
         run(
             &checkout.project,
             &PackageCompiler {
@@ -2428,7 +2388,7 @@ mod tests {
                 stack: stack.clone(),
             },
             &stack.inspector(),
-            &FakeHttp::new(),
+            &http,
             &ScriptedPrompt::new(&[]),
             &checkout.options_without_client_data(&["one"]),
         )
@@ -2440,10 +2400,7 @@ mod tests {
                 .is_empty()
         );
         assert!(script_applies(&stack)[0].contains("greeter.login"));
-        assert!(!stack
-            .rendered()
-            .iter()
-            .any(|call| call.contains("spacetime publish")));
+        assert!(http.published().is_empty());
     }
 
     #[test]
@@ -2465,7 +2422,7 @@ mod tests {
             "// changed\n",
         )
         .unwrap();
-        let stack = FakeStack::new().with_stdout("bun --version", "1.3.7");
+        let stack = realm().with_stdout("bun --version", "1.3.7");
         run(
             &checkout.project,
             &PackageCompiler {
@@ -2493,20 +2450,23 @@ mod tests {
             &checkout.enabled().script_paths(),
         )
         .unwrap();
-        let stack = FakeStack::new();
+        let stack = realm();
+        let http = FakeHttp::new();
         run(
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
-            &FakeHttp::new(),
+            &http,
             &ScriptedPrompt::new(&[]),
             &checkout.options_without_client_data(&["one"]),
         )
         .unwrap();
         assert_eq!(script_applies(&stack).len(), 1);
-        assert!(stack.rendered().iter().all(|call| !call.starts_with("bun ")
-            && !call.contains("spacetime publish")
-            && !call.contains("spacetime generate")));
+        assert!(stack
+            .rendered()
+            .iter()
+            .all(|call| !call.starts_with("bun ") && !call.contains("spacetime generate")));
+        assert!(http.published().is_empty());
     }
 
     #[test]
@@ -2516,7 +2476,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("spells.ts"), "// trusted Datascript\n").unwrap();
         std::fs::remove_file(checkout.project.base_snapshot_file()).unwrap();
-        let stack = FakeStack::new().with_stdout("bun --version", "1.3.7");
+        let stack = realm().with_stdout("bun --version", "1.3.7");
         run(
             &checkout.project,
             &PackageCompiler {
@@ -2538,76 +2498,76 @@ mod tests {
     fn a_build_failure_leaves_every_shard_untouched() {
         let checkout = Checkout::new();
         checkout.with_script_source();
-        let stack = FakeStack::new()
+        let stack = realm()
             .with_stdout("bun --version", "1.3.7")
             .fail_on("build-scripts.ts", "invalid event");
+        let http = FakeHttp::new();
         let error = run(
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
-            &FakeHttp::new(),
+            &http,
             &ScriptedPrompt::new(&[]),
             &checkout.options_without_client_data(&["one"]),
         )
         .unwrap_err();
         assert!(error.to_string().contains("invalid event"), "{error}");
+        assert!(http.requests().is_empty());
         assert!(!stack
             .rendered()
             .iter()
-            .any(|call| call.starts_with("spacetime sql")
-                || call.starts_with("spacetime call")
-                || call.starts_with("spacetime publish")));
+            .any(|call| call.contains(" sql ") || call.contains(" call ")));
     }
 
     #[test]
     fn rust_packages_publish_and_repair_each_shard_even_without_artifacts() {
         let checkout = Checkout::new();
         checkout.with_rust();
-        let stack = FakeStack::new();
+        let stack = realm();
+        let http = FakeHttp::new();
         run(
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
-            &FakeHttp::new(),
+            &http,
             &ScriptedPrompt::new(&[]),
             &checkout.options_without_client_data(&["one", "two"]),
         )
         .unwrap();
-        let writes: Vec<_> = stack
+        let published = http.published();
+        assert_eq!(published.len(), 2, "{published:?}");
+        assert!(published[0].contains("/one?") && published[1].contains("/two?"));
+        let repairs: Vec<_> = stack
             .rendered()
             .into_iter()
-            .filter(|call| {
-                call.starts_with("spacetime publish") || call.contains("debug_repair_after_publish")
-            })
+            .filter(|call| call.contains("debug_repair_after_publish"))
             .collect();
-        assert_eq!(writes.len(), 4, "{writes:?}");
-        assert!(writes[0].ends_with("one") && writes[1].contains("one debug_repair_after_publish"));
-        assert!(writes[2].ends_with("two") && writes[3].contains("two debug_repair_after_publish"));
+        assert_eq!(repairs.len(), 2, "{repairs:?}");
+        assert!(repairs[0].contains(" one ") && repairs[1].contains(" two "));
     }
 
     #[test]
     fn disabled_rust_without_pending_teardown_publishes_its_removal() {
         let checkout = Checkout::new();
         checkout.with_rust();
+        let running = std::fs::read(checkout.project.state_file()).unwrap();
+        std::fs::remove_file(checkout.project.state_file()).unwrap();
         super::super::lifecycle::tests::disable_without_stack(&checkout.project, "greeter")
             .unwrap();
-        let stack = FakeStack::new();
+        std::fs::write(checkout.project.state_file(), running).unwrap();
+        let stack = realm();
+        let http = FakeHttp::new();
         run(
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
-            &FakeHttp::new(),
+            &http,
             &ScriptedPrompt::new(&[]),
             &checkout.options_without_client_data(&["one"]),
         )
         .unwrap();
+        assert_eq!(http.published().len(), 1);
         let calls = stack.rendered();
-        assert!(
-            calls
-                .iter()
-                .any(|call| call.starts_with("spacetime publish")),
-            "{calls:?}"
-        );
         assert!(
             calls
                 .iter()
@@ -2620,23 +2580,21 @@ mod tests {
     fn pending_teardown_publishes_after_the_last_rust_folder_was_removed() {
         let checkout = Checkout::new();
         checkout.with_module();
-        let stack = FakeStack::new().with_stdout(
+        let stack = realm().with_stdout(
             "SELECT package_name FROM game_package_teardown",
             " package_name\n greeter\n",
         );
+        let http = FakeHttp::new();
         run(
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
-            &FakeHttp::new(),
+            &http,
             &ScriptedPrompt::new(&[]),
             &checkout.options_without_client_data(&["one"]),
         )
         .unwrap();
-        assert!(stack
-            .rendered()
-            .iter()
-            .any(|call| call.starts_with("spacetime publish")));
+        assert_eq!(http.published().len(), 1);
     }
 
     #[test]
@@ -2644,7 +2602,8 @@ mod tests {
         for check in [false, true] {
             let checkout = Checkout::new();
             checkout.with_rust();
-            let stack = FakeStack::new();
+            let stack = realm();
+            let http = FakeHttp::new();
             let mut options = checkout.options_without_client_data(&["one"]);
             options.check = check;
             options.yes = false;
@@ -2652,16 +2611,13 @@ mod tests {
                 &checkout.project,
                 &stack.runner(),
                 &stack.inspector(),
-                &FakeHttp::new(),
+                &http,
                 &ScriptedPrompt::new(&["no"]),
                 &options,
             );
             assert_eq!(result.is_ok(), check, "{result:?}");
-            assert!(!stack
-                .rendered()
-                .iter()
-                .any(|call| call.starts_with("spacetime publish")
-                    || call.starts_with("spacetime call")));
+            assert!(http.published().is_empty());
+            assert!(!stack.rendered().iter().any(|call| call.contains(" call ")));
         }
     }
 
@@ -2671,12 +2627,12 @@ mod tests {
         checkout
             .with_rust()
             .with_script("greeter", 100300, "greeter.login");
-        let stack = FakeStack::new().fail_on("--yes two", "migration refused");
+        let stack = realm();
         let error = run(
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
-            &FakeHttp::new(),
+            &FakeHttp::refusing("/two?host_type=Native", "the disk is full"),
             &ScriptedPrompt::new(&[]),
             &checkout.options_without_client_data(&["one", "two", "three"]),
         )
@@ -2702,12 +2658,13 @@ mod tests {
     fn schedule_repair_failure_reports_the_published_shard_and_stops() {
         let checkout = Checkout::new();
         checkout.with_rust();
-        let stack = FakeStack::new().fail_on("one debug_repair_after_publish", "operator only");
+        let stack = realm().fail_on("one debug_repair_after_publish", "operator only");
+        let http = FakeHttp::new();
         let error = run(
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
-            &FakeHttp::new(),
+            &http,
             &ScriptedPrompt::new(&[]),
             &checkout.options_without_client_data(&["one", "two"]),
         )
@@ -2718,23 +2675,22 @@ mod tests {
                 .contains("'one' was published, but schedule repair failed"),
             "{error}"
         );
-        assert!(!stack
-            .rendered()
-            .iter()
-            .any(|call| call.starts_with("spacetime publish") && call.ends_with("two")));
+        assert_eq!(http.published().len(), 1);
     }
+
     #[test]
     fn artifact_failure_leaves_later_shards_unpublished() {
         let checkout = Checkout::new();
         checkout
             .with_rust()
             .with_script("greeter", 100300, "greeter.login");
-        let stack = FakeStack::new().fail_on("one apply_package_deltas", "script refused");
+        let stack = realm().fail_on("one apply_package_deltas", "script refused");
+        let http = FakeHttp::new();
         let error = run(
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
-            &FakeHttp::new(),
+            &http,
             &ScriptedPrompt::new(&[]),
             &checkout.options_without_client_data(&["one", "two"]),
         )
@@ -2748,10 +2704,7 @@ mod tests {
             message.contains("unattempted artifact Shards: two"),
             "{message}"
         );
-        assert!(!stack
-            .rendered()
-            .iter()
-            .any(|call| call.starts_with("spacetime publish") && call.ends_with("two")));
+        assert_eq!(http.published().len(), 1);
     }
 
     #[test]
@@ -2765,7 +2718,7 @@ mod tests {
             .join(super::super::identity::IDENTITY_FILE);
         let identity = std::fs::read(&sidecar).unwrap();
         std::fs::remove_file(checkout.project.base_snapshot_file()).unwrap();
-        let stack = FakeStack::new().with_stdout("bun --version", "1.3.7");
+        let stack = realm().with_stdout("bun --version", "1.3.7");
         run(
             &checkout.project,
             &PackageCompiler {
@@ -2797,7 +2750,8 @@ mod tests {
         let dir = checkout.project.packages_dir().join("greeter/datascripts");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("spells.ts"), "// new Datascript").unwrap();
-        let stack = FakeStack::new().with_stdout("bun --version", "1.3.7");
+        let stack = realm().with_stdout("bun --version", "1.3.7");
+        let http = FakeHttp::new();
         let error = run(
             &checkout.project,
             &PackageCompiler {
@@ -2805,7 +2759,7 @@ mod tests {
                 stack: stack.clone(),
             },
             &stack.inspector(),
-            &FakeHttp::new(),
+            &http,
             &ScriptedPrompt::new(&[]),
             &checkout.options(&["one"]),
         )
@@ -2813,9 +2767,6 @@ mod tests {
         assert!(error.to_string().contains("Base Snapshot"), "{error}");
         assert_eq!(std::fs::read(sidecar).unwrap(), identity);
         assert!(applies(&stack).is_empty());
-        assert!(!stack
-            .rendered()
-            .iter()
-            .any(|call| call.starts_with("spacetime publish")));
+        assert!(http.published().is_empty());
     }
 }

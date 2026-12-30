@@ -54,7 +54,7 @@ impl<'a> Client<'a> {
         inspector: &dyn ProcessInspector,
         http: &'a dyn HttpClient,
     ) -> Result<Self> {
-        publish::require_native_host(project, inspector, &project.stdb_uri())?;
+        crate::cmd::publish::require_native_host(project, inspector, &project.stdb_uri())?;
         if !RuntimeState::load(&project.state_file())?.native_hot_reload {
             return Err(Error::Usage(
                 "dev watch requires Development reload. Run `lyracore dev down` first.".into(),

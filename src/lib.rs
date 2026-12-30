@@ -1,8 +1,5 @@
-//! The source-first LyraCore development CLI (#251).
-//!
-//! Scope is one contributor's machine: a loopback fixture, sharded across four databases (three
-//! since #11, plus the instance pool in #108). Cross-shard transfer topology is Phase C's and is
-//! deliberately untouched here.
+//! The LyraCore CLI: a Release's `lyracore`, and the build and development commands of a Source
+//! Checkout. Both run one Shard on one Native Host.
 
 pub mod cmd;
 pub mod config;

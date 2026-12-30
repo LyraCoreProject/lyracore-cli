@@ -34,8 +34,7 @@ use crate::{Error, Result};
 use std::path::{Path, PathBuf};
 
 /// A scratch directory that removes itself. `spacetime generate`'s output is read by check 3 and
-/// then thrown away: this is NOT the gateway-binding regen of danger-zones §1.2, nothing in
-/// `gateway/src/stdb/bindings/` is touched.
+/// then thrown away: the checkout gets no generated file.
 struct ScratchDir(PathBuf);
 
 impl ScratchDir {
@@ -180,7 +179,7 @@ fn check_versions(
         Some(found) if found == pinned => println!("spacetime CLI ok ({found})"),
         found => failures.bad(format!(
             "spacetime CLI reports {}, this repository is pinned to {pinned} \
-             ({}/Cargo.toml, gateway/Cargo.toml). Install the matching CLI:\n    \
+             ({}/Cargo.toml). Install the matching CLI:\n    \
              curl -sSf https://install.spacetimedb.com | sh -s -- --version {pinned}",
             found.map_or_else(|| "unknown".to_string(), |v| v.to_string()),
             ProjectLayout::MODULE_DIR,
@@ -701,12 +700,8 @@ mod tests {
         let rendered = stack.rendered().join("\n");
         assert!(rendered.contains("spacetime generate"), "{rendered}");
         assert!(rendered.contains("--features=debug_reducers"), "{rendered}");
-        // NOT the gateway-binding regen: no --include-private, and the output is a scratch dir.
+        // The output is a scratch folder.
         assert!(!rendered.contains("--include-private"), "{rendered}");
-        assert!(
-            !rendered.contains("gateway"),
-            "nothing in gateway/src/stdb/bindings/ may be touched: {rendered}"
-        );
         // Offline: it must never speak to a node.
         for forbidden in ["publish", "call", " sql", "delete", "-c "] {
             assert!(

@@ -5,9 +5,7 @@ use crate::project::ProjectLayout;
 use crate::{Error, Result};
 
 pub fn run(project: &ProjectLayout, runner: &dyn ProcessRunner, query: &str) -> Result<()> {
-    if project.has_native_host() {
-        crate::token::require_publisher(project)?;
-    }
+    crate::token::require_publisher(project)?;
     let output = runner
         .run_and_wait(&sql_command(project, ProjectLayout::DATABASE, query))
         .map_err(|error| {

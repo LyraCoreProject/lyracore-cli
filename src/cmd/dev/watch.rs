@@ -156,9 +156,9 @@ fn step_with<T>(
 }
 
 fn require_reload_checkout(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<()> {
-    if !project.has_native_host() || project.release().is_some() {
+    if project.release().is_some() {
         return Err(Error::PrerequisiteMissing(
-            "dev watch requires a Native Host Source Checkout".into(),
+            "dev watch requires a Source Checkout".into(),
         ));
     }
     let manifest = fs::read_to_string(project.module_manifest())?;
@@ -1102,7 +1102,6 @@ mod tests {
                 &fixture.stack.inspector(),
                 &FakeHttp::new(),
                 ClientBind::Loopback,
-                Topology::Single,
             )
             .unwrap();
         assert!(
@@ -1146,25 +1145,8 @@ mod tests {
     }
 
     #[test]
-    fn old_checkouts_and_wrong_spacetime_versions_fail_before_startup() {
+    fn a_wrong_spacetime_version_fails_before_startup() {
         let mut fixture = Fixture::new();
-        fs::remove_file(fixture.project().root.join("native-host/prepare-host.py")).unwrap();
-        let error = fixture
-            .dev
-            .watch(
-                &fixture.stack.runner(),
-                &fixture.stack.inspector(),
-                &FakeHttp::new(),
-                false,
-            )
-            .unwrap_err();
-        assert!(error.to_string().contains("Source Checkout"));
-        assert!(fixture.stack.calls().is_empty());
-        fs::write(
-            fixture.project().root.join("native-host/prepare-host.py"),
-            "patch",
-        )
-        .unwrap();
         let stack = fixture
             .stack
             .clone()

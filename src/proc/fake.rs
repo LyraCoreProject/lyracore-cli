@@ -43,12 +43,8 @@ struct Inner {
     failure_cures: Vec<(String, String)>,
     /// Canned stdout, keyed by a substring of the rendered command. Overrides the defaults below.
     stdouts: HashMap<String, String>,
-    /// A spawned gateway's whole log file, in place of the one derived from its environment. For
-    /// the case the derivation cannot express: a build that never logs its shard connections.
-    log_override: Option<String>,
     /// The working copy a `git clone` on this stack produces. See [`FakeStack::with_git_clone`].
     git_clone: Option<PathBuf>,
-    generated_bindings: HashMap<String, String>,
     /// A spawn whose render matches `needle` (0) models a version-manager shim's `exec` (#431):
     /// `identity()` reports `before` (1) on its first read for that PID and `after` (2) on every
     /// read after. See [`FakeStack::with_shim_exec`].
@@ -66,15 +62,6 @@ struct Inner {
 pub struct FakeStack(Arc<Mutex<Inner>>);
 
 impl FakeStack {
-    pub fn with_generated_binding(self, name: &str, content: &str) -> Self {
-        self.0
-            .lock()
-            .unwrap()
-            .generated_bindings
-            .insert(name.into(), content.into());
-        self
-    }
-
     pub fn without_world_challenge(self) -> Self {
         self.0.lock().unwrap().missing_world_challenge = true;
         self
@@ -167,13 +154,6 @@ impl FakeStack {
     /// moved on: install from one tree, then update to the next.
     pub fn with_git_clone(self, tree: &Path) -> Self {
         self.0.lock().unwrap().git_clone = Some(tree.to_path_buf());
-        self
-    }
-
-    /// Write this, verbatim, as the log of any gateway spawned on this stack — instead of the one
-    /// derived from the topology variables it was handed.
-    pub fn with_gateway_log(self, text: &str) -> Self {
-        self.0.lock().unwrap().log_override = Some(text.to_string());
         self
     }
 
@@ -319,9 +299,6 @@ impl FakeProcessRunner {
 }
 
 /// Which endpoint a spawned command starts serving, so a fake spawn behaves like a real one.
-///
-/// The gateway's is read out of the bind it was actually given, not assumed to be loopback —
-/// otherwise every `--lan` test would pass against a fake that cannot represent the bug.
 fn endpoint_for(cmd: &CommandSpec) -> Option<String> {
     let render = cmd.render();
     if render.contains("spacetime start") || render.contains("spacetimedb-standalone start") {
@@ -331,78 +308,7 @@ fn endpoint_for(cmd: &CommandSpec) -> Option<String> {
             .find(|a| a[0] == "--listen-addr")
             .map(|a| a[1].clone());
     }
-    if render.contains("gateway") {
-        return cmd.env_value("LYRACORE_WORLD_BIND").map(str::to_string);
-    }
     None
-}
-
-/// What a spawned gateway writes to its log — modelled from the ENVIRONMENT it was handed, the
-/// same way the real one derives it (`ShardMap::from_env` → `Coordinator::connect`).
-///
-/// This is the point of the fake, not decoration. The failure #11 is shaped around is that a wrong
-/// topology variable produces a gateway that starts, binds, answers, and serves ONE database — so a
-/// fake that always logged every shard would make every silent-collapse test pass against a world
-/// where the collapse cannot happen. Reproduced here, rule for rule:
-///
-/// - a shard-map rule that is not `<map|*>:<bucket|*>=<db>` is DROPPED (`ShardMap::parse` logs and
-///   skips it), and so is `<map>=<db>` shorthand's malformed cousin;
-/// - `LYRACORE_REALM_CORE` that is blank, absent, or EQUAL to the default database reads as
-///   unconfigured (`with_realm_core`);
-/// - an empty `LYRACORE_SHARD_MAP` is still SET, and therefore suppresses `LYRACORE_SHARD_MAP_FILE`.
-///
-/// Every one of those is silent in the real gateway's behaviour and visible only as a database
-/// missing from this list.
-///
-/// `LYRACORE_REGION_SHARDS` is deliberately NOT read: the project retired region
-/// sharding and the gateway stopped reading it, so a fake that still connected the databases it
-/// names would model a gateway nobody runs.
-fn gateway_log(cmd: &CommandSpec) -> String {
-    let default_db = cmd.env_value("LYRACORE_DATABASE").unwrap_or("lyracore");
-    let mut dbs = vec![default_db.to_string()];
-
-    // `LYRACORE_SHARD_MAP` wins over `_FILE` even when empty; the fake never reads a file.
-    for raw in cmd
-        .env_value("LYRACORE_SHARD_MAP")
-        .unwrap_or("")
-        .split(['\n', ',', ';'])
-    {
-        let rule = raw.split('#').next().unwrap_or("").trim();
-        if rule.is_empty() {
-            continue;
-        }
-        // `<map|*>:<bucket|*>=<db>`, or the `<map|*>=<db>` shorthand.
-        let Some((selector, db)) = rule.split_once('=') else {
-            continue; // malformed: logged and dropped
-        };
-        let (map, bucket) = selector.split_once(':').unwrap_or((selector, "*"));
-        let parses = |field: &str| field == "*" || field.parse::<u64>().is_ok();
-        if db.trim().is_empty() || !parses(map.trim()) || !parses(bucket.trim()) {
-            continue; // malformed: logged and dropped
-        }
-        let db = db.trim().to_string();
-        if !dbs.contains(&db) {
-            dbs.push(db);
-        }
-    }
-
-    // Blank, absent or default-equal all mean "unconfigured".
-    let realm_core = cmd
-        .env_value("LYRACORE_REALM_CORE")
-        .map(str::trim)
-        .filter(|n| !n.is_empty() && *n != default_db);
-
-    dbs.extend(realm_core.map(str::to_string));
-
-    let mut log = format!(
-        "gateway starting: logon={} world={} db={default_db}\n",
-        cmd.env_value("LYRACORE_LOGON_BIND").unwrap_or("?"),
-        cmd.env_value("LYRACORE_WORLD_BIND").unwrap_or("?"),
-    );
-    for db in dbs {
-        log.push_str(&format!("coordinator connected to shard {db}\n"));
-    }
-    log
 }
 
 /// The auth token a `FakeStack`'s `spacetime` CLI hands out. A distinctive literal, so a test can
@@ -448,7 +354,7 @@ fn canned_stdout(render: &str) -> String {
 
 /// `spacetime generate` writes a module's bindings into its `--out-dir`. A fake that only recorded
 /// the call would leave the RLS-identifier check (which READS those bindings) unexercisable.
-fn materialize_generated_bindings(cmd: &CommandSpec, extra: &HashMap<String, String>) {
+fn materialize_generated_bindings(cmd: &CommandSpec) {
     let args = cmd.args();
     let Some(index) = args.iter().position(|a| a == "--out-dir") else {
         return;
@@ -461,9 +367,6 @@ fn materialize_generated_bindings(cmd: &CommandSpec, extra: &HashMap<String, Str
         return;
     }
     let _ = std::fs::write(out.join("mod.rs"), "pub mod character_type;\n");
-    for (name, content) in extra {
-        let _ = std::fs::write(out.join(name), content);
-    }
     let _ = std::fs::write(
         out.join("game_character_table.rs"),
         "use super::character_type::Character;\n\
@@ -558,7 +461,7 @@ impl ProcessRunner for FakeProcessRunner {
             assert!(source.is_dir(), "Could not find module source");
         }
         if render.contains("spacetime generate --lang rust") {
-            materialize_generated_bindings(cmd, &self.0.lock().unwrap().generated_bindings);
+            materialize_generated_bindings(cmd);
         }
         let git_destination = if render.starts_with("git clone") {
             cmd.args().last().map(Path::new)
@@ -632,23 +535,6 @@ impl ProcessRunner for FakeProcessRunner {
             },
             &render,
         )?;
-
-        // A spawned gateway writes a log, because reading that log back is how `dev up` checks the
-        // realised topology. `log_override` models the one case the derivation cannot: a gateway
-        // build that does not log its shard connections at all.
-        if render.contains("gateway") {
-            let text = self
-                .0
-                .lock()
-                .unwrap()
-                .log_override
-                .clone()
-                .unwrap_or_else(|| gateway_log(cmd));
-            if let Some(parent) = log.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(log, text);
-        }
 
         let endpoint = endpoint_for(cmd);
         let mut inner = self.0.lock().unwrap();

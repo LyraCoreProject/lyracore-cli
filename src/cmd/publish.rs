@@ -3,8 +3,9 @@
 use crate::cmd::import;
 use crate::cmd::preflight;
 use crate::http::HttpClient;
-use crate::proc::{CommandSpec, ProcessInspector, ProcessRunner};
-use crate::project::{Component, ProjectLayout, Topology};
+use crate::proc::{ProcessInspector, ProcessRunner};
+use crate::project::ProjectLayout;
+use crate::rules;
 use crate::state::RuntimeState;
 use crate::{Error, Result};
 
@@ -14,22 +15,6 @@ const DESTRUCTIVE: [&str; 4] = ["-c", "--clear-database", "--delete-data", "--cl
 
 /// The verb name this module's refusals quote back at the operator.
 const VERB: &str = "publish";
-
-const LOOT_RECEIPT_TABLE: &str = "game_loot_roll_promotion_receipt";
-const LOOT_DRAIN_QUERIES: [(&str, &str); 3] = [
-    (
-        "active or staging Loot Rolls",
-        "SELECT COUNT(*) AS n FROM game_loot_roll WHERE id >= 0",
-    ),
-    (
-        "Loot Roll votes",
-        "SELECT COUNT(*) AS n FROM game_loot_roll_vote WHERE id >= 0",
-    ),
-    (
-        "withheld corpse loot",
-        "SELECT COUNT(*) AS n FROM game_corpse_loot WHERE withheld = true",
-    ),
-];
 
 /// Reject anything that is not a plain database name, on behalf of `verb`.
 ///
@@ -89,98 +74,11 @@ pub fn validate_native_server(server: &str) -> Result<()> {
     Ok(())
 }
 
-// See docs/commands.md for default publish targets during local runtime changes.
-fn recorded_databases(project: &ProjectLayout) -> Result<Vec<String>> {
-    if project.has_native_host() {
-        return Ok(vec![ProjectLayout::DATABASE.to_string()]);
-    }
-    let state = RuntimeState::load(&project.state_file())?;
-    // `dev down` deliberately keeps diagnostic state such as the last topology, but without a
-    // recorded gateway there is no active fixture for that topology to describe. In that case the
-    // safe publish target is what a fresh `dev up` would provision: the default sharded topology.
-    let topology = if state.record(Component::Gateway).is_some() {
-        state.topology()
-    } else {
-        Topology::Sharded
-    };
-    Ok(topology
-        .databases()
-        .into_iter()
-        .map(str::to_string)
-        .collect())
-}
-
 fn database_list(databases: &[String]) -> String {
     if databases.is_empty() {
         "(none)".to_string()
     } else {
         databases.join(" ")
-    }
-}
-
-/// The publish of a checkout without a Native Host. The others go through [`crate::rules::publish`].
-pub fn publish_command(project: &ProjectLayout, database: &str) -> Result<CommandSpec> {
-    validate_database(VERB, database)?;
-    Ok(preflight::module_command(project, "spacetime")
-        .arg("publish")
-        .arg("-s")
-        .arg(ProjectLayout::STDB_SERVER)
-        .arg("-p")
-        .arg(project.module_dir().to_string_lossy())
-        .arg(format!(
-            "--build-options={}",
-            ProjectLayout::DEPLOY_FEATURES
-        ))
-        .arg("--yes")
-        .arg(database))
-}
-
-/// What a publish sends to each database.
-pub(crate) enum Module {
-    /// The digest of the staged library.
-    Rules(String),
-    /// The SpacetimeDB CLI builds the Module by itself.
-    Legacy,
-}
-
-impl Module {
-    pub(crate) fn prepare(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<Self> {
-        if !project.has_native_host() {
-            return Ok(Self::Legacy);
-        }
-        // Before a build that takes minutes.
-        crate::token::native_owner(project)?;
-        crate::rules::prepare(project, runner).map(Self::Rules)
-    }
-
-    /// Asks every database before the first one changes.
-    pub(crate) fn require_fit(
-        &self,
-        project: &ProjectLayout,
-        http: &dyn HttpClient,
-        server: &str,
-        databases: &[String],
-    ) -> Result<()> {
-        match self {
-            Self::Rules(digest) => {
-                crate::rules::require_fit(project, http, server, databases, digest)
-            }
-            Self::Legacy => Ok(()),
-        }
-    }
-
-    pub(crate) fn publish(
-        &self,
-        project: &ProjectLayout,
-        runner: &dyn ProcessRunner,
-        http: &dyn HttpClient,
-        server: &str,
-        database: &str,
-    ) -> Result<()> {
-        match self {
-            Self::Rules(digest) => crate::rules::publish(project, http, server, database, digest),
-            Self::Legacy => runner.run_streaming(&publish_command(project, database)?),
-        }
     }
 }
 
@@ -208,30 +106,28 @@ fn require_native_configuration(project: &ProjectLayout, server: &str) -> Result
 }
 
 /// Refuses the project's own port unless its recorded Native Host holds it. Other ports pass, for
-/// `publish --server`, and so does a project without a Native Host.
+/// `publish --server`.
 pub fn require_native_host(
     project: &ProjectLayout,
     inspector: &dyn ProcessInspector,
     target: &str,
 ) -> Result<()> {
-    if project.has_native_host() {
-        require_native_configuration(project, target)?;
-        let address: std::net::SocketAddr = target
-            .strip_prefix("http://")
-            .and_then(|address| address.parse().ok())
-            .ok_or_else(|| Error::Usage("invalid native publish address".into()))?;
-        if address.port() == project.http_port {
-            let state = RuntimeState::load(&project.state_file())?;
-            let running = match &state.spacetime {
-                Some(record) => {
-                    record.find(inspector)? == crate::state::RecordedProcess::Ours
-                        && inspector.listens(record.pid, &address.ip().to_string(), address.port())
-                }
-                None => false,
-            };
-            if !running {
-                return Err(Error::Usage(format!("this command on port {} requires the recorded Native Host to run and to hold that port; run `{}` first", project.http_port,project.start_command())));
+    require_native_configuration(project, target)?;
+    let address: std::net::SocketAddr = target
+        .strip_prefix("http://")
+        .and_then(|address| address.parse().ok())
+        .ok_or_else(|| Error::Usage("invalid native publish address".into()))?;
+    if address.port() == project.http_port {
+        let state = RuntimeState::load(&project.state_file())?;
+        let running = match &state.spacetime {
+            Some(record) => {
+                record.find(inspector)? == crate::state::RecordedProcess::Ours
+                    && inspector.listens(record.pid, &address.ip().to_string(), address.port())
             }
+            None => false,
+        };
+        if !running {
+            return Err(Error::Usage(format!("this command on port {} requires the recorded Native Host to run and to hold that port; run `{}` first", project.http_port,project.start_command())));
         }
     }
     Ok(())
@@ -244,7 +140,7 @@ pub fn require_own_realm(
     inspector: &dyn ProcessInspector,
     target: &str,
 ) -> Result<()> {
-    if project.has_native_host() && target == project.stdb_uri() {
+    if target == project.stdb_uri() {
         let state = RuntimeState::load(&project.state_file())?;
         let recorded = state.spacetime.is_some() || state.gateway.is_some();
         if !recorded && inspector.this_user_listens("127.0.0.1", project.http_port) {
@@ -252,135 +148,6 @@ pub fn require_own_realm(
         }
     }
     require_native_host(project, inspector, target)
-}
-
-fn describe_command(database: &str) -> CommandSpec {
-    CommandSpec::new("spacetime")
-        .arg("describe")
-        .arg("--json")
-        .arg("-s")
-        .arg(ProjectLayout::STDB_SERVER)
-        .arg(database)
-}
-
-fn checkout_has_loot_receipt(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<bool> {
-    let prepared = crate::cmd::bindings::ensure(project, runner)?;
-    let (schema, errors) = crate::rls::generated_schema(&prepared.directory);
-    if !errors.is_empty() {
-        return Err(Error::Process(format!(
-            "could not read the prepared Module schema: {}. Nothing was published.",
-            errors.join("; ")
-        )));
-    }
-    Ok(schema.contains_key(LOOT_RECEIPT_TABLE))
-}
-
-fn deployed_has_loot_receipt(database: &str, output: &str) -> Result<bool> {
-    let schema: serde_json::Value = serde_json::from_str(output).map_err(|error| {
-        Error::Process(format!(
-            "could not read the deployed schema for '{database}': invalid JSON ({error}). Nothing \
-             was published."
-        ))
-    })?;
-    let tables = schema
-        .as_object()
-        .and_then(|root| root.get("tables"))
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| {
-            Error::Process(format!(
-                "could not read the deployed schema for '{database}': expected a top-level \
-                 `tables` list. Nothing was published."
-            ))
-        })?;
-
-    let mut receipt_tables = 0usize;
-    for table in tables {
-        let Some(name) = table
-            .as_object()
-            .and_then(|table| table.get("name"))
-            .and_then(serde_json::Value::as_str)
-        else {
-            return Err(Error::Process(format!(
-                "could not read the deployed schema for '{database}': a table has no string \
-                 `name`. Nothing was published."
-            )));
-        };
-        if name == LOOT_RECEIPT_TABLE {
-            receipt_tables += 1;
-        }
-    }
-    match receipt_tables {
-        0 => Ok(false),
-        1 => Ok(true),
-        _ => Err(Error::Process(format!(
-            "could not read the deployed schema for '{database}': `{LOOT_RECEIPT_TABLE}` appears \
-             more than once. Nothing was published."
-        ))),
-    }
-}
-
-fn parse_count(database: &str, state: &str, output: &str) -> Result<u64> {
-    let rows = import::table_cells(output);
-    let [header, value] = rows.as_slice() else {
-        return Err(Error::Process(format!(
-            "could not read {state} on '{database}': expected one `n` count. Nothing was published."
-        )));
-    };
-    if header.as_slice() != ["n"] || value.len() != 1 {
-        return Err(Error::Process(format!(
-            "could not read {state} on '{database}': unexpected SQL output. Nothing was published."
-        )));
-    }
-    value[0].parse().map_err(|_| {
-        Error::Process(format!(
-            "could not read {state} on '{database}': count is not an unsigned integer. Nothing was \
-             published."
-        ))
-    })
-}
-
-pub(crate) fn require_loot_roll_upgrade_ready(
-    project: &ProjectLayout,
-    runner: &dyn ProcessRunner,
-    databases: &[String],
-) -> Result<()> {
-    if !checkout_has_loot_receipt(project, runner)? {
-        return Ok(());
-    }
-
-    for database in databases {
-        let schema = runner
-            .run_and_wait(&describe_command(database))
-            .map_err(|error| {
-                Error::Process(format!(
-                    "could not read the deployed schema for '{database}': {error}. Nothing was \
-                     published."
-                ))
-            })?;
-        if deployed_has_loot_receipt(database, &schema)? {
-            continue;
-        }
-
-        for (state, query) in LOOT_DRAIN_QUERIES {
-            let output = runner
-                .run_and_wait(&import::sql_command(project, database, query))
-                .map_err(|error| {
-                    Error::Process(format!(
-                        "could not read {state} on '{database}': {error}. Nothing was published."
-                    ))
-                })?;
-            let count = parse_count(database, state, &output)?;
-            if count != 0 {
-                return Err(Error::Process(format!(
-                    "loot-roll receipt upgrade refused: '{database}' still has {count} {state}. \
-                     Stop new Loot Roll producers, keep the old Gateways running until settlement \
-                     clears every row, then stop the old Gateways and re-run `lyracore publish`. \
-                     Nothing was published."
-                )));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Stops at the first failed publish and reports completed and unattempted targets.
@@ -395,14 +162,9 @@ pub fn run(
 ) -> Result<()> {
     if let Some(server) = server {
         validate_native_server(server)?;
-        if !project.has_native_host() {
-            return Err(Error::Usage(
-                "publish --server requires a native checkout".into(),
-            ));
-        }
     }
     let databases = if databases.is_empty() {
-        recorded_databases(project)?
+        vec![ProjectLayout::DATABASE.to_owned()]
     } else {
         databases.to_vec()
     };
@@ -421,16 +183,12 @@ pub fn run(
         preflight::run(project, runner)?;
     }
 
-    if !project.has_native_host() {
-        require_loot_roll_upgrade_ready(project, runner, &databases)?;
-    }
-
-    let module = Module::prepare(project, runner)?;
-    module.require_fit(project, http, &target, &databases)?;
+    let digest = rules::prepare(project, runner)?;
+    rules::require_fit(project, http, &target, &databases, &digest)?;
     for (index, database) in databases.iter().enumerate() {
         println!();
         println!("==> publishing to {database}");
-        if let Err(error) = module.publish(project, runner, http, &target, database) {
+        if let Err(error) = rules::publish(project, http, &target, database, &digest) {
             return Err(Error::Process(format!(
                 "{error}\n  publish stopped at: {database}\n  completed: {}\n  not attempted: {}",
                 database_list(&databases[..index]),
@@ -448,33 +206,23 @@ pub fn run(
 
     println!();
     println!("published to: {}", databases.join(" "));
-    if !project.has_native_host() && databases == [ProjectLayout::DATABASE] {
-        println!(
-            "NOTE: only {}. A SCHEMA change must be published to every shard of a sharded realm, \
-             or the gateway",
-            ProjectLayout::DATABASE
-        );
-        println!("      refuses logons on the ones left behind. See docs/danger-zones.md §3.");
-    }
     Ok(())
 }
 
-/// Call after [`Module::require_fit`]; publish and repair precede activation.
+/// Call after [`rules::require_fit`]; publish and repair precede activation.
 pub(crate) fn publish_and_repair(
     project: &ProjectLayout,
     runner: &dyn ProcessRunner,
     inspector: &dyn ProcessInspector,
     http: &dyn HttpClient,
-    module: &Module,
+    digest: &str,
     database: &str,
 ) -> Result<()> {
     let server = project.stdb_uri();
     require_native_host(project, inspector, &server)?;
-    module
-        .publish(project, runner, http, &server, database)
-        .map_err(|error| {
-            Error::Process(format!("Module publish failed at '{database}': {error}"))
-        })?;
+    rules::publish(project, http, &server, database, digest).map_err(|error| {
+        Error::Process(format!("Module publish failed at '{database}': {error}"))
+    })?;
     repair_after_publish(project, runner, database, &server)
 }
 
@@ -514,8 +262,6 @@ mod tests {
             .tempdir()
             .unwrap();
         let project = healthy(&tmp);
-        std::fs::create_dir_all(tmp.path().join("native-host")).unwrap();
-        std::fs::write(tmp.path().join("native-host/prepare-host.py"), "").unwrap();
         std::fs::create_dir_all(&project.state_dir).unwrap();
         crate::token::keep_for_test(&project);
         RuntimeState {
@@ -537,7 +283,7 @@ mod tests {
             &stack.runner(),
             &stack.inspector(),
             &FakeHttp::new(),
-            &Module::Rules("digest".into()),
+            "digest",
             "lyracore",
         )
         .unwrap_err()
@@ -570,8 +316,6 @@ mod tests {
     fn native_publish_uses_the_selected_node_and_private_publisher() {
         let tmp = TempDir::new().unwrap();
         let project = healthy(&tmp);
-        std::fs::create_dir_all(tmp.path().join("native-host")).unwrap();
-        std::fs::write(tmp.path().join("native-host/prepare-host.py"), "").unwrap();
         std::fs::create_dir_all(&project.state_dir).unwrap();
         let token = crate::token::keep_for_test(&project);
         let stack = FakeStack::new();
@@ -583,7 +327,7 @@ mod tests {
             &http,
             &[],
             true,
-            Some("http://127.0.0.1:13000"),
+            Some(NODE),
         )
         .unwrap();
         assert_eq!(
@@ -609,8 +353,6 @@ mod tests {
     fn a_shard_that_refuses_the_rules_keeps_every_shard_on_the_old_ones() {
         let tmp = TempDir::new().unwrap();
         let project = healthy(&tmp);
-        std::fs::create_dir_all(tmp.path().join("native-host")).unwrap();
-        std::fs::write(tmp.path().join("native-host/prepare-host.py"), "").unwrap();
         crate::token::keep_for_test(&project);
         let stack = FakeStack::new();
         let http = FakeHttp::refusing("/two/pre_publish?", "non-additive native migration");
@@ -621,7 +363,7 @@ mod tests {
             &http,
             &names(&["one", "two", "three"]),
             true,
-            Some("http://127.0.0.1:13000"),
+            Some(NODE),
         )
         .unwrap_err()
         .to_string();
@@ -639,15 +381,12 @@ mod tests {
     fn native_default_and_explicit_publish_refuse_missing_credentials_and_legacy_state() {
         let tmp = TempDir::new().unwrap();
         let project = healthy(&tmp);
-        std::fs::create_dir_all(tmp.path().join("native-host")).unwrap();
-        std::fs::write(tmp.path().join("native-host/prepare-host.py"), "").unwrap();
         let stack = FakeStack::new();
         let mut state = RuntimeState {
             spacetime: Some(crate::state::ProcessRecord {
                 pid: 42,
                 identity: "legacy".into(),
             }),
-            topology: "sharded".into(),
             ..Default::default()
         };
         state.save(&project.state_file()).unwrap();
@@ -655,7 +394,7 @@ mod tests {
             None,
             Some("http://127.0.0.1:3000"),
             Some("http://[::1]:3000"),
-            Some("http://127.0.0.1:13000"),
+            Some(NODE),
         ] {
             let error = run(
                 &project,
@@ -703,7 +442,7 @@ mod tests {
             &FakeHttp::new(),
             &[],
             true,
-            Some("http://127.0.0.1:13000"),
+            Some(NODE),
         )
         .unwrap();
         state.native_runtime = true;
@@ -731,8 +470,6 @@ mod tests {
     fn native_default_target_requires_its_live_record_even_when_another_node_answers() {
         let tmp = TempDir::new().unwrap();
         let project = healthy(&tmp);
-        std::fs::create_dir_all(tmp.path().join("native-host")).unwrap();
-        std::fs::write(tmp.path().join("native-host/prepare-host.py"), "").unwrap();
         std::fs::create_dir_all(&project.state_dir).unwrap();
         crate::token::keep_for_test(&project);
         let stack = FakeStack::new()
@@ -774,36 +511,6 @@ mod tests {
     }
 
     #[test]
-    fn native_target_requires_a_native_checkout_and_private_credentials() {
-        let tmp = TempDir::new().unwrap();
-        let project = healthy(&tmp);
-        let stack = FakeStack::new();
-        assert!(run(
-            &project,
-            &stack.runner(),
-            &stack.inspector(),
-            &FakeHttp::new(),
-            &[],
-            true,
-            Some("http://127.0.0.1:13000")
-        )
-        .is_err());
-        std::fs::create_dir_all(tmp.path().join("native-host")).unwrap();
-        std::fs::write(tmp.path().join("native-host/prepare-host.py"), "").unwrap();
-        assert!(run(
-            &project,
-            &stack.runner(),
-            &stack.inspector(),
-            &FakeHttp::new(),
-            &[],
-            true,
-            Some("http://127.0.0.1:13000")
-        )
-        .is_err());
-        assert!(stack.rendered().is_empty());
-    }
-
-    #[test]
     fn native_target_refuses_non_loopback_and_ambiguous_addresses() {
         for target in [
             "local",
@@ -818,11 +525,6 @@ mod tests {
         }
         assert!(validate_native_server("http://127.0.0.1:13000").is_ok());
         assert!(validate_native_server("http://[::1]:13000").is_ok());
-    }
-
-    fn project(tmp: &TempDir) -> ProjectLayout {
-        std::fs::write(tmp.path().join("Cargo.toml"), "[workspace]\n").unwrap();
-        ProjectLayout::from_root(tmp.path()).unwrap()
     }
 
     fn names(args: &[&str]) -> Vec<String> {
@@ -871,15 +573,6 @@ mod tests {
     }
 
     #[test]
-    fn a_flag_cannot_be_smuggled_past_argument_parsing_into_a_rendered_command() {
-        // Defence in depth: even a caller constructing the command directly is refused.
-        let tmp = TempDir::new().unwrap();
-        assert!(publish_command(&project(&tmp), "-c").is_err());
-        assert!(publish_command(&project(&tmp), "--delete-data").is_err());
-        assert!(publish_command(&project(&tmp), "a database").is_err());
-    }
-
-    #[test]
     fn plain_database_names_are_accepted() {
         assert_eq!(
             databases(&names(&["lyracore-world-1", "realm_core"])).unwrap(),
@@ -889,46 +582,7 @@ mod tests {
 
     #[test]
     fn no_arguments_validate_to_an_empty_list_rather_than_a_guessed_default() {
-        // `databases` runs at parse time, before a `ProjectLayout` exists to read the recorded
-        // topology from — so it can only reflect what was actually typed. `run` (below) is what
-        // turns an empty list into the recorded topology's databases.
         assert_eq!(databases(&[]).unwrap(), Vec::<String>::new());
-    }
-
-    // ---- what the rendered command must always contain ----
-
-    #[test]
-    fn the_two_flags_the_wrapper_exists_for_are_always_present_and_the_wipe_never_is() {
-        let tmp = TempDir::new().unwrap();
-        let rendered = publish_command(&project(&tmp), "lyracore")
-            .unwrap()
-            .render();
-        assert!(
-            rendered.contains("--build-options=--features=debug_reducers"),
-            "{rendered}"
-        );
-        assert!(rendered.contains("--yes"), "{rendered}");
-        let args: Vec<&str> = rendered.split_whitespace().collect();
-        for wipe in ["-c", "--clear-database", "--delete-data", "--clear"] {
-            assert!(
-                !args.contains(&wipe),
-                "{wipe} must never be baked in: {rendered}"
-            );
-        }
-        // The server alias is pinned and never re-selected.
-        assert!(rendered.contains("-s local"), "{rendered}");
-        assert!(!rendered.contains("server set-default"), "{rendered}");
-    }
-
-    #[test]
-    fn the_module_path_is_absolute_so_the_cwd_cannot_decide_what_is_published() {
-        let tmp = TempDir::new().unwrap();
-        let project = project(&tmp);
-        let rendered = publish_command(&project, "lyracore").unwrap().render();
-        assert!(
-            rendered.contains(&project.module_dir().to_string_lossy().to_string()),
-            "{rendered}"
-        );
     }
 
     // ---- the run ----
@@ -960,667 +614,127 @@ mod tests {
              Filter::Sql(\"SELECT * FROM game_character WHERE owner_identity = :sender\");\n",
         )
         .unwrap();
+        std::fs::create_dir_all(root.join("native-host")).unwrap();
+        std::fs::write(root.join("native-host/prepare-host.py"), "").unwrap();
         ProjectLayout::from_root(root).unwrap()
     }
 
-    fn loot_receipt_upgrade(tmp: &TempDir) -> ProjectLayout {
-        let project = healthy(tmp);
-        let stack = FakeStack::new().with_generated_binding(
-            "game_loot_roll_promotion_receipt_table.rs",
-            "use super::character_type::Character;\n/// Table handle for the table `game_loot_roll_promotion_receipt`.\nimpl __sdk::Table for ReceiptTableHandle<'_> {\n    type Row = Character;\n}\n",
-        );
-        crate::cmd::bindings::ensure(&project, &stack.runner()).unwrap();
-        project
+    /// A node of the Operator's own, so that no recorded Host is needed.
+    const NODE: &str = "http://127.0.0.1:13000";
+
+    fn publish(
+        project: &ProjectLayout,
+        stack: &FakeStack,
+        http: &FakeHttp,
+        databases: &[&str],
+        skip_preflight: bool,
+    ) -> Result<()> {
+        crate::token::keep_for_test(project);
+        run(
+            project,
+            &stack.runner(),
+            &stack.inspector(),
+            http,
+            &names(databases),
+            skip_preflight,
+            Some(NODE),
+        )
     }
 
-    fn schema(tables: &[&str]) -> String {
-        serde_json::json!({
-            "typespace": { "types": [] },
-            "tables": tables
-                .iter()
-                .map(|name| serde_json::json!({ "name": name }))
-                .collect::<Vec<_>>(),
-            "reducers": [],
-        })
-        .to_string()
-    }
-
-    fn clean_old_schema_stack() -> FakeStack {
-        FakeStack::new()
-            .with_stdout("spacetime describe", &schema(&["game_loot_roll"]))
-            .with_stdout("FROM game_loot_roll WHERE", " n\n 0\n")
-            .with_stdout("FROM game_loot_roll_vote WHERE", " n\n 0\n")
-            .with_stdout("FROM game_corpse_loot WHERE", " n\n 0\n")
+    fn repaired(stack: &FakeStack) -> Vec<String> {
+        stack
+            .rendered()
+            .iter()
+            .filter_map(|call| call.split_once(" debug_repair_after_publish"))
+            .map(|(call, _)| call.rsplit(' ').next().unwrap().to_owned())
+            .collect()
     }
 
     #[test]
-    fn the_receipt_upgrade_checks_every_destination_before_any_publish() {
+    fn several_databases_are_published_and_repaired_in_order() {
         let tmp = TempDir::new().unwrap();
-        let project = loot_receipt_upgrade(&tmp);
-        let stack = clean_old_schema_stack();
-        let wanted = names(&["lyracore", "lyracore-world-1", "realm-core"]);
-
-        run(
-            &project,
-            &stack.runner(),
-            &stack.inspector(),
-            &FakeHttp::new(),
-            &wanted,
+        let (stack, http) = (FakeStack::new(), FakeHttp::new());
+        publish(
+            &healthy(&tmp),
+            &stack,
+            &http,
+            &["one", "two", "three"],
             true,
-            None,
         )
         .unwrap();
-
-        let rendered = stack.rendered();
-        let first_publish = rendered
-            .iter()
-            .position(|command| command.starts_with("spacetime publish"))
-            .unwrap();
         assert_eq!(
-            rendered[..first_publish]
-                .iter()
-                .filter(|command| command.starts_with("spacetime describe"))
-                .count(),
-            wanted.len()
+            http.published(),
+            ["one", "two", "three"]
+                .map(|name| format!("{NODE}/v1/database/{name}?host_type=Native"))
         );
-        assert_eq!(
-            rendered[..first_publish]
-                .iter()
-                .filter(|command| command.starts_with("spacetime sql"))
-                .count(),
-            wanted.len() * LOOT_DRAIN_QUERIES.len()
-        );
+        assert_eq!(repaired(&stack), ["one", "two", "three"]);
     }
 
     #[test]
-    fn direct_run_validates_every_destination_before_any_live_read() {
+    fn every_name_is_checked_before_anything_runs() {
         let tmp = TempDir::new().unwrap();
-        let project = loot_receipt_upgrade(&tmp);
+        let (stack, http) = (FakeStack::new(), FakeHttp::new());
+        for wrong in ["-c", "a database"] {
+            let error = publish(&healthy(&tmp), &stack, &http, &["one", wrong], true).unwrap_err();
+            assert_eq!(error.exit_code(), crate::error::EXIT_USAGE, "{wrong}");
+        }
+        assert!(stack.calls().is_empty() && http.requests().is_empty());
+    }
+
+    #[test]
+    fn a_failed_shard_stops_the_run_and_the_others_are_named() {
+        let tmp = TempDir::new().unwrap();
         let stack = FakeStack::new();
-
-        let error = run(
-            &project,
-            &stack.runner(),
-            &stack.inspector(),
-            &FakeHttp::new(),
-            &names(&["lyracore", "--delete-data"]),
+        let http = FakeHttp::refusing("/two?host_type=Native", "the disk is full");
+        let error = publish(
+            &healthy(&tmp),
+            &stack,
+            &http,
+            &["one", "two", "three"],
             true,
-            None,
         )
-        .unwrap_err();
-
-        assert_eq!(error.exit_code(), crate::error::EXIT_USAGE);
-        assert!(stack.rendered().is_empty(), "{:?}", stack.rendered());
-    }
-
-    #[test]
-    fn every_legacy_loot_state_blocks_the_whole_publish() {
-        for (blocked_query, state) in [
-            ("FROM game_loot_roll WHERE", "active or staging Loot Rolls"),
-            ("FROM game_loot_roll_vote WHERE", "Loot Roll votes"),
-            ("FROM game_corpse_loot WHERE", "withheld corpse loot"),
-        ] {
-            let tmp = TempDir::new().unwrap();
-            let project = loot_receipt_upgrade(&tmp);
-            let stack = clean_old_schema_stack().with_stdout(blocked_query, " n\n 1\n");
-
-            let error = run(
-                &project,
-                &stack.runner(),
-                &stack.inspector(),
-                &FakeHttp::new(),
-                &names(&["lyracore", "realm-core"]),
-                true,
-                None,
-            )
-            .unwrap_err();
-
-            assert!(error.to_string().contains(state), "{state}: {error}");
-            assert!(
-                !stack
-                    .rendered()
-                    .iter()
-                    .any(|command| command.starts_with("spacetime publish")),
-                "{state}: {:?}",
-                stack.rendered()
-            );
-        }
-    }
-
-    #[test]
-    fn an_unreadable_or_malformed_live_state_refuses_before_publish() {
-        let cases = [
-            FakeStack::new().fail_on("spacetime describe", "database is missing"),
-            FakeStack::new().with_stdout("spacetime describe", "not json"),
-            FakeStack::new().with_stdout("spacetime describe", r#"{"tables":"unknown"}"#),
-            FakeStack::new()
-                .with_stdout("spacetime describe", &schema(&["game_loot_roll"]))
-                .with_stdout("FROM game_loot_roll WHERE", "not a count"),
-        ];
-        for stack in cases {
-            let tmp = TempDir::new().unwrap();
-            let project = loot_receipt_upgrade(&tmp);
-
-            let error = run(
-                &project,
-                &stack.runner(),
-                &stack.inspector(),
-                &FakeHttp::new(),
-                &names(&["lyracore"]),
-                true,
-                None,
-            )
-            .unwrap_err();
-
-            assert!(
-                error.to_string().contains("Nothing was published"),
-                "{error}"
-            );
-            assert!(
-                !stack
-                    .rendered()
-                    .iter()
-                    .any(|command| command.starts_with("spacetime publish")),
-                "{:?}",
-                stack.rendered()
-            );
-        }
-    }
-
-    #[test]
-    fn only_an_actual_receipt_table_marks_a_destination_upgraded() {
-        let tmp = TempDir::new().unwrap();
-        let project = loot_receipt_upgrade(&tmp);
-        let decoy = serde_json::json!({
-            "tables": [{ "name": "game_loot_roll" }],
-            "reducers": [{ "description": LOOT_RECEIPT_TABLE }],
-        })
+        .unwrap_err()
         .to_string();
-        let stack = clean_old_schema_stack()
-            .with_stdout("spacetime describe", &decoy)
-            .with_stdout("FROM game_loot_roll WHERE", " n\n 1\n");
-
-        let error = run(
-            &project,
-            &stack.runner(),
-            &stack.inspector(),
-            &FakeHttp::new(),
-            &names(&["lyracore"]),
-            true,
-            None,
-        )
-        .unwrap_err();
-
-        assert!(
-            error.to_string().contains("active or staging Loot Rolls"),
-            "{error}"
-        );
-        assert!(stack
-            .rendered()
-            .iter()
-            .any(|command| command.starts_with("spacetime sql")));
+        assert!(error.contains("publish stopped at: two"), "{error}");
+        assert!(error.contains("completed: one\n"), "{error}");
+        assert!(error.contains("not attempted: three"), "{error}");
+        assert_eq!(repaired(&stack), ["one"]);
     }
 
     #[test]
-    fn an_ambiguous_receipt_table_schema_is_refused() {
+    fn a_failed_repair_fails_the_publish_and_names_the_remaining_databases() {
         let tmp = TempDir::new().unwrap();
-        let project = loot_receipt_upgrade(&tmp);
-        let stack = FakeStack::new().with_stdout(
-            "spacetime describe",
-            &schema(&[LOOT_RECEIPT_TABLE, LOOT_RECEIPT_TABLE]),
-        );
-
-        let error = run(
-            &project,
-            &stack.runner(),
-            &stack.inspector(),
-            &FakeHttp::new(),
-            &names(&["lyracore"]),
-            true,
-            None,
-        )
-        .unwrap_err();
-
-        assert!(error.to_string().contains("more than once"), "{error}");
-        assert!(!stack
-            .rendered()
-            .iter()
-            .any(|command| command.starts_with("spacetime publish")));
+        let stack = FakeStack::new().fail_on("debug_repair_after_publish", "operator only");
+        let http = FakeHttp::new();
+        let error = publish(&healthy(&tmp), &stack, &http, &["one", "two"], true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("schedule repair failed"), "{error}");
+        assert!(error.contains("not attempted: two"), "{error}");
+        assert_eq!(http.published().len(), 1);
     }
 
     #[test]
-    fn an_already_upgraded_destination_needs_no_legacy_drain_query() {
-        let tmp = TempDir::new().unwrap();
-        let project = loot_receipt_upgrade(&tmp);
-        let stack =
-            FakeStack::new().with_stdout("spacetime describe", &schema(&[LOOT_RECEIPT_TABLE]));
-
-        run(
-            &project,
-            &stack.runner(),
-            &stack.inspector(),
-            &FakeHttp::new(),
-            &names(&["lyracore"]),
-            true,
-            None,
-        )
-        .unwrap();
-
-        assert!(!stack
-            .rendered()
-            .iter()
-            .any(|command| command.starts_with("spacetime sql")));
-        assert!(stack
-            .rendered()
-            .iter()
-            .any(|command| command.starts_with("spacetime publish")));
-    }
-
-    #[test]
-    fn a_mixed_batch_checks_legacy_state_only_on_destinations_still_needing_the_upgrade() {
-        let tmp = TempDir::new().unwrap();
-        let project = loot_receipt_upgrade(&tmp);
-        let stack = FakeStack::new()
-            .with_stdout(
-                "spacetime describe --json -s local lyracore",
-                &schema(&[LOOT_RECEIPT_TABLE]),
-            )
-            .with_stdout(
-                "spacetime describe --json -s local realm-core",
-                &schema(&["game_loot_roll"]),
-            )
-            .with_stdout("FROM game_loot_roll WHERE", " n\n 0\n")
-            .with_stdout("FROM game_loot_roll_vote WHERE", " n\n 0\n")
-            .with_stdout("FROM game_corpse_loot WHERE", " n\n 0\n");
-
-        run(
-            &project,
-            &stack.runner(),
-            &stack.inspector(),
-            &FakeHttp::new(),
-            &names(&["lyracore", "realm-core"]),
-            true,
-            None,
-        )
-        .unwrap();
-
-        let rendered = stack.rendered();
-        assert_eq!(
-            rendered
-                .iter()
-                .filter(|command| command.starts_with("spacetime describe"))
-                .count(),
-            2
-        );
-        assert_eq!(
-            rendered
-                .iter()
-                .filter(|command| command.starts_with("spacetime sql"))
-                .count(),
-            LOOT_DRAIN_QUERIES.len()
-        );
-        assert_eq!(
-            rendered
-                .iter()
-                .filter(|command| command.starts_with("spacetime publish"))
-                .count(),
-            2
-        );
-    }
-
-    #[test]
-    fn skip_preflight_cannot_skip_the_live_loot_upgrade_check() {
-        let tmp = TempDir::new().unwrap();
-        let project = loot_receipt_upgrade(&tmp);
-
-        let stack = clean_old_schema_stack()
-            .fail_on("cargo check", "preflight must be skipped")
-            .with_stdout("FROM game_loot_roll WHERE", " n\n 1\n");
-
-        let error = run(
-            &project,
-            &stack.runner(),
-            &stack.inspector(),
-            &FakeHttp::new(),
-            &names(&["lyracore"]),
-            true,
-            None,
-        )
-        .unwrap_err();
-
-        assert!(
-            error.to_string().contains("active or staging Loot Rolls"),
-            "{error}"
-        );
-        assert!(!stack
-            .rendered()
-            .iter()
-            .any(|command| command.contains("cargo check")));
-        assert!(!stack
-            .rendered()
-            .iter()
-            .any(|command| command.starts_with("spacetime publish")));
-    }
-
-    #[test]
-    fn ordinary_publishes_without_the_receipt_table_keep_the_existing_path() {
+    fn a_failing_preflight_publishes_nothing_unless_it_is_skipped() {
         let tmp = TempDir::new().unwrap();
         let project = healthy(&tmp);
-        let stack = FakeStack::new().fail_on("spacetime describe", "must not inspect live state");
+        let http = FakeHttp::new();
+        let stack = FakeStack::new().fail_on("cargo check", "invalid native build");
+        let error = publish(&project, &stack, &http, &["one"], false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Nothing was published"), "{error}");
+        assert!(http.requests().is_empty());
 
-        run(
-            &project,
-            &stack.runner(),
-            &stack.inspector(),
-            &FakeHttp::new(),
-            &names(&["lyracore"]),
-            true,
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(
-            stack
-                .rendered()
-                .iter()
-                .filter(|command| command.starts_with("spacetime publish"))
-                .count(),
-            1
-        );
-    }
-
-    #[test]
-    fn failed_schema_preparation_stops_before_live_reads_or_publish() {
-        let tmp = TempDir::new().unwrap();
-        let project = healthy(&tmp);
-        let stack = FakeStack::new().fail_on("spacetime generate", "bad Module");
-        assert!(run(
-            &project,
-            &stack.runner(),
-            &stack.inspector(),
-            &FakeHttp::new(),
-            &names(&["lyracore"]),
-            true,
-            None
-        )
-        .is_err());
-        assert!(!stack
-            .rendered()
-            .iter()
-            .any(|command| command.starts_with("spacetime describe")
-                || command.starts_with("spacetime publish")));
-    }
-
-    // ---- bare `publish` resolves against the recorded topology, not a hardcoded default ----
-
-    fn record_active_topology(project: &ProjectLayout, topology: Topology) {
-        let state = crate::state::RuntimeState {
-            gateway: Some(crate::state::ProcessRecord {
-                pid: 42,
-                identity: "recorded fixture gateway".to_string(),
-            }),
-            topology: topology.as_str().to_string(),
-            ..Default::default()
-        };
-        state.save(&project.state_file()).unwrap();
-    }
-
-    #[test]
-    fn bare_publish_targets_every_database_of_an_active_sharded_fixture() {
-        let tmp = TempDir::new().unwrap();
-        let project = healthy(&tmp);
-        record_active_topology(&project, Topology::Sharded);
-        let stack = FakeStack::new();
-
-        run(
-            &project,
-            &stack.runner(),
-            &stack.inspector(),
-            &FakeHttp::new(),
-            &[],
-            true,
-            None,
-        )
-        .unwrap();
-
-        let published: Vec<String> = stack
-            .rendered()
-            .into_iter()
-            .filter(|r| r.starts_with("spacetime publish"))
-            .collect();
-        assert_eq!(
-            published.len(),
-            crate::project::Topology::Sharded.databases().len(),
-            "{published:?}"
-        );
-        for database in crate::project::Topology::Sharded.databases() {
-            assert!(
-                published.iter().any(|r| r.ends_with(database)),
-                "{database} missing from {published:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn bare_publish_targets_the_one_database_of_an_active_single_fixture() {
-        let tmp = TempDir::new().unwrap();
-        let project = healthy(&tmp);
-        record_active_topology(&project, Topology::Single);
-        let stack = FakeStack::new();
-
-        run(
-            &project,
-            &stack.runner(),
-            &stack.inspector(),
-            &FakeHttp::new(),
-            &[],
-            true,
-            None,
-        )
-        .unwrap();
-
-        let published: Vec<String> = stack
-            .rendered()
-            .into_iter()
-            .filter(|r| r.starts_with("spacetime publish"))
-            .collect();
-        assert_eq!(published.len(), 1, "{published:?}");
-        assert!(
-            published[0].ends_with(ProjectLayout::DATABASE),
-            "{published:?}"
-        );
-    }
-
-    #[test]
-    fn bare_publish_with_no_recorded_state_uses_the_default_sharded_topology() {
-        // A fresh clone that has never run `dev up` has no `state.json` at all. It must publish
-        // what its first `dev up` will build, not the single legacy fixture.
-        let tmp = TempDir::new().unwrap();
-        let project = healthy(&tmp);
-        let stack = FakeStack::new();
-
-        run(
-            &project,
-            &stack.runner(),
-            &stack.inspector(),
-            &FakeHttp::new(),
-            &[],
-            true,
-            None,
-        )
-        .unwrap();
-
-        let published: Vec<String> = stack
-            .rendered()
-            .into_iter()
-            .filter(|r| r.starts_with("spacetime publish"))
-            .collect();
-        assert_eq!(
-            published.len(),
-            crate::project::Topology::Sharded.databases().len(),
-            "{published:?}"
-        );
-    }
-
-    #[test]
-    fn bare_publish_ignores_the_stale_topology_of_a_stopped_fixture() {
-        // `dev down` clears the gateway record but retains the last topology for diagnostics. That
-        // stale value must not turn "no active fixture" back into the unsafe one-database default.
-        let tmp = TempDir::new().unwrap();
-        let project = healthy(&tmp);
-        let state = crate::state::RuntimeState {
-            topology: Topology::Single.as_str().to_string(),
-            ..Default::default()
-        };
-        state.save(&project.state_file()).unwrap();
-        let stack = FakeStack::new();
-
-        run(
-            &project,
-            &stack.runner(),
-            &stack.inspector(),
-            &FakeHttp::new(),
-            &[],
-            true,
-            None,
-        )
-        .unwrap();
-
-        let published: Vec<String> = stack
-            .rendered()
-            .into_iter()
-            .filter(|r| r.starts_with("spacetime publish"))
-            .collect();
-        assert_eq!(published.len(), Topology::Sharded.databases().len());
-    }
-
-    #[test]
-    fn explicit_names_are_never_overridden_by_the_recorded_topology() {
-        let tmp = TempDir::new().unwrap();
-        let project = healthy(&tmp);
-        record_active_topology(&project, Topology::Sharded);
-        let stack = FakeStack::new();
-
-        run(
-            &project,
-            &stack.runner(),
-            &stack.inspector(),
-            &FakeHttp::new(),
-            &names(&["realm-core"]),
-            true,
-            None,
-        )
-        .unwrap();
-
-        let published: Vec<String> = stack
-            .rendered()
-            .into_iter()
-            .filter(|r| r.starts_with("spacetime publish"))
-            .collect();
-        assert_eq!(published.len(), 1, "{published:?}");
-        assert!(published[0].ends_with("realm-core"), "{published:?}");
-    }
-
-    #[test]
-    fn several_databases_publish_in_order() {
-        let tmp = TempDir::new().unwrap();
-        let stack = FakeStack::new();
-        let wanted = names(&["lyracore", "lyracore-world-1", "realm-core"]);
-        run(
-            &healthy(&tmp),
-            &stack.runner(),
-            &stack.inspector(),
-            &FakeHttp::new(),
-            &wanted,
-            true,
-            None,
-        )
-        .unwrap();
-
-        let published: Vec<String> = stack
-            .rendered()
-            .into_iter()
-            .filter(|r| r.starts_with("spacetime publish"))
-            .collect();
-        assert_eq!(published.len(), 3, "{published:?}");
-        for (rendered, database) in published.iter().zip(&wanted) {
-            assert!(rendered.ends_with(database), "{rendered}");
-            assert!(rendered.contains("--yes"), "{rendered}");
-            assert!(
-                rendered.contains("--features=debug_reducers"),
-                "every shard gets the deploy features, not just the first: {rendered}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_failed_shard_stops_the_run_instead_of_leaving_a_half_published_realm() {
-        let tmp = TempDir::new().unwrap();
-        let stack = FakeStack::new().fail_on("lyracore-world-1", "migration rejected");
-        let wanted = names(&["lyracore", "lyracore-world-1", "realm-core"]);
-
-        let error = run(
-            &healthy(&tmp),
-            &stack.runner(),
-            &stack.inspector(),
-            &FakeHttp::new(),
-            &wanted,
-            true,
-            None,
-        )
-        .unwrap_err();
-        assert_eq!(error.exit_code(), crate::error::EXIT_FAILURE);
-        let message = error.to_string();
-        assert!(
-            message.contains("publish stopped at: lyracore-world-1"),
-            "{message}"
-        );
-        assert!(message.contains("completed: lyracore\n"), "{message}");
-        assert!(message.contains("not attempted: realm-core"), "{message}");
-        assert!(
-            !stack.rendered().iter().any(|r| r.ends_with("realm-core")),
-            "the run must stop at the failure: {:?}",
-            stack.rendered()
-        );
-    }
-
-    #[test]
-    fn preflight_runs_first_and_a_failing_one_publishes_nothing() {
-        let tmp = TempDir::new().unwrap();
-        let project = healthy(&tmp);
-        std::fs::write(project.rust_toolchain_file(), "channel = \"1.0.0\"\n").unwrap();
-
-        let stack = FakeStack::new();
-
-        let error = run(
-            &project,
-            &stack.runner(),
-            &stack.inspector(),
-            &FakeHttp::new(),
-            &names(&["lyracore"]),
-            false,
-            None,
-        )
-        .unwrap_err();
-        assert!(
-            error.to_string().contains("Nothing was published"),
-            "{error}"
-        );
-        assert!(
-            !stack
-                .rendered()
-                .iter()
-                .any(|r| r.contains("spacetime publish")),
-            "a failing preflight must publish nothing: {:?}",
-            stack.rendered()
-        );
+        let stack = FakeStack::new().fail_on("cargo check", "invalid native build");
+        publish(&project, &stack, &http, &["one"], true).unwrap();
+        assert!(!stack.rendered().iter().any(|r| r.contains("cargo check")));
+        assert_eq!(http.published().len(), 1);
     }
 
     #[test]
     fn publish_refuses_a_stale_package_delta_artifact() {
-        // LyraCore#316: preflight's identity gate refuses a generated artifact with no Build
-        // Identity sidecar (it predates identity tracking, so it is stale by definition) — and
-        // `publish` runs preflight first, so nothing reaches a Shard.
+        // A generated artifact without a Build Identity sidecar is stale by definition.
         let tmp = TempDir::new().unwrap();
         let project = healthy(&tmp);
         let generated = project.packages_dir().join("fire_nova/data/.generated");
@@ -1633,134 +747,11 @@ mod tests {
             ),
         )
         .unwrap();
-        let stack = FakeStack::new();
-
-        let error = run(
-            &project,
-            &stack.runner(),
-            &stack.inspector(),
-            &FakeHttp::new(),
-            &names(&["lyracore"]),
-            false,
-            None,
-        )
-        .unwrap_err();
-
-        assert!(
-            error.to_string().contains("Nothing was published"),
-            "{error}"
-        );
-        assert!(
-            !stack
-                .rendered()
-                .iter()
-                .any(|r| r.contains("spacetime publish")),
-            "a stale artifact must publish nothing: {:?}",
-            stack.rendered()
-        );
-    }
-
-    #[test]
-    fn publish_repairs_schedules_on_every_published_database() {
-        let tmp = TempDir::new().unwrap();
-        let stack = FakeStack::new();
-        run(
-            &healthy(&tmp),
-            &stack.runner(),
-            &stack.inspector(),
-            &FakeHttp::new(),
-            &names(&["lyracore", "lyracore-2"]),
-            true,
-            None,
-        )
-        .unwrap();
-        let rendered = stack.rendered();
-        let steps = rendered
-            .iter()
-            .filter(|r| r.contains("spacetime publish") || r.contains("debug_repair_after_publish"))
-            .map(|r| (r.contains("publish "), r.contains("lyracore-2")))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            steps,
-            [(true, false), (false, false), (true, true), (false, true)],
-            "{rendered:?}"
-        );
-    }
-
-    #[test]
-    fn failed_repair_fails_publish_and_names_the_remaining_databases() {
-        let tmp = TempDir::new().unwrap();
-        let stack = FakeStack::new().fail_on("debug_repair_after_publish", "operator only");
-        let error = run(
-            &healthy(&tmp),
-            &stack.runner(),
-            &stack.inspector(),
-            &FakeHttp::new(),
-            &names(&["lyracore", "lyracore-2"]),
-            true,
-            None,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("schedule repair failed"), "{error}");
-        assert!(error.contains("not attempted: lyracore-2"), "{error}");
-    }
-
-    #[test]
-    fn preflight_precedes_the_publish_rather_than_following_it() {
-        let tmp = TempDir::new().unwrap();
-        let stack = FakeStack::new();
-        run(
-            &healthy(&tmp),
-            &stack.runner(),
-            &stack.inspector(),
-            &FakeHttp::new(),
-            &names(&["lyracore"]),
-            false,
-            None,
-        )
-        .unwrap();
-
-        let rendered = stack.rendered();
-        let first_publish = rendered
-            .iter()
-            .position(|r| r.contains("spacetime publish"))
-            .expect("published");
-        let last_check = rendered
-            .iter()
-            .rposition(|r| r.contains("cargo check") || r.contains("spacetime generate"))
-            .expect("preflighted");
-        assert!(last_check < first_publish, "{rendered:?}");
-    }
-
-    #[test]
-    fn skip_preflight_is_the_only_way_past_the_gate() {
-        let tmp = TempDir::new().unwrap();
-        let project = healthy(&tmp);
-        // A Module build preflight would refuse.
-        let stack = FakeStack::new().fail_on("cargo check", "invalid native build");
-        run(
-            &project,
-            &stack.runner(),
-            &stack.inspector(),
-            &FakeHttp::new(),
-            &names(&["lyracore"]),
-            true,
-            None,
-        )
-        .unwrap();
-        assert!(
-            stack
-                .rendered()
-                .iter()
-                .any(|r| r.contains("spacetime publish")),
-            "{:?}",
-            stack.rendered()
-        );
-        assert!(
-            !stack.rendered().iter().any(|r| r.contains("cargo check")),
-            "--skip-preflight must actually skip it: {:?}",
-            stack.rendered()
-        );
+        let http = FakeHttp::new();
+        let error = publish(&project, &FakeStack::new(), &http, &["one"], false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Nothing was published"), "{error}");
+        assert!(http.requests().is_empty());
     }
 }

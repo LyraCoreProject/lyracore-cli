@@ -120,7 +120,7 @@ pub fn disable(project: &ProjectLayout, realm: &Realm, name: &str, yes: bool) ->
                     project.stop_command()
                 ))
             })?;
-        let shards = super::recorded_databases(project)?;
+        let shards = [ProjectLayout::DATABASE.to_owned()];
         println!();
         print!("{}", teardown_notice(&name, &shards));
         confirm(
@@ -427,7 +427,6 @@ pub(crate) mod tests {
     use crate::cmd::packages::{add, inventory};
     use crate::http::fake::FakeHttp;
     use crate::proc::fake::FakeStack;
-    use crate::project::Topology;
     use crate::state::ProcessRecord;
     use tempfile::TempDir;
 
@@ -444,31 +443,22 @@ pub(crate) mod tests {
         disable(project, &realm, name, false)
     }
 
-    /// A recorded sharded dev stack and a persisted operator credential.
-    fn with_stack(project: &ProjectLayout) {
-        crate::token::resolve_or_mint(
-            &FakeStack::new()
-                .fail_on("login show", "not logged in")
-                .runner(),
-            &FakeHttp::new(),
-            &project.token_file(),
-            "http://127.0.0.1:3000",
-        )
-        .unwrap();
+    /// A running Realm and its Operator.
+    fn with_stack(project: &ProjectLayout) -> FakeStack {
+        crate::token::keep_for_test(project);
         RuntimeState {
+            native_runtime: true,
             spacetime: Some(ProcessRecord {
-                pid: 4000,
-                identity: "spacetime".to_string(),
+                pid: 42,
+                identity: "native host".to_string(),
             }),
-            gateway: Some(ProcessRecord {
-                pid: 4001,
-                identity: "gateway".to_string(),
-            }),
-            topology: Topology::Sharded.as_str().to_string(),
             ..Default::default()
         }
         .save(&project.state_file())
         .unwrap();
+        FakeStack::new()
+            .with_process(42, "native host")
+            .with_port(3000)
     }
 
     fn teardown_calls(http: &FakeHttp) -> Vec<String> {
@@ -484,12 +474,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn with_a_stack_up_disable_tears_down_every_shard_twice_before_the_move() {
+    fn with_a_running_realm_disable_tears_down_twice_before_the_move() {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         installed(&tmp, &project, "greeter");
-        with_stack(&project);
-        let stack = FakeStack::new();
+        let stack = with_stack(&project);
         let runner = stack.runner();
         let http = FakeHttp::new();
         let realm = Realm {
@@ -501,12 +490,11 @@ pub(crate) mod tests {
 
         disable(&project, &realm, "greeter", false).unwrap();
 
-        let shards = crate::cmd::packages::recorded_databases(&project).unwrap();
         let calls = teardown_calls(&http);
-        assert_eq!(calls.len(), shards.len() * 2, "{calls:?}");
-        for (call, shard) in calls.iter().zip(shards.iter().chain(shards.iter())) {
-            assert!(call.contains(&format!("/database/{shard}/")), "{call}");
-        }
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls
+            .iter()
+            .all(|call| call.contains("/database/lyracore/")));
         assert!(project.packages_disabled_dir().join("greeter").is_dir());
     }
 
@@ -517,8 +505,7 @@ pub(crate) mod tests {
         let data = project.packages_dir().join("greeter/data");
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(data.join("sample.json"), "{}").unwrap();
-        with_stack(&project);
-        let stack = FakeStack::new();
+        let stack = with_stack(&project);
         let http = FakeHttp::failing("data-only disable must not reach the Realm");
         let realm = Realm {
             runner: &stack.runner(),
@@ -542,8 +529,7 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         installed(&tmp, &project, "greeter");
-        with_stack(&project);
-        let stack = FakeStack::new();
+        let stack = with_stack(&project);
         let runner = stack.runner();
         let http = FakeHttp::refusing("teardown_package", "Character 7 is crossing between Shards");
         let realm = Realm {
@@ -572,8 +558,7 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         installed(&tmp, &project, "greeter");
-        with_stack(&project);
-        let stack = FakeStack::new();
+        let stack = with_stack(&project);
         let runner = stack.runner();
         let http = FakeHttp::new();
         let realm = Realm {
@@ -715,10 +700,11 @@ pub(crate) mod tests {
         installed(&tmp, &project, "greeter");
         std::fs::create_dir_all(project.data_dir()).unwrap();
         for running in [false, true] {
-            if running {
-                with_stack(&project);
-            }
-            let stack = FakeStack::new();
+            let stack = if running {
+                with_stack(&project)
+            } else {
+                FakeStack::new()
+            };
             let http = FakeHttp::new();
             let realm = Realm {
                 runner: &stack.runner(),

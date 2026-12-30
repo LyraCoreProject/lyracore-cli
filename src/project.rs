@@ -8,7 +8,7 @@
 //! meant editing these constants and the environment names in `cmd/dev.rs` — no command, flag, exit
 //! code, or output format changed.
 
-use crate::proc::{CommandSpec, ProcessRunner};
+use crate::proc::CommandSpec;
 use crate::release::Release;
 use crate::{Error, Result};
 use std::net::Ipv4Addr;
@@ -66,154 +66,6 @@ impl ClientBind {
             Ok(ip) if ip.is_private() => ClientBind::Lan(ip),
             _ => ClientBind::Loopback,
         }
-    }
-}
-
-/// Which DATABASE topology `dev up` brings up.
-///
-/// This is the one thing every database-shaped decision in the CLI branches on — what to publish,
-/// what to claim the operator on, what to report in `dev status`, and which topology variables the
-/// child gateway is handed (or has actively unset).
-///
-/// The default is [`Sharded`](Topology::Sharded) (#11): a contributor's first `dev up` produces a
-/// multi-database realm, because a topology that only production has is a topology nobody develops
-/// against. [`Single`](Topology::Single) is `dev up --single`, and is the pre-#11 fixture unchanged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Topology {
-    /// Four databases: the default world shard, a map-1 shard, the instance pool, and realm-core —
-    /// one per production tier in core `docs/architecture.md` §3.1.
-    ///
-    /// The instance pool joined in #108, for the reason the region shard left: a tier that only
-    /// production has is a tier nobody develops against, and instance routing was the one split a
-    /// fresh clone could not exercise at all. It is a real fourth CONNECTION, unlike the retired
-    /// region shard — the gateway routes map 36 to it from an ordinary shard-map rule, so
-    /// `verify_topology` sees it connect rather than reporting a collapsed realm.
-    Sharded,
-    /// One database. Every topology variable is actively unset for the child, so a contributor with
-    /// the production recipe exported still gets the fixture.
-    Single,
-}
-
-impl Topology {
-    /// What `dev up` picked, as recorded in `state.json` — so `status`, `logs`, `down` and
-    /// `account create` all describe the stack that is actually running.
-    ///
-    /// Anything unrecognised — including the empty string a pre-#11 `state.json` has — reads back
-    /// as the DEFAULT. A stale single-database state file then reports the other unpublished
-    /// databases as unreachable, which is exactly the advice a contributor needs after the default
-    /// changed under them; the one answer that would be wrong is "everything is fine".
-    pub fn from_recorded(recorded: &str) -> Self {
-        match recorded {
-            "single" => Topology::Single,
-            _ => Topology::Sharded,
-        }
-    }
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Topology::Sharded => "sharded",
-            Topology::Single => "single",
-        }
-    }
-
-    /// Every database this fixture publishes, claims the operator on, and reports the health of —
-    /// in the ORDER the gateway builds its own list (`ShardMap::databases`: the default database,
-    /// then the databases shard-map rules name, then realm-core).
-    ///
-    /// ⚠ The default world shard being FIRST is load-bearing: a publish walks this list in order,
-    /// so the database whose failure matters most is the one that fails first, and it is the
-    /// `LYRACORE_DATABASE` every other lookup collapses to.
-    pub fn databases(&self) -> Vec<&'static str> {
-        let mut dbs = self.world_shards();
-        dbs.extend(self.realm_core());
-        dbs
-    }
-
-    /// The world shards — the databases that hold characters — in the gateway's own order: the
-    /// default, then what a shard-map rule names.
-    pub fn world_shards(&self) -> Vec<&'static str> {
-        match self {
-            Topology::Single => vec![ProjectLayout::DATABASE],
-            Topology::Sharded => vec![
-                ProjectLayout::DATABASE,
-                ProjectLayout::KALIMDOR_SHARD,
-                ProjectLayout::INSTANCE_POOL,
-            ],
-        }
-    }
-
-    /// The realm-core database, which owns accounts and sessions.
-    ///
-    /// MANDATORY in the sharded fixture rather than optional: a gateway serving more than one world
-    /// shard with no realm-core is refused per shard (core `docs/design/guid-ranges.md`).
-    pub fn realm_core(&self) -> Option<&'static str> {
-        match self {
-            Topology::Single => None,
-            Topology::Sharded => Some(ProjectLayout::REALM_CORE),
-        }
-    }
-
-    /// `LYRACORE_SHARD_MAP` — the (map, instance-bucket) → database rules. Two of them, and map 0 is
-    /// in NEITHER: Eastern Kingdoms is one piece on the default database, which is what a `0:*=`
-    /// rule could never express without handing a second database every map-0 location there is.
-    ///
-    /// Both rules are the same shape, `<map>:*=<db>`, because an instance map routes exactly like a
-    /// continent one — the bucket half of a rule splits ONE map's instances across a pool of several
-    /// databases, and a one-database pool needs no split (gateway `config.rs`, `instance_pool`). The
-    /// `*` covers bucket 0, which for a dungeon map is the open-world instance id nothing ever
-    /// stands in; the map-36 rows it routes are the spawn TEMPLATES `create_instance` copies.
-    pub fn shard_map(&self) -> Option<String> {
-        match self {
-            Topology::Single => None,
-            Topology::Sharded => Some(format!(
-                "{}:*={}, {}:*={}",
-                ProjectLayout::KALIMDOR_MAP,
-                ProjectLayout::KALIMDOR_SHARD,
-                ProjectLayout::INSTANCE_MAP,
-                ProjectLayout::INSTANCE_POOL
-            )),
-        }
-    }
-
-    /// Hand a child process THIS topology and nothing else.
-    ///
-    /// The one place the four `LYRACORE_*` topology variables are decided, because every one of
-    /// them fails SILENTLY when it is wrong and the failure looks identical from outside: a
-    /// malformed shard-map rule is logged and DROPPED, an absent — or default-equal —
-    /// `LYRACORE_REALM_CORE` reads as "unconfigured", an empty `LYRACORE_SHARD_MAP` still counts as
-    /// set and suppresses `_FILE`. The result starts, binds, answers, and serves ONE database.
-    ///
-    /// So nothing is left to inheritance in either mode:
-    ///
-    /// - `Single` unsets all four, which is the pre-#11 fixture exactly — a contributor with the
-    ///   production recipe exported still gets one database.
-    /// - `Sharded` SETS the two it means and unsets the other two. `LYRACORE_SHARD_MAP_FILE` the
-    ///   env var would win over anyway; leaving it inherited would only make a stale file look
-    ///   load-bearing. `LYRACORE_REGION_SHARDS` names a topology this fixture no longer builds and
-    ///   the gateway no longer reads — but an inherited one is still a string this CLI did not
-    ///   decide, and the whole point of this function is that there are none of those.
-    ///
-    /// A variable is never both set and removed: `CommandSpec::build` applies the removals last, so
-    /// that combination would silently unset it.
-    pub fn apply_env(&self, cmd: CommandSpec) -> CommandSpec {
-        let mut cmd = cmd
-            .env_remove("LYRACORE_SHARD_MAP_FILE")
-            .env_remove("LYRACORE_REGION_SHARDS");
-        match self {
-            Topology::Single => {
-                for var in ProjectLayout::TOPOLOGY_VARS {
-                    if !cmd.removes_env(var) {
-                        cmd = cmd.env_remove(var);
-                    }
-                }
-            }
-            Topology::Sharded => {
-                cmd = cmd
-                    .env("LYRACORE_SHARD_MAP", self.shard_map().expect("sharded"))
-                    .env("LYRACORE_REALM_CORE", self.realm_core().expect("sharded"));
-            }
-        }
-        cmd
     }
 }
 
@@ -305,50 +157,10 @@ pub struct ProjectLayout {
 impl ProjectLayout {
     // ---- the #241 rename seam: internal names live here and nowhere else ----
 
-    /// The DEFAULT WORLD SHARD: Eastern Kingdoms in one piece, and the only database the `--single`
-    /// fixture has. It is `LYRACORE_DATABASE` in every topology, and it is first in every list of
-    /// databases this CLI builds (see [`Topology::databases`]).
+    /// The one Shard of a local Realm.
     pub const DATABASE: &'static str = "lyracore";
-    /// The map-1 shard, reached by an ordinary `LYRACORE_SHARD_MAP` rule.
-    pub const KALIMDOR_SHARD: &'static str = "lyracore-kalimdor";
-    pub const KALIMDOR_MAP: u32 = 1;
-    /// The INSTANCE POOL (#108): a one-database pool that owns every instance of every dungeon map,
-    /// reached by an ordinary shard-map rule like the continent shard is.
-    ///
-    /// This name is shared with production, and deliberately — so is `lyracore-realm`. What keeps a
-    /// fixture off a production node is the node it is published to (`-s local`, loopback:3000), not
-    /// a name nobody can collide with.
-    pub const INSTANCE_POOL: &'static str = "lyracore-instances";
-    /// Deadmines — the one entry in the server's `DUNGEON_MAPS`, and the only instanced map the
-    /// world import carries. Duplicated here rather than shared: this CLI does not depend on the
-    /// server workspace. A dungeon map the server adds and this list misses routes to the default
-    /// database instead, which is the pre-#108 behaviour and not a collapse.
-    pub const INSTANCE_MAP: u32 = 36;
-    /// Realm-core: accounts, sessions, and the character→shard index.
-    pub const REALM_CORE: &'static str = "lyracore-realm";
-
-    /// Every variable that decides a child's database topology — see [`Topology::apply_env`],
-    /// which is the only thing allowed to act on them.
-    ///
-    /// ONE list. `cmd/dev.rs` and `cmd/account.rs` each used to carry their own copy, one as a
-    /// constant and one as four inline `env_remove` calls, and that is exactly how they drifted:
-    /// the gateway's fixture was hermetic and the provisioning child's was not.
-    ///
-    /// `LYRACORE_REGION_SHARDS` is still on the list although nothing sets it any more: the project
-    /// retired region sharding, but a variable this CLI stopped writing is
-    /// exactly the one an old exported recipe can still smuggle in, so it stays something we
-    /// actively unset rather than something we merely no longer mention.
-    pub const TOPOLOGY_VARS: [&'static str; 4] = [
-        "LYRACORE_SHARD_MAP",
-        "LYRACORE_SHARD_MAP_FILE",
-        "LYRACORE_REALM_CORE",
-        "LYRACORE_REGION_SHARDS",
-    ];
-
     /// The SpacetimeDB server alias. `publish-module.sh` pins `-s local`; we never re-select it.
     pub const STDB_SERVER: &'static str = "local";
-    pub const GATEWAY_PACKAGE: &'static str = "lyracore-gateway";
-    pub const GATEWAY_BIN: &'static str = "target/debug/lyracore-gateway";
 
     /// The SpacetimeDB module: the directory `spacetime publish -p` is pointed at, and the Cargo
     /// package `preflight` builds under the deploy feature set.
@@ -599,11 +411,7 @@ impl ProjectLayout {
     }
 
     pub fn token_file(&self) -> PathBuf {
-        self.state_dir.join(if self.has_native_host() {
-            "native-owner-token"
-        } else {
-            "coordinator-token"
-        })
+        self.state_dir.join("native-owner-token")
     }
 
     /// Persisted CLI config (`config.rs`) — currently just the 1.12.1 client's `Data/` directory,
@@ -618,14 +426,6 @@ impl ProjectLayout {
 
     pub fn native_cli_config(&self) -> PathBuf {
         self.state_dir.join("native-cli.toml")
-    }
-
-    pub fn local_topology(&self) -> Result<Topology> {
-        if self.has_native_host() {
-            Ok(Topology::Single)
-        } else {
-            Ok(crate::state::RuntimeState::load(&self.state_file())?.topology())
-        }
     }
 
     /// The patched SpacetimeDB checkout the Native Host builds from.
@@ -653,8 +453,15 @@ impl ProjectLayout {
         self.release.is_some() || self.root.join("native-host/prepare-host.py").is_file()
     }
 
-    pub fn gateway_bin(&self) -> PathBuf {
-        self.root.join(Self::GATEWAY_BIN)
+    pub fn require_native_host(&self) -> Result<()> {
+        if self.has_native_host() {
+            return Ok(());
+        }
+        Err(Error::Usage(format!(
+            "{} has no Native Host, and this LyraCore CLI runs only a checkout that has one. Use \
+             the CLI that the checkout pins in `.lyracore-cli-rev`, or take a newer checkout.",
+            self.root.display()
+        )))
     }
 
     pub fn module_dir(&self) -> PathBuf {
@@ -865,7 +672,7 @@ mod tests {
         // The one credential on disk lives in the same ignored directory (#297).
         assert_eq!(
             layout.token_file(),
-            tmp.path().join(".lyracore/coordinator-token")
+            tmp.path().join(".lyracore/native-owner-token")
         );
         assert_eq!(
             layout.log_file(Component::Gateway),
@@ -981,192 +788,6 @@ mod tests {
         assert_eq!(ClientBind::from_recorded(&lan.host()), lan);
         for junk in ["", "127.0.0.1", "203.0.113.7", "not-an-address"] {
             assert_eq!(ClientBind::from_recorded(junk), ClientBind::Loopback);
-        }
-    }
-
-    // ---- the topology contract (#11) ----
-
-    #[test]
-    fn the_default_world_shard_is_first_in_every_database_list() {
-        // Not cosmetic: `LYRACORE_DATABASE` is what every lookup the shard map does not answer
-        // collapses to, and a publish walks this list in order — so the database whose failure
-        // matters most is the one that fails first.
-        for topology in [Topology::Sharded, Topology::Single] {
-            assert_eq!(topology.databases()[0], ProjectLayout::DATABASE);
-            assert_eq!(topology.world_shards()[0], ProjectLayout::DATABASE);
-        }
-        // ...and the rest is the gateway's own construction order (`ShardMap::databases`: default,
-        // rule targets, realm-core), so a per-database report reads in the same order as the
-        // gateway log it is checked against.
-        assert_eq!(
-            Topology::Sharded.databases(),
-            vec![
-                "lyracore",
-                "lyracore-kalimdor",
-                "lyracore-instances",
-                "lyracore-realm"
-            ]
-        );
-        assert_eq!(Topology::Single.databases(), vec!["lyracore"]);
-    }
-
-    #[test]
-    fn realm_core_is_last_because_it_is_not_a_world_shard() {
-        // It owns accounts and sessions, never characters, so a list that treated it as a world
-        // shard would be describing a topology the gateway refuses to build.
-        let world = Topology::Sharded.world_shards();
-        assert!(!world.contains(&ProjectLayout::REALM_CORE), "{world:?}");
-        assert_eq!(
-            Topology::Sharded.databases().last(),
-            Some(&ProjectLayout::REALM_CORE)
-        );
-    }
-
-    #[test]
-    fn realm_core_is_mandatory_whenever_there_is_more_than_one_world_shard() {
-        // A gateway serving >1 world shard with no realm-core is refused per shard, so "sharded
-        // without realm-core" is not a topology this CLI may be able to express.
-        assert!(Topology::Sharded.world_shards().len() > 1);
-        assert_eq!(Topology::Sharded.realm_core(), Some("lyracore-realm"));
-        assert_eq!(Topology::Single.world_shards().len(), 1);
-        assert_eq!(Topology::Single.realm_core(), None);
-    }
-
-    /// Split a `LYRACORE_SHARD_MAP` string the way the gateway's `ShardMap::parse` does: rules
-    /// separated by `,`, each `<map|*>:<bucket|*>=<db>`. Two tests need it, and both of them used to
-    /// be one `split_once('=')` that silently stopped describing anything once the fixture grew its
-    /// second rule (#108) — the whole string parsed as ONE rule targeting a database named
-    /// `lyracore-kalimdor, 36:*=lyracore-instances`.
-    fn parsed_rules(rules: &str) -> Vec<(&str, &str, &str)> {
-        rules
-            .split(',')
-            .map(|rule| {
-                let (selector, db) = rule
-                    .trim()
-                    .split_once('=')
-                    .unwrap_or_else(|| panic!("a rule is `<map>:<bucket>=<db>`: {rule:?}"));
-                let (map, bucket) = selector
-                    .split_once(':')
-                    .unwrap_or_else(|| panic!("a rule selector is `<map>:<bucket>`: {rule:?}"));
-                (map, bucket, db)
-            })
-            .collect()
-    }
-
-    #[test]
-    fn map_zero_is_never_named_by_a_shard_map_rule() {
-        // Eastern Kingdoms stays whole on the default database. A `0:*=` rule would hand a second
-        // database every map-0 location there is, which is the one thing the fixture's geography
-        // cannot survive — and since region sharding was retired there is no second map-0 database
-        // for it to name anyway.
-        let rules = Topology::Sharded.shard_map().unwrap();
-        assert_eq!(
-            rules, "1:*=lyracore-kalimdor, 36:*=lyracore-instances",
-            "map 1 to the continent shard, map 36 to the instance pool"
-        );
-        for (map, bucket, _) in parsed_rules(&rules) {
-            assert_ne!(map, "0", "{rules}");
-            // Every rule is map-level. A per-BUCKET rule splits one map's instances across a pool of
-            // several databases; this fixture's pool is one database, so a bucket number here would
-            // be routing that only ever resolves to the same answer with more ways to typo it.
-            assert_eq!(bucket, "*", "{rules}");
-        }
-    }
-
-    #[test]
-    fn the_dungeon_map_is_routed_off_the_default_database() {
-        // The point of the fourth database (#108): instance routing that a fresh clone can actually
-        // exercise. Map 36 must name the instance pool — a fixture where it resolves to the default
-        // shard is the pre-#108 one with an extra database published and unused.
-        let rules = Topology::Sharded.shard_map().unwrap();
-        let dungeon = parsed_rules(&rules)
-            .into_iter()
-            .find(|(map, _, _)| map.parse() == Ok(ProjectLayout::INSTANCE_MAP))
-            .expect("no rule routes the dungeon map");
-        assert_eq!(dungeon.2, ProjectLayout::INSTANCE_POOL);
-        assert_ne!(dungeon.2, ProjectLayout::DATABASE);
-    }
-
-    #[test]
-    fn the_single_topology_expresses_no_topology_at_all() {
-        assert_eq!(Topology::Single.shard_map(), None);
-        assert_eq!(Topology::Single.realm_core(), None);
-    }
-
-    // ---- the environment a child is handed ----
-
-    #[test]
-    fn the_single_topology_actively_unsets_all_four_variables() {
-        // The pre-#11 fixture contract, unchanged: a contributor with the production recipe
-        // exported must still get one database.
-        let cmd = Topology::Single.apply_env(CommandSpec::new("gateway"));
-        for var in ProjectLayout::TOPOLOGY_VARS {
-            assert_eq!(cmd.env_value(var), None, "{var} must not be set");
-            assert!(cmd.removes_env(var), "{var} must be actively unset");
-        }
-    }
-
-    #[test]
-    fn the_sharded_topology_sets_the_two_it_means_and_never_both_sets_and_removes_one() {
-        // `CommandSpec::build` applies removals AFTER assignments, so a variable that is both set
-        // and removed reaches the child unset — a silent collapse to one database with every
-        // string exported exactly as intended.
-        let cmd = Topology::Sharded.apply_env(CommandSpec::new("gateway"));
-        assert_eq!(
-            cmd.env_value("LYRACORE_SHARD_MAP"),
-            Some("1:*=lyracore-kalimdor, 36:*=lyracore-instances")
-        );
-        assert_eq!(cmd.env_value("LYRACORE_REALM_CORE"), Some("lyracore-realm"));
-        for var in ProjectLayout::TOPOLOGY_VARS {
-            assert!(
-                cmd.env_value(var).is_none() || !cmd.removes_env(var),
-                "{var} is both set and removed, so the child sees it unset"
-            );
-        }
-        // The two this mode does NOT set are unset rather than inherited. The env var wins over a
-        // stale `LYRACORE_SHARD_MAP_FILE` anyway; `LYRACORE_REGION_SHARDS` names databases the
-        // retired region topology had and this fixture never publishes, so an inherited one is a
-        // realm the gateway would be asked to connect and the CLI would then report as collapsed.
-        for var in ["LYRACORE_SHARD_MAP_FILE", "LYRACORE_REGION_SHARDS"] {
-            assert!(cmd.removes_env(var), "{var} must be actively unset");
-            assert_eq!(cmd.env_value(var), None);
-        }
-    }
-
-    #[test]
-    fn every_database_the_sharded_environment_names_is_one_the_fixture_publishes() {
-        // The silent-collapse shape this catches: a typo in one of the exported strings names a
-        // database nothing ever published. The gateway logs "shard X unreachable", falls back to
-        // the default, and otherwise behaves exactly like a healthy realm.
-        let cmd = Topology::Sharded.apply_env(CommandSpec::new("gateway"));
-        let published = Topology::Sharded.databases();
-        let named = cmd.env_value("LYRACORE_REALM_CORE").unwrap();
-        assert!(
-            published.contains(&named),
-            "LYRACORE_REALM_CORE={named} is unpublished"
-        );
-        let rules = cmd.env_value("LYRACORE_SHARD_MAP").unwrap();
-        // EVERY rule, not the first one: the fixture has had more than one since #108, and the
-        // single `split_once('=')` this used to be would have read the whole string as ONE rule
-        // pointing at a database called "lyracore-kalimdor, 36:*=lyracore-instances" — an assertion
-        // that fails on a correct fixture and can never fail on a broken one.
-        for (_, _, target) in parsed_rules(rules) {
-            assert!(
-                published.contains(&target),
-                "{rules}: {target} is unpublished"
-            );
-        }
-    }
-
-    #[test]
-    fn a_recorded_topology_round_trips_and_anything_else_is_the_default() {
-        for topology in [Topology::Sharded, Topology::Single] {
-            assert_eq!(Topology::from_recorded(topology.as_str()), topology);
-        }
-        // A pre-#11 `state.json` has no field at all. It must read as the new default, so the
-        // other databases it never published are reported as unreachable rather than as fine.
-        for junk in ["", "SINGLE", "three", "sharded "] {
-            assert_eq!(Topology::from_recorded(junk), Topology::Sharded);
         }
     }
 

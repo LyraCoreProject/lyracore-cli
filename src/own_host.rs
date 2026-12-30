@@ -22,7 +22,7 @@ impl<T> OwnHost<'_, T> {
         let own = project.stdb_uri();
         let server = server.unwrap_or(&own);
         // The port in `project.json` can change after the command chose its address.
-        if project.has_native_host() && !self.any_port && server != own {
+        if !self.any_port && server != own {
             return Err(Error::Usage(format!(
                 "this command started with {server}, but the project now uses {own}. Run it again"
             )));

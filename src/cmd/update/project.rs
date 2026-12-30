@@ -8,7 +8,7 @@ use crate::cmd::init::{refusal, Fit, ProjectRecord};
 use crate::cmd::packages::{self, apply::ApplyOptions, PackageState};
 use crate::http::HttpClient;
 use crate::proc::{CommandSpec, ProcessInspector, ProcessRunner};
-use crate::project::{ClientBind, Component, ProjectLayout, Topology};
+use crate::project::{ClientBind, Component, ProjectLayout};
 use crate::release::Release;
 use crate::state::RuntimeState;
 use crate::{Error, Result};
@@ -878,7 +878,6 @@ impl Update<'_> {
             self.tools.inspector,
             self.tools.http,
             ClientBind::from_recorded(client_host),
-            Topology::Single,
         )
     }
 
@@ -1108,7 +1107,6 @@ mod tests {
                     &realm.stack.inspector(),
                     &FakeHttp::new(),
                     bind,
-                    Topology::Single,
                 )
                 .unwrap();
             fs::write(realm.data(), "old data").unwrap();
@@ -1805,7 +1803,6 @@ mod tests {
                 &realm.stack.inspector(),
                 &http,
                 ClientBind::Loopback,
-                Topology::Single,
             );
             assert!(http.published().is_empty());
             assert_eq!(realm.state().spacetime, None);
@@ -2125,7 +2122,7 @@ mod tests {
                 .update_on(&FakeMachine::new(), "0.2.0", Publish::Works, check)
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("to the next line"), "{error}");
+            assert!(error.contains("later release of its line"), "{error}");
         }
         assert_eq!(realm.spawns(), 1);
     }

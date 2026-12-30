@@ -42,30 +42,11 @@ pub(crate) mod tree;
 use crate::cmd::import::Prompt;
 use crate::cmd::preflight;
 use crate::proc::{CommandSpec, ProcessRunner};
-use crate::project::{Component, ProjectLayout, Topology};
-use crate::state::RuntimeState;
+use crate::project::ProjectLayout;
 use crate::{Error, Result};
 use review::TrustReview;
 use stamp::ProvenanceStamp;
 use std::path::{Path, PathBuf};
-
-/// Native checkouts select one Shard; legacy checkouts use their recorded development topology.
-pub(crate) fn recorded_databases(project: &ProjectLayout) -> Result<Vec<String>> {
-    if project.has_native_host() {
-        return Ok(vec![ProjectLayout::DATABASE.to_owned()]);
-    }
-    let state = RuntimeState::load(&project.state_file())?;
-    let topology = if state.record(Component::Gateway).is_some() {
-        state.topology()
-    } else {
-        Topology::Sharded
-    };
-    Ok(topology
-        .databases()
-        .into_iter()
-        .map(str::to_string)
-        .collect())
-}
 
 /// Shard names for a report line, with an explicit word for none of them.
 pub(crate) fn shard_list(shards: &[String]) -> String {
@@ -989,7 +970,9 @@ fn activation_steps(package_dir: &Path, in_release: bool) -> String {
         .iter()
         .any(|dir| package_dir.join(dir).is_dir())
     {
-        text.push_str("  lyracore packages apply   prepare and activate installed Packages on your development topology\n");
+        text.push_str(
+            "  lyracore packages apply   prepare and activate installed Packages on your Realm\n",
+        );
     }
     if package_dir.join("client").is_dir() && in_release {
         text.push_str(

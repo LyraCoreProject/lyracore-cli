@@ -47,11 +47,6 @@ fn run_with_notices(
         let install = project.editor_install(&rev);
         (install.join(MELD_BINARY), install, Some(rev))
     };
-    if !project.has_native_host() {
-        return Err(Error::Usage(
-            "lyracore editor needs a Native Host checkout (native-host/prepare-host.py)".into(),
-        ));
-    }
     crate::cmd::publish::require_native_host(project, inspector, &project.stdb_uri()).map_err(
         |error| {
             Error::Usage(format!(

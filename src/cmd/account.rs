@@ -25,10 +25,8 @@ pub enum AccountChange {
 }
 
 impl AccountChange {
-    fn reducer(self, project: &ProjectLayout) -> &'static str {
+    fn reducer(self) -> &'static str {
         match self {
-            // The Module of an older checkout has only this one, which does both.
-            _ if !project.has_native_host() => "provision_account",
             Self::Create => "create_account",
             Self::Password => "set_account_password",
         }
@@ -92,7 +90,6 @@ fn apply_with_password(
     let username = NormalizedString::new(user)
         .map_err(|_| Error::Usage("username must contain 1-16 non-control ASCII bytes".into()))?;
     let credential = crate::token::operator(project, runner)?;
-    let topology = project.local_topology()?;
     let password = password()?;
     validate(&password)?;
     let password = std::str::from_utf8(&password)
@@ -108,16 +105,13 @@ fn apply_with_password(
         ])
         .to_string(),
     );
-    let mut destinations = vec![ProjectLayout::DATABASE];
-    destinations.extend(topology.realm_core());
-    for database in destinations {
-        http.post_json(
-            &super::dev::reducer_url(project, database, change.reducer(project)),
-            Some(credential.token()),
-            &body,
-        )
-        .map_err(|error| change.failure(project, database, username.as_ref(), error))?;
-    }
+    let database = ProjectLayout::DATABASE;
+    http.post_json(
+        &super::dev::reducer_url(project, database, change.reducer()),
+        Some(credential.token()),
+        &body,
+    )
+    .map_err(|error| change.failure(project, database, username.as_ref(), error))?;
     match change {
         AccountChange::Create => println!("Created Account '{}'.", username.as_ref()),
         AccountChange::Password => {

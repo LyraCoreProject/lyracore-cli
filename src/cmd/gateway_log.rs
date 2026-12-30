@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-pub(crate) const CONNECTED_MARKER: &str = "coordinator connected to shard";
+const CONNECTED_MARKER: &str = "coordinator connected to shard";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct GatewayEvidence {
@@ -79,10 +79,6 @@ impl GatewayEvidence {
         evidence.metrics_warning |= occupancy_by_shard.values().any(|measured| !measured);
         evidence
     }
-}
-
-pub(crate) fn connected_shards(log: &str) -> Vec<String> {
-    GatewayEvidence::parse(log).connected
 }
 
 fn plausible_database(candidate: Option<&str>) -> Option<&str> {

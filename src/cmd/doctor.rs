@@ -126,11 +126,9 @@ pub fn run(layout: &Result<ProjectLayout>) -> Vec<Check> {
     if runs_in_wsl() {
         checks.insert(1, check_checkout_drive(layout.as_ref().ok()));
     }
-    if let Some(project) = layout.as_ref().ok().filter(|p| p.has_native_host()) {
+    if let Ok(project) = layout {
         checks.extend(check_native_tools(project, &RealProcessRunner));
-    }
-    if let Some(check) = check_native_openssl(layout.as_ref().ok(), &RealProcessRunner) {
-        checks.push(check);
+        checks.push(check_native_openssl(&RealProcessRunner));
     }
     checks
 }
@@ -266,17 +264,11 @@ pub(crate) fn ensure_host_toolchain(
     }
 }
 
-fn check_native_openssl(
-    project: Option<&ProjectLayout>,
-    runner: &dyn ProcessRunner,
-) -> Option<Check> {
-    if !project.is_some_and(ProjectLayout::has_native_host) {
-        return None;
-    }
-    Some(match require_openssl(runner) {
+fn check_native_openssl(runner: &dyn ProcessRunner) -> Check {
+    match require_openssl(runner) {
         Ok(banner) => Check::pass("OpenSSL", banner),
         Err(error) => Check::fail("OpenSSL", error.to_string()),
-    })
+    }
 }
 
 /// Read the checkout's declared minimum Rust version out of its workspace manifest.
@@ -609,12 +601,8 @@ mod tests {
     }
 
     #[test]
-    fn native_openssl_requirement_matches_startup_without_writing_keys() {
+    fn openssl_needs_the_version_that_the_start_needs() {
         use crate::proc::fake::FakeStack;
-        let tmp = TempDir::new().unwrap();
-        let project = workspace(&tmp);
-        std::fs::create_dir(tmp.path().join("native-host")).unwrap();
-        std::fs::write(tmp.path().join("native-host/prepare-host.py"), "").unwrap();
         for banner in [
             "OpenSSL 3.0.0 7 Sep 2021",
             "OpenSSL 3.6.5",
@@ -624,8 +612,8 @@ mod tests {
         ] {
             let stack = FakeStack::new().with_stdout("openssl version", banner);
             assert!(matches!(
-                check_native_openssl(Some(&project), &stack.runner()),
-                Some(Check::Pass { .. })
+                check_native_openssl(&stack.runner()),
+                Check::Pass { .. }
             ));
         }
         for banner in [
@@ -635,19 +623,14 @@ mod tests {
             "unknown",
         ] {
             let stack = FakeStack::new().with_stdout("openssl version", banner);
-            let Some(Check::Fail { guidance, .. }) =
-                check_native_openssl(Some(&project), &stack.runner())
-            else {
+            let Check::Fail { guidance, .. } = check_native_openssl(&stack.runner()) else {
                 panic!("{banner} must block native startup");
             };
             assert!(guidance.contains(banner));
             assert!(guidance.contains("docs/requirements.md"));
         }
         let stack = FakeStack::new().fail_on("openssl version", "not found");
-        assert!(check_native_openssl(Some(&project), &stack.runner())
-            .unwrap()
-            .is_blocking());
-        assert!(!project.state_dir.join("native-jwt").exists());
+        assert!(check_native_openssl(&stack.runner()).is_blocking());
     }
 
     fn native_workspace(tmp: &TempDir, toolchain: Option<&str>) -> ProjectLayout {
@@ -753,16 +736,6 @@ mod tests {
                 .iter()
                 .any(|call| call.starts_with("rustc")));
         }
-    }
-
-    #[test]
-    fn legacy_doctor_does_not_require_the_native_signing_tool() {
-        let tmp = TempDir::new().unwrap();
-        let project = workspace(&tmp);
-        let stack = crate::proc::fake::FakeStack::new().fail_on("openssl", "not found");
-        assert!(check_native_openssl(Some(&project), &stack.runner()).is_none());
-        assert!(check_native_openssl(None, &stack.runner()).is_none());
-        assert!(stack.calls().is_empty());
     }
 
     #[test]

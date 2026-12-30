@@ -81,6 +81,8 @@ pub(crate) fn build(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Resu
 
 /// Puts the rules of this project where its Host finds them. The digest names them in a publish.
 pub(crate) fn prepare(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<String> {
+    // A publish needs this, and a build takes minutes.
+    crate::token::native_owner(project)?;
     let Some(release) = project.release() else {
         return stage(project, &build(project, runner)?, "source", None);
     };

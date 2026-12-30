@@ -65,14 +65,13 @@ commands! {
     "stop", "stop [--forget]", "Stop the Realm that start started. --forget drops the process records without signalling them.";
     "status", "status", "Report the Realm's Native Host, listeners and Shard.";
     "logs", "logs [--all]", "Show the last 100 lines (up to 64 KiB) of the Native Host log. --all streams the complete file.";
-    "bindings", "bindings [--check]", "Prepare Gateway Rust bindings outside the source tree. --check reports freshness as JSON without generating files.";
     "preflight", "preflight", "Validate the deploy build, schema, filters and artifact identities offline.";
     "publish", "publish [DATABASE ...] [--skip-preflight] [--server URL]", "Publish the Module. Native checkouts accept an explicit loopback HTTP URL with --server and use their private publisher credential. --skip-preflight skips the offline checks. Legacy checkouts retain their upgrade Gates. Data-wiping flags are refused.";
-    "dev up", "dev up [--single] [--lan IP]", "Start the local Realm. Native Host checkouts use one Shard; older checkouts support --single. --lan serves game clients on a private address.";
+    "dev up", "dev up [--lan IP]", "Start the local Realm. --lan serves game clients on a private address.";
     "dev watch", "dev watch [--whole]", "Start or reuse a local Native Host with Development reload and watch Module source. Patches changed function bodies on Linux x86-64 and on macOS with Apple Silicon. Other edits and --whole build the entire native Module. Requires reload protocol 1. The Host refuses changes it cannot apply under open World Sessions. Ctrl+C leaves the Host running; dev down stops it.";
     "dev status", "dev status", "Report local processes, listeners and published Shards.";
-    "dev logs", "dev logs [spacetime|gateway] [--all]", "Show the last 100 lines (up to 64 KiB) per log. --all streams the complete files.";
-    "dev check", "dev check", "Alias for import check using the recorded development topology.";
+    "dev logs", "dev logs [--all]", "Show the last 100 lines (up to 64 KiB) of the Native Host log. --all streams the complete file.";
+    "dev check", "dev check", "Alias for import check on the local Realm.";
     "dev smoke", "dev smoke ACCOUNT CHARACTER [--password-stdin]", "Check content, then exercise login/world entry through the pinned Headless Client. Passwords use a hidden prompt or one stdin line.";
     "dev down", "dev down [--forget]", "Stop only processes this CLI owns. --forget drops their records without signalling them.";
     "account create", "account create USER [--password-stdin]", "Create an Account using a hidden password prompt or one stdin line; never a password argument. Refuses a name that exists.";
@@ -81,7 +80,7 @@ commands! {
     "sql", "sql QUERY", "Run SQL on the local Realm's database as its publisher. Reads private tables and changes rows in the live database.";
     "editor", "editor", "Run the Meld World Editor against the local Native Host. An Official Release ships Meld. A Custom Release can include it with build --editor. A Source Checkout builds the pinned Meld commit on first use with git, make, Go and Bun. Linux source builds also need a C compiler, pkg-config, GTK 3 and WebKitGTK 4.1 development files.";
     "import", "import [--accept] [--client-data PATH] [--world-profile NAME] [--latest] [--no-vmap-approval] [--profile-shard PROFILE=SHARD ...]", "Import full-world on one Shard. Use --world-profile alliance-single for a quick look. Uses the vmangos snapshot that this version was tested with. --latest takes the newest one, which is not tested. --no-vmap-approval leaves collision off on a new Release Realm.";
-    "import world", "import world [--accept] [--client-data PATH] [--world-profile NAME] [--latest] [--no-vmap-approval] [--profile-shard PROFILE=SHARD ...]", "One Shard defaults to full-world, including Eastern Kingdoms and Kalimdor. --world-profile alliance-single selects the Alliance early game. Uses the vmangos snapshot that this version was tested with. --latest takes the newest one, which is not tested. --no-vmap-approval leaves collision off on a new Release Realm. --accept answers consent. Explicit profiles require a complete assignment; otherwise use the development topology.";
+    "import world", "import world [--accept] [--client-data PATH] [--world-profile NAME] [--latest] [--no-vmap-approval] [--profile-shard PROFILE=SHARD ...]", "One Shard defaults to full-world, including Eastern Kingdoms and Kalimdor. --world-profile alliance-single selects the Alliance early game. Uses the vmangos snapshot that this version was tested with. --latest takes the newest one, which is not tested. --no-vmap-approval leaves collision off on a new Release Realm. --accept answers consent. Explicit profiles require a complete assignment.";
     "import check", "import check [--profile-shard PROFILE=SHARD ...]", "Check content readiness at the import destinations without changing their content.";
     "import vmaps", "import vmaps [--client-data PATH] [--profile-shard PROFILE=SHARD ...]", "Refresh collision geometry on each populated World Shard. Reads your client archives; clears content readiness until a full world import completes.";
     "config", "config", "Show the persisted client-data path.";
@@ -94,7 +93,7 @@ commands! {
     "packages disable", "packages disable NAME [--yes]", "Tear down a recorded realm’s Package data and config, then exclude its source from the build. Re-enabling does not restore deleted data. --yes confirms teardown.";
     "packages remove", "packages remove NAME [--yes]", "Delete a disabled Package after drift checks and confirmation. Disable it first; --yes confirms deletion.";
     "packages apply", "packages apply [DATABASE ...] [--check] [--yes] [--force-all] [--client-data PATH]", "Prepare sources, publish Rust Packages and apply artifacts. --check may build local files but performs no Realm writes. --force-all reapplies matching artifacts; --yes confirms Realm writes.";
-    "packages config", "packages config NAME [KEY [VALUE]] [--new] [--database NAME ...]", "Read or write Package settings across named Shards or the development topology. --new permits a key the Package did not seed.";
+    "packages config", "packages config NAME [KEY [VALUE]] [--new] [--database NAME ...]", "Read or write Package settings on the local Realm or on named Shards. --new permits a key the Package did not seed.";
     "packages build", "packages build", "Build enabled Package sources. Datascripts require schema typings and typechecking; runtime scripts need only their builder. Empty/source-free inventories need no Bun.";
     "packages check", "packages check", "Check existing artifacts against their Build Identity without rebuilding artifacts. Distinct from packages apply --check, which prepares an activation plan.";
     "packages list", "packages list", "List enabled and disabled Packages, origins and source drift.";

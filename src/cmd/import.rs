@@ -5,9 +5,7 @@ mod collision;
 use crate::cmd::dev::call_as_operator;
 use crate::http::HttpClient;
 use crate::proc::{CommandSpec, ProcessRunner};
-use crate::project::{ProjectLayout, Topology};
-#[cfg(test)]
-use crate::state::RuntimeState;
+use crate::project::ProjectLayout;
 use crate::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
@@ -385,12 +383,11 @@ pub fn run_world(
     if let Some(raw) = &options.client_data {
         validate_client_data(Path::new(raw))?;
     }
-    let topology = project.local_topology()?;
-    let mut destinations = import_destinations(topology, &options.profile_shards)?;
+    let mut destinations = import_destinations(&options.profile_shards)?;
     if let Some(name) = options.world_profile.as_deref() {
-        if topology != Topology::Single || !options.profile_shards.is_empty() {
+        if !options.profile_shards.is_empty() {
             return Err(Error::Usage(
-                "--world-profile requires a single Shard without --profile-shard".into(),
+                "--world-profile cannot be used with --profile-shard".into(),
             ));
         }
         destinations[0].profile = single_profile(name)?;
@@ -708,7 +705,7 @@ pub fn run_check(
     http: &dyn HttpClient,
     profile_shards: &[String],
 ) -> Result<()> {
-    let destinations = import_destinations(project.local_topology()?, profile_shards)?;
+    let destinations = import_destinations(profile_shards)?;
     let credential = crate::token::operator(project, runner)?;
     let mut failures = Vec::new();
     for mut destination in destinations {
@@ -785,33 +782,13 @@ fn content_failure(destination: &ImportDestination, error: Error) -> Error {
     ))
 }
 
-/// Content destinations, in import order. The importer owns every profile's spatial facts; the CLI
-/// owns only the Realm topology assignment.
-fn import_destinations(
-    topology: Topology,
-    profile_shards: &[String],
-) -> Result<Vec<ImportDestination>> {
+/// Content destinations, in import order. The importer owns every profile's spatial facts.
+fn import_destinations(profile_shards: &[String]) -> Result<Vec<ImportDestination>> {
     if profile_shards.is_empty() {
-        return Ok(match topology {
-            Topology::Single => vec![ImportDestination {
-                shard: ProjectLayout::DATABASE.to_string(),
-                profile: WorldProfile::FullWorld,
-            }],
-            Topology::Sharded => vec![
-                ImportDestination {
-                    shard: ProjectLayout::DATABASE.to_string(),
-                    profile: WorldProfile::AllianceEastern,
-                },
-                ImportDestination {
-                    shard: ProjectLayout::KALIMDOR_SHARD.to_string(),
-                    profile: WorldProfile::AllianceKalimdor,
-                },
-                ImportDestination {
-                    shard: ProjectLayout::INSTANCE_POOL.to_string(),
-                    profile: WorldProfile::Instances,
-                },
-            ],
-        });
+        return Ok(vec![ImportDestination {
+            shard: ProjectLayout::DATABASE.to_string(),
+            profile: WorldProfile::FullWorld,
+        }]);
     }
 
     let mut configured = BTreeMap::new();
@@ -903,7 +880,7 @@ fn consent(prompt: &dyn Prompt, accept: bool) -> Result<()> {
 // =============================================================================================
 
 /// Drive the importer's `--vmap` mode — exact per-cell model/WMO collision triangles →
-/// `game_vmap_chunk` — for each bounded World Shard profile in the running topology.
+/// `game_vmap_chunk` — for each bounded World Shard profile.
 ///
 /// No consent gate, on purpose: unlike `import world` this fetches nothing from anyone — the only
 /// input is the operator's own client archives, named by the same `--client-data`/config/prompt
@@ -940,7 +917,7 @@ pub fn run_vmaps(
 
     prepare_importer(project, runner)?;
 
-    let mut destinations = import_destinations(project.local_topology()?, &options.profile_shards)?;
+    let mut destinations = import_destinations(&options.profile_shards)?;
     let owner_config = if project.token_file().is_file() {
         temporary_owner_config(&crate::token::resolve_existing(
             runner,
@@ -1226,16 +1203,11 @@ pub(crate) fn prepare_importer(project: &ProjectLayout, runner: &dyn ProcessRunn
 
 /// Name the destination Shard, local HTTP node and native publisher explicitly.
 pub(crate) fn importer_command(project: &ProjectLayout, database: &str) -> CommandSpec {
-    let command = CommandSpec::new(project.importer_bin().to_string_lossy().to_string());
-    let command = if project.has_native_host() {
-        command.env(
+    CommandSpec::new(project.importer_bin().to_string_lossy().to_string())
+        .env(
             SPACETIME_CONFIG_VAR,
             project.native_cli_config().to_string_lossy(),
         )
-    } else {
-        command
-    };
-    command
         .arg("--db")
         .arg(database)
         .arg("--server")
@@ -1380,13 +1352,9 @@ pub(crate) fn call_command_to(
     database: &str,
     reducer: &str,
 ) -> CommandSpec {
-    let mut command = CommandSpec::new("spacetime");
-    if project.has_native_host() {
-        command = command
-            .arg("--config-path")
-            .arg(project.native_cli_config().to_string_lossy());
-    }
-    command
+    CommandSpec::new("spacetime")
+        .arg("--config-path")
+        .arg(project.native_cli_config().to_string_lossy())
         .arg("call")
         .arg("--server")
         .arg(server)
@@ -1397,10 +1365,7 @@ pub(crate) fn call_command_to(
 
 /// Native SQL uses the same publisher and HTTP node as [`call_command`].
 pub(crate) fn sql_command(project: &ProjectLayout, database: &str, query: &str) -> CommandSpec {
-    let config = project
-        .has_native_host()
-        .then(|| project.native_cli_config());
-    sql_command_with_config(project, database, query, config.as_deref())
+    sql_command_with_config(project, database, query, Some(&project.native_cli_config()))
 }
 
 fn sql_command_with_config(
@@ -2784,6 +2749,23 @@ pub(crate) mod tests {
         }
     }
 
+    const THREE_SHARDS: [&str; 3] = [
+        "alliance-eastern=lyracore",
+        "alliance-kalimdor=lyracore-kalimdor",
+        "instances=lyracore-instances",
+    ];
+
+    fn three_shards() -> Vec<String> {
+        THREE_SHARDS.map(str::to_owned).to_vec()
+    }
+
+    fn sharded(path: &Path) -> ImportOptions {
+        ImportOptions {
+            profile_shards: three_shards(),
+            ..accepted(path)
+        }
+    }
+
     fn vmap_options(path: &Path) -> VmapOptions {
         VmapOptions {
             client_data: Some(path.to_string_lossy().to_string()),
@@ -2816,7 +2798,7 @@ pub(crate) mod tests {
                 .to_string(),
             )
             .with_stdout("import-manifest.sh", &floors_of_one())
-            .with_stdout("spacetime sql", SQL_ROWS)
+            .with_stdout(" sql ", SQL_ROWS)
             .with_stdout("--print-scope-maps", "0\n1\n36\n249\n369\n")
             .with_stdout("SELECT map_id FROM", " 0 \n 1 \n 36 \n 249 \n")
             .with_stdout("SELECT spawn_guid FROM game_event_link", "")
@@ -2838,12 +2820,16 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         let stack = healthy();
-        run_check(&project, &stack.runner(), &FakeHttp::new(), &[]).unwrap();
+        run_check(&project, &stack.runner(), &FakeHttp::new(), &three_shards()).unwrap();
         let calls: Vec<String> = rendered(&stack)
             .into_iter()
             .filter(|command| command.contains("check_world_content"))
             .collect();
-        let prefix = format!("spacetime call --server {}", project.stdb_uri());
+        let prefix = format!(
+            "spacetime --config-path {} call --server {}",
+            project.native_cli_config().display(),
+            project.stdb_uri()
+        );
         assert_eq!(
             calls,
             vec![
@@ -2860,7 +2846,7 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         let stack = healthy().fail_on("check_world_content", "no completed world import for map");
-        let error = run_check(&project, &stack.runner(), &FakeHttp::new(), &[])
+        let error = run_check(&project, &stack.runner(), &FakeHttp::new(), &three_shards())
             .unwrap_err()
             .to_string();
         for name in [
@@ -2882,10 +2868,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn legacy_single_check_includes_continents_and_instances() {
+    fn the_check_of_one_shard_includes_continents_and_instances() {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
-        set_topology(&project, Topology::Single);
         let stack = healthy();
         run_check(&project, &stack.runner(), &FakeHttp::new(), &[]).unwrap();
         assert!(rendered(&stack)
@@ -2963,7 +2948,7 @@ pub(crate) mod tests {
             &stack.runner(),
             &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
-            &accepted(&data),
+            &sharded(&data),
         )
         .unwrap();
         let calls = rendered(&stack);
@@ -2999,7 +2984,7 @@ pub(crate) mod tests {
         let data = client_data(&tmp);
         std::fs::create_dir_all(project.token_file().parent().unwrap()).unwrap();
         std::fs::write(project.token_file(), crate::proc::fake::FAKE_TOKEN).unwrap();
-        let stack = healthy().with_stdout("sql --server", SQL_ROWS);
+        let stack = healthy();
         run_world(
             &project,
             &stack.runner(),
@@ -3014,7 +2999,9 @@ pub(crate) mod tests {
                 continue;
             };
             assert!(!command.render().contains(crate::proc::fake::FAKE_TOKEN));
-            if command.render().contains("--db") {
+            // The map list comes from the snapshot, without the Realm.
+            let reads_only = command.render().contains("--print-scope-maps");
+            if command.render().contains("--db") && !reads_only {
                 paths.insert(
                     command
                         .env_value(SPACETIME_CONFIG_VAR)
@@ -3024,7 +3011,10 @@ pub(crate) mod tests {
             }
             if command.program() == "spacetime" {
                 assert_eq!(command.args()[0], "--config-path");
-                paths.insert(command.args()[1].clone());
+                let config = &command.args()[1];
+                if Path::new(config) != project.native_cli_config() {
+                    paths.insert(config.clone());
+                }
             }
         }
         assert_eq!(paths.len(), 1);
@@ -3159,15 +3149,6 @@ pub(crate) mod tests {
         assert!(prompt.asked().is_empty(), "--accept must not prompt");
     }
 
-    fn set_topology(project: &ProjectLayout, topology: Topology) {
-        crate::state::RuntimeState {
-            topology: topology.as_str().to_string(),
-            ..Default::default()
-        }
-        .save(&project.state_file())
-        .unwrap();
-    }
-
     /// The destination/profile pair of every dump importer invocation, in order.
     fn dump_destinations(stack: &FakeStack) -> Vec<(String, String)> {
         stack
@@ -3193,53 +3174,33 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn topology_assigns_each_content_destination_its_canonical_profile_once() {
-        for (topology, want) in [
-            (
-                Topology::Single,
-                vec![(ProjectLayout::DATABASE, "full-world")],
-            ),
-            (
-                Topology::Sharded,
-                vec![
-                    (ProjectLayout::DATABASE, "alliance-eastern"),
-                    (ProjectLayout::KALIMDOR_SHARD, "alliance-kalimdor"),
-                    (ProjectLayout::INSTANCE_POOL, "instances"),
-                ],
-            ),
-        ] {
-            let want: Vec<(String, String)> = want
-                .into_iter()
-                .map(|(shard, profile)| (shard.to_string(), profile.to_string()))
-                .collect();
-            let tmp = TempDir::new().unwrap();
-            let project = checkout(&tmp);
-            let data = client_data(&tmp);
-            set_topology(&project, topology);
-            let stack = healthy();
+    fn a_plain_import_gives_the_one_shard_the_full_world() {
+        let tmp = TempDir::new().unwrap();
+        let project = checkout(&tmp);
+        let data = client_data(&tmp);
+        let stack = healthy();
 
-            run_world(
-                &project,
-                &stack.runner(),
-                &FakeHttp::new(),
-                &ScriptedPrompt::new(&[]),
-                &accepted(&data),
-            )
-            .unwrap();
+        run_world(
+            &project,
+            &stack.runner(),
+            &FakeHttp::new(),
+            &ScriptedPrompt::new(&[]),
+            &accepted(&data),
+        )
+        .unwrap();
 
-            let world = dump_destinations(&stack);
-            assert_eq!(world, want, "{topology:?}");
-            assert!(rendered(&stack)
-                .iter()
-                .filter(|command| command.contains(" --dump "))
-                .all(|command| !command.contains("--include-creatures")));
-            assert_eq!(
-                rendered(&stack)
-                    .iter()
-                    .any(|command| command.contains("import-class-spells.sh")),
-                topology == Topology::Single
-            );
-        }
+        assert_eq!(
+            dump_destinations(&stack),
+            [("lyracore".to_string(), "full-world".to_string())]
+        );
+        let commands = rendered(&stack);
+        assert!(commands
+            .iter()
+            .filter(|command| command.contains(" --dump "))
+            .all(|command| !command.contains("--include-creatures")));
+        assert!(commands
+            .iter()
+            .any(|command| command.contains("import-class-spells.sh")));
     }
 
     #[test]
@@ -3252,7 +3213,6 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         let data = client_data(&tmp);
-        set_topology(&project, Topology::Sharded);
         let stack = healthy();
         let options = ImportOptions {
             profile_shards: profiles,
@@ -3282,12 +3242,9 @@ pub(crate) mod tests {
 
     #[test]
     fn partial_profile_shards_are_refused_before_the_import_starts() {
-        let error = import_destinations(
-            Topology::Sharded,
-            &["alliance-kalimdor=lyracore-world-1".to_string()],
-        )
-        .unwrap_err()
-        .to_string();
+        let error = import_destinations(&["alliance-kalimdor=lyracore-world-1".to_string()])
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("alliance-eastern"), "{error}");
         assert!(error.contains("instances"), "{error}");
     }
@@ -3297,7 +3254,6 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         let data = client_data(&tmp);
-        set_topology(&project, Topology::Sharded);
         let stack = healthy();
         let options = ImportOptions {
             profile_shards: [
@@ -3333,15 +3289,12 @@ pub(crate) mod tests {
 
     #[test]
     fn alternate_profiles_cannot_assign_the_same_continent_twice() {
-        let error = import_destinations(
-            Topology::Sharded,
-            &[
-                "alliance-eastern=first".to_string(),
-                "starting-eastern=second".to_string(),
-                "starting-kalimdor=third".to_string(),
-                "instances=fourth".to_string(),
-            ],
-        )
+        let error = import_destinations(&[
+            "alliance-eastern=first".to_string(),
+            "starting-eastern=second".to_string(),
+            "starting-kalimdor=third".to_string(),
+            "instances=fourth".to_string(),
+        ])
         .unwrap_err()
         .to_string();
         assert!(error.contains("more than once"), "{error}");
@@ -3349,14 +3302,11 @@ pub(crate) mod tests {
 
     #[test]
     fn separate_import_profiles_cannot_overwrite_the_same_shard() {
-        let error = import_destinations(
-            Topology::Sharded,
-            &[
-                "starting-eastern=world".to_string(),
-                "starting-kalimdor=world".to_string(),
-                "instances=instances".to_string(),
-            ],
-        )
+        let error = import_destinations(&[
+            "starting-eastern=world".to_string(),
+            "starting-kalimdor=world".to_string(),
+            "instances=instances".to_string(),
+        ])
         .unwrap_err()
         .to_string();
         assert!(error.contains("distinct Shards"), "{error}");
@@ -3367,7 +3317,6 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         let data = client_data(&tmp);
-        set_topology(&project, Topology::Sharded);
         let stack = healthy();
 
         run_world(
@@ -3375,14 +3324,14 @@ pub(crate) mod tests {
             &stack.runner(),
             &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
-            &accepted(&data),
+            &sharded(&data),
         )
         .unwrap();
 
         let calls = rendered(&stack);
         let eastern = ProjectLayout::DATABASE;
-        let kalimdor = ProjectLayout::KALIMDOR_SHARD;
-        let instances = ProjectLayout::INSTANCE_POOL;
+        let kalimdor = "lyracore-kalimdor";
+        let instances = "lyracore-instances";
         let queried = |database: &str, needle: &str| {
             calls.iter().any(|command| {
                 command.starts_with("spacetime sql")
@@ -3410,7 +3359,7 @@ pub(crate) mod tests {
             &project,
             &data,
             &ImportDestination {
-                shard: ProjectLayout::INSTANCE_POOL.to_string(),
+                shard: "lyracore-instances".to_string(),
                 profile: WorldProfile::Instances,
             },
             &world_snapshot(&project).unwrap(),
@@ -3618,7 +3567,6 @@ pub(crate) mod tests {
     fn incomplete_full_world_scope_stops_before_changing_content() {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
-        set_topology(&project, Topology::Single);
         let stack = healthy().with_stdout("--print-scope-maps", "0\n1\n");
         let err = run_world(
             &project,
@@ -3638,7 +3586,6 @@ pub(crate) mod tests {
     fn quick_import_keeps_the_alliance_scope_for_later_checks() {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
-        set_topology(&project, Topology::Single);
         let stack = healthy();
         let mut options = accepted(&client_data(&tmp));
         options.world_profile = Some("alliance-single".into());
@@ -3669,7 +3616,6 @@ pub(crate) mod tests {
         for latest in [false, true] {
             let tmp = TempDir::new().unwrap();
             let project = checkout(&tmp);
-            set_topology(&project, Topology::Single);
             let stack = healthy();
             let mut options = accepted(&client_data(&tmp));
             options.latest = latest;
@@ -3693,7 +3639,6 @@ pub(crate) mod tests {
         let project = checkout(&tmp);
         let data = client_data(&tmp);
         // One destination, so the expected list below stays exact.
-        set_topology(&project, Topology::Single);
         let stack = healthy();
 
         run_world(
@@ -3994,7 +3939,6 @@ pub(crate) mod tests {
     fn the_flow_orders_floors_pull_build_etl_repair_assertions() {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
-        set_topology(&project, Topology::Single);
         let data = client_data(&tmp);
         let stack = healthy();
 
@@ -4057,7 +4001,6 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         let data = client_data(&tmp);
-        set_topology(&project, Topology::Sharded);
         let stack = healthy();
 
         run_world(
@@ -4065,7 +4008,7 @@ pub(crate) mod tests {
             &stack.runner(),
             &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
-            &accepted(&data),
+            &sharded(&data),
         )
         .unwrap();
 
@@ -4083,7 +4026,7 @@ pub(crate) mod tests {
             .expect("the default shard's floors never ran");
         let pool_first_mode = calls
             .iter()
-            .position(|c| c.contains("--dump") && c.contains(ProjectLayout::INSTANCE_POOL))
+            .position(|c| c.contains("--dump") && c.contains("lyracore-instances"))
             .expect("the instance pool's ETL never ran");
         assert!(world_floors < pool_first_mode, "{calls:?}");
     }
@@ -4127,7 +4070,7 @@ pub(crate) mod tests {
             &stack.runner(),
             &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
-            &accepted(&data),
+            &sharded(&data),
         )
         .unwrap();
 
@@ -4177,7 +4120,6 @@ pub(crate) mod tests {
         let data = client_data(&tmp);
         // One database: the per-call assertions below name the fixture database explicitly; the
         // per-database delivery is `a_sharded_fixture_imports_the_instance_pool_too...`'s job.
-        set_topology(&project, Topology::Single);
         let stack = healthy();
 
         run_world(
@@ -4224,7 +4166,6 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         let data = client_data(&tmp);
-        set_topology(&project, Topology::Sharded);
         let stack = healthy();
 
         run_world(
@@ -4232,7 +4173,7 @@ pub(crate) mod tests {
             &stack.runner(),
             &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
-            &accepted(&data),
+            &sharded(&data),
         )
         .unwrap();
 
@@ -4240,8 +4181,8 @@ pub(crate) mod tests {
         let server = project.stdb_uri();
         let shards = [
             ProjectLayout::DATABASE,
-            ProjectLayout::KALIMDOR_SHARD,
-            ProjectLayout::INSTANCE_POOL,
+            "lyracore-kalimdor",
+            "lyracore-instances",
         ];
         for call in stack.calls() {
             let (Call::Stream(spec) | Call::Wait(spec)) = call else {
@@ -4253,11 +4194,8 @@ pub(crate) mod tests {
                 assert_eq!(&spec.args()[2..4], &["--server", server.as_str()]);
             }
             if render.starts_with("spacetime") && !render.contains("login show") {
-                assert!(render.contains(&format!("--server {server}")), "{render}");
-                assert!(
-                    shards.contains(&spec.args().get(3).map(String::as_str).unwrap_or_default()),
-                    "{render}"
-                );
+                let names = |shard| render.contains(&format!("--server {server} {shard} "));
+                assert!(shards.into_iter().any(names), "{render}");
             }
         }
         let commands = rendered(&stack);
@@ -4267,8 +4205,7 @@ pub(crate) mod tests {
                 commands
                     .iter()
                     .filter(|command| {
-                        command.as_str()
-                            == format!("spacetime call --server {server} {shard} {reducer}")
+                        command.ends_with(&format!(" call --server {server} {shard} {reducer}"))
                     })
                     .count(),
                 1,
@@ -4357,7 +4294,6 @@ pub(crate) mod tests {
         }
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
-        set_topology(&project, Topology::Single);
         let fetched = ".import/vmangos/fetched.sqlite";
         let commit = "a".repeat(40);
         std::fs::write(project.root.join(fetched), b"fetched").unwrap();
@@ -4391,7 +4327,6 @@ pub(crate) mod tests {
         for map in [0, 1] {
             let tmp = TempDir::new().unwrap();
             let project = checkout(&tmp);
-            set_topology(&project, Topology::Single);
             let query = format!("SELECT guid FROM game_creature_spawn WHERE map_id = {map}");
             let stack = healthy().with_stdout(&query, "");
             let error = run_world(
@@ -4724,7 +4659,6 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         let data = client_data(&tmp);
-        set_topology(&project, Topology::Sharded);
         let stack = healthy().fail_on(
             "--world-profile alliance-kalimdor",
             "profile input did not match",
@@ -4735,19 +4669,19 @@ pub(crate) mod tests {
             &stack.runner(),
             &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
-            &accepted(&data),
+            &sharded(&data),
         )
         .unwrap_err()
         .to_string();
 
-        assert!(error.contains(ProjectLayout::KALIMDOR_SHARD), "{error}");
+        assert!(error.contains("lyracore-kalimdor"), "{error}");
         assert!(error.contains("alliance-kalimdor"), "{error}");
         assert!(error.contains("world content"), "{error}");
         assert!(error.contains("profile input did not match"), "{error}");
         assert!(
             !rendered(&stack)
                 .iter()
-                .any(|command| command.contains(ProjectLayout::INSTANCE_POOL)),
+                .any(|command| command.contains("lyracore-instances")),
             "later destinations must not start after a failure"
         );
     }
@@ -4785,7 +4719,6 @@ pub(crate) mod tests {
         ] {
             let tmp = TempDir::new().unwrap();
             let project = checkout(&tmp);
-            set_topology(&project, Topology::Single);
             std::fs::remove_file(
                 project
                     .root
@@ -4849,10 +4782,10 @@ pub(crate) mod tests {
 
     #[test]
     fn world_profiles_keep_both_skinning_floors() {
-        for (topology, shard, profile) in [
-            (Topology::Sharded, "lyracore", "alliance-eastern"),
-            (Topology::Sharded, "lyracore-kalimdor", "alliance-kalimdor"),
-            (Topology::Single, "lyracore", "full-world"),
+        for (shard, profile, options) in [
+            ("lyracore", "alliance-eastern", sharded as fn(&Path) -> _),
+            ("lyracore-kalimdor", "alliance-kalimdor", sharded),
+            ("lyracore", "full-world", accepted),
         ] {
             for query in [
                 "SELECT id FROM game_skinning_loot",
@@ -4861,7 +4794,6 @@ pub(crate) mod tests {
                 let tmp = TempDir::new().unwrap();
                 let project = checkout(&tmp);
                 let data = client_data(&tmp);
-                set_topology(&project, topology);
                 let stack = healthy().with_stdout(&format!("{shard} {query}"), " id \n----\n");
 
                 let error = run_world(
@@ -4869,7 +4801,7 @@ pub(crate) mod tests {
                     &stack.runner(),
                     &FakeHttp::new(),
                     &ScriptedPrompt::new(&[]),
-                    &accepted(&data),
+                    &options(&data),
                 )
                 .unwrap_err()
                 .to_string();
@@ -4903,7 +4835,7 @@ pub(crate) mod tests {
                 &stack.runner(),
                 &FakeHttp::new(),
                 &ScriptedPrompt::new(&[]),
-                &accepted(&data),
+                &sharded(&data),
             )
             .unwrap_err()
             .to_string();
@@ -4953,7 +4885,7 @@ pub(crate) mod tests {
                 &stack.runner(),
                 &FakeHttp::new(),
                 &ScriptedPrompt::new(&[]),
-                &accepted(&data),
+                &sharded(&data),
             )
             .unwrap_err()
             .to_string();
@@ -5091,7 +5023,10 @@ pub(crate) mod tests {
             &project,
             &stack.runner(),
             &ScriptedPrompt::new(&[]),
-            &vmap_options(&data),
+            &VmapOptions {
+                profile_shards: three_shards(),
+                ..vmap_options(&data)
+            },
         )
         .unwrap();
 
@@ -5112,7 +5047,7 @@ pub(crate) mod tests {
                 ),
                 format!(
                     "{importer} --db {} --server {} --vmap {} --world-profile alliance-kalimdor --apply",
-                    ProjectLayout::KALIMDOR_SHARD,
+                    "lyracore-kalimdor",
                     project.stdb_uri(),
                     canonical.to_string_lossy()
                 ),
@@ -5148,38 +5083,10 @@ pub(crate) mod tests {
             !rendered(&stack)
                 .iter()
                 .filter(|command| command.contains("--vmap"))
-                .any(|command| command.contains(ProjectLayout::INSTANCE_POOL)),
+                .any(|command| command.contains("lyracore-instances")),
             "{:?}",
             rendered(&stack)
         );
-    }
-
-    #[test]
-    fn vmaps_respects_a_recorded_single_topology() {
-        let tmp = TempDir::new().unwrap();
-        let project = checkout(&tmp);
-        let data = client_data(&tmp);
-        RuntimeState {
-            topology: "single".to_string(),
-            ..Default::default()
-        }
-        .save(&project.state_file())
-        .unwrap();
-        let stack = FakeStack::new();
-
-        run_vmaps(
-            &project,
-            &stack.runner(),
-            &ScriptedPrompt::new(&[]),
-            &vmap_options(&data),
-        )
-        .unwrap();
-
-        let vmap_runs = rendered(&stack)
-            .iter()
-            .filter(|c| c.contains("--vmap"))
-            .count();
-        assert_eq!(vmap_runs, 1);
     }
 
     #[test]
@@ -5253,6 +5160,6 @@ pub(crate) mod tests {
         assert!(error.contains("no MCNK cells"), "{error}");
         assert!(error.contains("model.MPQ"), "{error}");
         assert!(error.contains(ProjectLayout::DATABASE), "{error}");
-        assert!(error.contains("alliance-eastern"), "{error}");
+        assert!(error.contains("alliance-single"), "{error}");
     }
 }

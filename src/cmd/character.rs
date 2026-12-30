@@ -5,13 +5,9 @@
 //! dot-command kit at any nonzero level. This is the missing CLI verb — `true` maps to level 3,
 //! `false` to level 0.
 //!
-//! Characters live on WORLD shards only, never realm-core, so this walks
-//! [`Topology::world_shards`](crate::project::Topology::world_shards) — the same list
-//! `account create`'s topology-awareness (`cmd/account.rs`) is built on — trying each in order
-//! until one recognises the name. `set_gm_level` is `require_operator`-gated, so the call goes
-//! over the SAME bearer-token HTTP path `dev up`'s `claim_operator` uses, never
-//! `spacetime call`: the credential that claimed the operator may not be the `spacetime` CLI's own
-//! identity.
+//! `set_gm_level` is `require_operator`-gated, so the call goes over the SAME bearer-token HTTP path
+//! `dev up`'s `claim_operator` uses, never `spacetime call`: the credential that claimed the operator
+//! may not be the `spacetime` CLI's own identity.
 
 use crate::cmd::dev::{operator_call_failure, reducer_url};
 use crate::http::HttpClient;
@@ -28,30 +24,25 @@ pub fn gm(
 ) -> Result<()> {
     let level = if enabled { 3 } else { 0 };
     let credential = crate::token::operator(project, runner)?;
-    let shards = project.local_topology()?.world_shards();
     // Serialized rather than concatenated: hand-escaping a character name would be one more place
     // to forget an edge case.
     let arguments = serde_json::to_string(&(name, level))?;
 
-    for shard in &shards {
-        match http.post_json(
-            &reducer_url(project, shard, "set_gm_level"),
-            Some(credential.token()),
-            &arguments,
-        ) {
-            Ok(_) => {
-                println!("✓ set gm_level {level} for '{name}' on {shard}");
-                return Ok(());
-            }
-            // The only refusal that continues the walk: this shard does not hold the character, so
-            // the next one might. Everything else stops here with what to do about it.
-            Err(e) if e.to_string().contains("no player named") => continue,
-            Err(e) => return Err(operator_call_failure(project, shard, e)),
+    let shard = ProjectLayout::DATABASE;
+    match http.post_json(
+        &reducer_url(project, shard, "set_gm_level"),
+        Some(credential.token()),
+        &arguments,
+    ) {
+        Ok(_) => {
+            println!("✓ set gm_level {level} for '{name}' on {shard}");
+            Ok(())
         }
+        Err(e) if e.to_string().contains("no player named") => Err(Error::Process(format!(
+            "the Realm has no player named '{name}'"
+        ))),
+        Err(e) => Err(operator_call_failure(project, shard, e)),
     }
-    Err(Error::Process(format!(
-        "no player named '{name}' on any world shard"
-    )))
 }
 
 #[cfg(test)]
@@ -59,9 +50,6 @@ mod tests {
     use super::*;
     use crate::http::fake::FakeHttp;
     use crate::proc::fake::FakeStack;
-    use crate::project::Topology;
-    #[cfg(test)]
-    use crate::state::RuntimeState;
     use tempfile::TempDir;
 
     fn project(tmp: &TempDir) -> ProjectLayout {
@@ -80,15 +68,6 @@ mod tests {
             &project.token_file(),
             "http://127.0.0.1:3000",
         )
-        .unwrap();
-    }
-
-    fn set_topology(project: &ProjectLayout, topology: Topology) {
-        RuntimeState {
-            topology: topology.as_str().to_string(),
-            ..Default::default()
-        }
-        .save(&project.state_file())
         .unwrap();
     }
 
@@ -126,76 +105,17 @@ mod tests {
     }
 
     #[test]
-    fn the_shard_walk_follows_world_shards_in_topology_order_and_never_touches_realm_core() {
-        for topology in [Topology::Single, Topology::Sharded] {
-            let tmp = TempDir::new().unwrap();
-            let project = project(&tmp);
-            with_credential(&project);
-            set_topology(&project, topology);
-
-            let http = FakeHttp::failing("no player named 'Nobody' anywhere");
-            let error = gm(&project, &FakeStack::new().runner(), &http, "Nobody", true)
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("no player named"), "{error}");
-
-            let urls: Vec<String> = http.requests().into_iter().map(|r| r.url).collect();
-            let expected: Vec<String> = topology
-                .world_shards()
-                .iter()
-                .map(|s| reducer_url(&project, s, "set_gm_level"))
-                .collect();
-            assert_eq!(urls, expected, "{topology:?}");
-            assert!(
-                !urls.iter().any(|u| u.contains(ProjectLayout::REALM_CORE)),
-                "{urls:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_miss_on_the_first_shard_tries_the_next_one() {
+    fn a_name_that_the_realm_does_not_have_is_named_in_one_error() {
         let tmp = TempDir::new().unwrap();
         let project = project(&tmp);
         with_credential(&project);
-        set_topology(&project, Topology::Sharded);
-
-        // Refuse only the default shard's own URL — `ProjectLayout::DATABASE` ("lyracore") is a
-        // PREFIX of every other shard's name ("lyracore-kalimdor", "lyracore-realm"), so the
-        // needle has to be the exact path segment or it refuses all of them.
-        let needle = format!("/database/{}/call/", ProjectLayout::DATABASE);
-        let http = FakeHttp::refusing(&needle, "no player named 'Ginger' here");
-        gm(&project, &FakeStack::new().runner(), &http, "Ginger", true).unwrap();
-
-        let urls: Vec<String> = http.requests().into_iter().map(|r| r.url).collect();
-        assert_eq!(
-            urls,
-            vec![
-                reducer_url(&project, ProjectLayout::DATABASE, "set_gm_level"),
-                reducer_url(&project, ProjectLayout::KALIMDOR_SHARD, "set_gm_level"),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_miss_on_every_shard_aggregates_into_one_error() {
-        let tmp = TempDir::new().unwrap();
-        let project = project(&tmp);
-        with_credential(&project);
-        set_topology(&project, Topology::Sharded);
 
         let http = FakeHttp::failing("no player named 'Nobody' here");
         let error = gm(&project, &FakeStack::new().runner(), &http, "Nobody", true)
             .unwrap_err()
             .to_string();
-        assert!(
-            error.contains("no player named 'Nobody' on any world shard"),
-            "{error}"
-        );
-        assert_eq!(
-            http.requests().len(),
-            Topology::Sharded.world_shards().len()
-        );
+        assert!(error.contains("no player named 'Nobody'"), "{error}");
+        assert_eq!(http.requests().len(), 1);
     }
 
     #[test]
@@ -203,7 +123,6 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let project = project(&tmp);
         with_credential(&project);
-        set_topology(&project, Topology::Sharded);
 
         let http = FakeHttp::failing("operator not claimed");
         let error = gm(&project, &FakeStack::new().runner(), &http, "Ginger", true)
@@ -219,7 +138,6 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let project = project(&tmp);
         with_credential(&project);
-        set_topology(&project, Topology::Sharded);
 
         let http = FakeHttp::failing("operator only");
         let error = gm(&project, &FakeStack::new().runner(), &http, "Ginger", true)
@@ -241,7 +159,6 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let project = project(&tmp);
         with_credential(&project);
-        set_topology(&project, Topology::Sharded);
 
         let http = FakeHttp::failing("connection refused");
         let error = gm(&project, &FakeStack::new().runner(), &http, "Ginger", true)

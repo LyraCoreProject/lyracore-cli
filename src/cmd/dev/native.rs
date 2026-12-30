@@ -411,10 +411,8 @@ impl DevManager {
             return Ok(None);
         }
         self.bind = bind;
-        self.topology = Topology::Single;
         self.state.client_host = self.bind.host();
         self.state.database = ProjectLayout::DATABASE.into();
-        self.state.topology = Topology::Single.as_str().into();
         self.state.native_runtime = true;
         if !matches!(
             current,
@@ -686,7 +684,7 @@ impl DevManager {
         println!(
             "Shard {}: {}",
             ProjectLayout::DATABASE,
-            self.database_health(runner, &host, ProjectLayout::DATABASE, None)
+            self.database_health(runner, &host, ProjectLayout::DATABASE)
         );
         let data_dir = self.project.data_dir();
         if let Some(warning) = low_disk_warning(
@@ -703,36 +701,11 @@ impl DevManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd::dev::tests::project;
     use crate::http::fake::FakeHttp;
     use crate::own_host::OwnHost;
-    use crate::proc::fake::{Call, FakeStack, FAKE_RUST_VERSION, FAKE_SPACETIME_VERSION};
+    use crate::proc::fake::{Call, FakeStack};
     use tempfile::TempDir;
-
-    fn project(tmp: &TempDir) -> ProjectLayout {
-        let root = tmp.path();
-        std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
-        std::fs::write(
-            root.join(ProjectLayout::RUST_TOOLCHAIN),
-            format!("[toolchain]\nchannel = \"{FAKE_RUST_VERSION}\"\n"),
-        )
-        .unwrap();
-        std::fs::create_dir_all(root.join("module/src")).unwrap();
-        std::fs::write(
-            root.join("module/Cargo.toml"),
-            format!("spacetimedb = {{ version = \"={FAKE_SPACETIME_VERSION}\" }}\n"),
-        )
-        .unwrap();
-        std::fs::write(root.join("module/src/lib.rs"), "").unwrap();
-        std::fs::create_dir_all(root.join("scripts")).unwrap();
-        std::fs::create_dir_all(root.join("native-host")).unwrap();
-        std::fs::write(root.join("native-host/prepare-host.py"), "").unwrap();
-        std::fs::write(
-            root.join("native-host/rust-toolchain.toml"),
-            "[toolchain]\nchannel = \"1.97.1\"\n",
-        )
-        .unwrap();
-        ProjectLayout::from_root(root).unwrap()
-    }
 
     #[test]
     fn the_last_low_disk_warning_counts_while_the_space_is_still_low() {
@@ -951,7 +924,6 @@ mod tests {
                 any_port: false,
             },
             ClientBind::Loopback,
-            Topology::Single,
         )
     }
 
@@ -1115,7 +1087,6 @@ mod tests {
             &stack.inspector(),
             &FakeHttp::new(),
             ClientBind::Loopback,
-            Topology::Single,
         )
         .unwrap();
 
@@ -1140,7 +1111,6 @@ mod tests {
             &stack.inspector(),
             &http,
             ClientBind::Loopback,
-            Topology::Sharded,
         )
         .unwrap();
         let calls = stack.calls();
@@ -1186,7 +1156,6 @@ mod tests {
         );
         assert!(dev.state.gateway.is_none());
         assert!(dev.state.native_runtime);
-        assert_eq!(dev.state.topology(), Topology::Single);
         let pid = dev.state.spacetime.as_ref().unwrap().pid;
         dev.down(&stack.runner(), &stack.inspector(), false)
             .unwrap();
@@ -1207,7 +1176,6 @@ mod tests {
                 &stack.inspector(),
                 &FakeHttp::new(),
                 ClientBind::Loopback,
-                Topology::Single
             )
             .is_err());
         assert!(stack.calls().is_empty());
@@ -1326,7 +1294,6 @@ mod tests {
                 &stack.inspector(),
                 &FakeHttp::new(),
                 ClientBind::Loopback,
-                Topology::Single,
             )
             .unwrap();
         };
@@ -1387,7 +1354,6 @@ mod tests {
                     &stack.inspector(),
                     &FakeHttp::new(),
                     ClientBind::Loopback,
-                    Topology::Single,
                 )
                 .unwrap_err()
                 .to_string();
@@ -1425,7 +1391,6 @@ mod tests {
                 &stack.inspector(),
                 &FakeHttp::new(),
                 ClientBind::Loopback,
-                Topology::Single,
             ),
         ] {
             assert!(result.unwrap_err().to_string().contains("procps"));
@@ -1445,7 +1410,6 @@ mod tests {
                 &stack.inspector(),
                 &FakeHttp::refusing("?host_type=Native", "publish failed"),
                 ClientBind::Loopback,
-                Topology::Single,
             )
             .unwrap_err()
             .to_string();
@@ -1480,7 +1444,6 @@ mod tests {
                 &stack.inspector(),
                 &FakeHttp::refusing("?host_type=Native", "publish failed"),
                 ClientBind::Loopback,
-                Topology::Single,
             )
             .unwrap_err()
             .to_string();
@@ -1510,7 +1473,6 @@ mod tests {
             &stack.inspector(),
             &FakeHttp::new(),
             ClientBind::Loopback,
-            Topology::Single,
         )
     }
 
@@ -1597,7 +1559,6 @@ mod tests {
                 &stack.inspector(),
                 http,
                 ClientBind::Loopback,
-                Topology::Single,
             )
         };
         let interrupted = std::panic::AssertUnwindSafe(|| up(&Interrupted));
@@ -1679,7 +1640,6 @@ mod tests {
                 &stack.inspector(),
                 &http,
                 ClientBind::Loopback,
-                Topology::Single,
             )
             .unwrap_err()
             .to_string();
@@ -1723,7 +1683,6 @@ mod tests {
             &stack.inspector(),
             &FakeHttp::new(),
             ClientBind::Loopback,
-            Topology::Single,
         )
         .unwrap();
         let error = dev
@@ -1747,7 +1706,6 @@ mod tests {
             &stack.inspector(),
             &FakeHttp::new(),
             ClientBind::Loopback,
-            Topology::Single,
         )
         .unwrap();
         dev
@@ -1882,7 +1840,6 @@ mod tests {
                 &self.stack.inspector(),
                 self,
                 ClientBind::Loopback,
-                Topology::Single,
             )
         }
 
@@ -1985,7 +1942,6 @@ mod tests {
                 &stack.inspector(),
                 &FakeHttp::new(),
                 ClientBind::Loopback,
-                Topology::Single,
             )
             .unwrap_err();
         assert!(
@@ -2005,7 +1961,6 @@ mod tests {
             &stack.inspector(),
             &http,
             ClientBind::Loopback,
-            Topology::Single,
         )
         .unwrap();
         let first = stack.calls().len();
@@ -2014,7 +1969,6 @@ mod tests {
             &stack.inspector(),
             &http,
             ClientBind::Loopback,
-            Topology::Single,
         )
         .unwrap();
         assert!(!stack.calls()[first..]
@@ -2026,7 +1980,6 @@ mod tests {
                 &stack.inspector(),
                 &http,
                 ClientBind::parse_lan("192.168.1.20").unwrap(),
-                Topology::Single,
             )
             .unwrap_err();
         assert!(error.to_string().contains("cannot change"));
