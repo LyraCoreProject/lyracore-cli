@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
-/// For the history and the snapshot that the publish and the first start write.
+/// For the copy of the rules, and the history and the snapshot that the publish and the first start
+/// write.
 const WORKING_SPACE: u64 = 2 * GIB;
 
 /// What an update asks the machine, apart from its processes.
@@ -331,6 +332,7 @@ impl Update<'_> {
             }
             fit => return Err(refusal(&from, to, fit)),
         }
+        self.release.check_rules()?;
         self.backup.require_spare_copy()?;
         self.backup.discard()?;
         if let Some(failed) = failed(&self.backup)? {
@@ -393,6 +395,7 @@ impl Update<'_> {
             // The new Release did not run since, but the old one can have changed the data. Or the
             // Operator returned to the copy, which can still be the only one if a step failed.
             self.backup.require_untouched_or_returned(&journal.copied)?;
+            self.release.check_rules()?;
             self.remove_journal()?;
             return self.begin();
         }
@@ -412,6 +415,7 @@ impl Update<'_> {
             )));
         }
         self.backup.require_untouched(&journal.copied)?;
+        self.release.check_rules()?;
         self.stop_whatever_runs()?;
         println!("Finishing it with LyraCore {this}.");
         let journal = Journal {
@@ -683,6 +687,7 @@ impl Update<'_> {
             }
             fit => return Err(refusal(&from, to, fit)),
         }
+        self.release.check_rules()?;
         self.backup.require_spare_copy()?;
         if let Some(failed) = failed(&self.backup)? {
             println!("The data that failed updates left is in {failed}. No update deletes it.");
@@ -1810,6 +1815,32 @@ mod tests {
         assert!(start().contains("LyraCore 0.1.1"));
         fs::write(journal_file(&realm.project("0.1.1")), "{}").unwrap();
         assert!(start().contains("did not finish"));
+    }
+
+    #[test]
+    fn a_damaged_release_touches_no_realm() {
+        let realm = Realm::running(ClientBind::Loopback);
+        let rules = realm.release("0.1.1").rules();
+        let damaged = |check| {
+            fs::write(&rules, "half of the ru").unwrap();
+            let stops = realm.stack.terminated();
+            let error = realm
+                .update_on(&FakeMachine::new(), "0.1.1", Publish::Works, check)
+                .unwrap_err();
+            assert!(error.to_string().contains("0.1.1 is damaged"), "{error}");
+            assert_eq!(realm.stack.terminated(), stops);
+            fs::write(&rules, "0.1.1").unwrap();
+        };
+        damaged(true);
+        damaged(false);
+        realm.assert_old_data_without_an_update();
+        assert!(realm.state().spacetime.is_some());
+
+        realm.update_that_dies("0.1.1");
+        damaged(false);
+        assert!(realm.state().spacetime.is_some());
+        realm.update("0.1.1", Publish::Works).unwrap();
+        assert_eq!(realm.made_by(), "0.1.1");
     }
 
     #[test]

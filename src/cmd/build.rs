@@ -8,7 +8,6 @@ use crate::release::{is_git_commit, Manifest, Release, LAUNCHER_SCRIPT, MODULE_F
 use crate::rules;
 use crate::{Error, Result};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -173,8 +172,9 @@ pub fn run(
         None => format!("custom-{}", &core_commit[..core_commit.len().min(8)]),
     };
     validate_version(&version)?;
-    let manifest = Manifest {
+    let mut manifest = Manifest {
         version,
+        rules_sha256: None,
         core_commit,
         os,
         arch,
@@ -217,14 +217,14 @@ pub fn run(
     }
 
     println!("== Module ({})", MODULE_FEATURES.join(", "));
-    copy(
-        &rules::build(project, runner)?,
-        &stage.join("share").join(rules::file_name()),
-    )?;
-    let target = project.target_dir(runner)?;
+    let library = stage.join("share").join(rules::file_name());
+    copy(&rules::build(project, runner)?, &library)?;
+    manifest.rules_sha256 = Some(rules::file_digest(&library)?);
 
     println!("== importer and Package checker");
-    runner.run_streaming(
+    let programs = ["lyracore-importer", "lyracore-delta-check"];
+    let built = rules::cargo_build(
+        runner,
         &CommandSpec::new("cargo")
             .arg("build")
             .arg("--locked")
@@ -237,17 +237,20 @@ pub fn run(
             .arg("lyracore-package-delta")
             .arg("--bin")
             .arg("lyracore-delta-check")
+            .arg(rules::NAME_FILES)
             .cwd(&project.root),
+        &programs,
     )?;
-    for binary in ["lyracore-importer", "lyracore-delta-check"] {
-        copy(&target.join("release").join(binary), &tools.join(binary))?;
+    for (file, program) in built.iter().zip(programs) {
+        copy(file, &tools.join(program))?;
     }
 
     println!("== Native Host and SpacetimeDB CLI");
     let checkout = project.host_checkout();
     runner.run_streaming(&prepare_host_command(project, &checkout, false))?;
     patch_release_host_logs(&checkout)?;
-    runner.run_streaming(
+    let built = rules::cargo_build(
+        runner,
         &CommandSpec::new("cargo")
             .env_remove("CARGO_TARGET_DIR")
             .arg(format!("+{channel}"))
@@ -258,6 +261,7 @@ pub fn run(
             .arg("spacetimedb-cli")
             .arg("-p")
             .arg("spacetimedb-standalone")
+            .arg(rules::NAME_FILES)
             // Use the Native Host profile and default job limit from prepare-host.py.
             .env(
                 "CARGO_BUILD_JOBS",
@@ -265,16 +269,11 @@ pub fn run(
             )
             .env("CARGO_PROFILE_RELEASE_DEBUG", "0")
             .cwd(&checkout),
+        &["spacetimedb-standalone", "spacetimedb-cli"],
     )?;
-    let host_target = checkout.join("target/release");
-    copy(
-        &host_target.join("spacetimedb-standalone"),
-        &tools.join("spacetimedb-standalone"),
-    )?;
-    copy(
-        &host_target.join("spacetimedb-cli"),
-        &tools.join("spacetime"),
-    )?;
+    for (file, program) in built.iter().zip(["spacetimedb-standalone", "spacetime"]) {
+        copy(file, &tools.join(program))?;
+    }
     copy(
         &checkout.join("LICENSE.txt"),
         &stage.join("licenses/SpacetimeDB-LICENSE.txt"),
@@ -435,7 +434,7 @@ pub fn run(
     }
     std::fs::write(
         out.join(format!("{name}.tar.gz.sha256")),
-        format!("{}  {name}.tar.gz\n", sha256(&tarball)?),
+        format!("{}  {name}.tar.gz\n", rules::file_digest(&tarball)?),
     )?;
     println!("Built {}", tarball.display());
     Ok(tarball)
@@ -530,7 +529,7 @@ fn bun_download(project: &ProjectLayout, platform: &str) -> Result<BunDownloads>
 
 /// Download `url` to `path` unless a file with the pinned digest is already there.
 fn fetch(runner: &dyn ProcessRunner, url: &str, path: &Path, digest: &str) -> Result<()> {
-    if path.is_file() && sha256(path)? == digest {
+    if path.is_file() && rules::file_digest(path)? == digest {
         return Ok(());
     }
     let partial = path.with_extension("partial");
@@ -546,7 +545,7 @@ fn fetch(runner: &dyn ProcessRunner, url: &str, path: &Path, digest: &str) -> Re
             .arg(partial.to_string_lossy())
             .arg(url),
     )?;
-    let found = sha256(&partial)
+    let found = rules::file_digest(&partial)
         .map_err(|error| Error::Process(format!("downloading {url} left no file ({error})")))?;
     if found != digest {
         let _ = std::fs::remove_file(&partial);
@@ -556,14 +555,6 @@ fn fetch(runner: &dyn ProcessRunner, url: &str, path: &Path, digest: &str) -> Re
     }
     std::fs::rename(&partial, path)?;
     Ok(())
-}
-
-fn sha256(path: &Path) -> Result<String> {
-    let bytes = std::fs::read(path)?;
-    Ok(Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
 }
 
 fn copy(from: &Path, to: &Path) -> Result<()> {
@@ -681,6 +672,7 @@ fn licence_notice(licenses: &Path, bun_version: &str, has_editor: bool) -> Resul
 mod tests {
     use super::*;
     use crate::proc::fake::{Call, FakeStack, FAKE_RUST_VERSION};
+    use sha2::{Digest, Sha256};
     use tempfile::TempDir;
 
     const DISCLAIMER: &str = "\n\nLyraCore is not affiliated with, endorsed by or sponsored by Blizzard Entertainment, Inc. World of Warcraft is a trademark of Blizzard Entertainment, Inc. LyraCore ships no game client and no game files: you need your own 1.12.1 client.\n";
@@ -882,6 +874,7 @@ mod tests {
             assert!(release.dir.join(file).is_file(), "{file} is missing");
         }
         assert_eq!(std::fs::read_to_string(release.rules()).unwrap(), "rules");
+        assert_eq!(release.check_rules().unwrap(), hex(b"rules"));
         for (_, file) in EDITOR_FILES {
             assert!(!release.dir.join(file).exists(), "{file} was included");
         }

@@ -86,6 +86,10 @@ pub trait ProcessRunner {
     /// capturing it would hold every line back until the run ended.
     fn run_streaming(&self, cmd: &CommandSpec) -> Result<()>;
 
+    /// Run to completion, returning stdout while stderr goes straight to this terminal. For Cargo,
+    /// which can name its files on stdout and shows its progress on stderr.
+    fn run_streaming_stderr(&self, cmd: &CommandSpec) -> Result<String>;
+
     /// Stream output as usual and let the caller retain selected stderr lines.
     fn run_streaming_observing_stderr(
         &self,
@@ -188,6 +192,16 @@ impl ProcessRunner for RealProcessRunner {
         // what a contributor started as a one-shot check.
         let status = cmd.build().stdin(Stdio::null()).status()?;
         Self::stream_status(cmd, status)
+    }
+
+    fn run_streaming_stderr(&self, cmd: &CommandSpec) -> Result<String> {
+        let output = cmd
+            .build()
+            .stdin(Stdio::null())
+            .stderr(Stdio::inherit())
+            .output()?;
+        Self::stream_status(cmd, output.status)?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     fn run_streaming_observing_stderr(

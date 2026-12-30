@@ -12,12 +12,10 @@ pub(super) const OWN_COPIES: &str = "-Zshare-generics=no";
 /// The last whole build, as the compiler and the linker need it.
 pub(super) struct Rules {
     externs: Vec<String>,
+    /// Where Cargo put the libraries of the dependencies.
+    dependencies: PathBuf,
     /// What the linker reads in place of the running base.
     base: PathBuf,
-}
-
-fn built(project: &ProjectLayout) -> PathBuf {
-    target_dir(project).join("dev-reload")
 }
 
 /// The arguments that give a whole build the name `name` for the loader.
@@ -36,17 +34,22 @@ pub(super) fn named(name: &str, project: &ProjectLayout) -> Vec<String> {
 /// Where a whole build writes what the compiler recorded about the rules. The compiler reads only a
 /// file whose name starts with `lib`.
 pub(super) fn metadata(project: &ProjectLayout) -> PathBuf {
-    built(project).join("liblyracore-rules.rmeta")
+    target_dir(project).join("liblyracore-rules.rmeta")
 }
 
 /// An empty library with the name of the base. The base itself has over a million symbols, and the
 /// linkers of Linux need up to two seconds to read them. On macOS each symbol belongs to the
 /// library the linker saw it in, so the linker must read the base.
-fn link_input(project: &ProjectLayout, runner: &dyn ProcessRunner, name: &str) -> Result<PathBuf> {
+fn link_input(
+    project: &ProjectLayout,
+    runner: &dyn ProcessRunner,
+    name: &str,
+    library: &Path,
+) -> Result<PathBuf> {
     if cfg!(target_os = "macos") {
-        return Ok(library(project));
+        return Ok(library.into());
     }
-    let stub = built(project).join("lyracore-rules-stub.so");
+    let stub = target_dir(project).join("lyracore-rules-stub.so");
     runner.run_and_wait(
         &CommandSpec::new("cc")
             .arg("-shared")
@@ -91,18 +94,24 @@ fn externs(metadata: &[u8], deps: &Path, crates: &[String]) -> Result<Vec<String
 }
 
 impl Rules {
-    /// `name` is what the loader calls the build that just ended.
+    /// `name` is what the loader calls `library`, the build that just ended.
     pub(super) fn read(
         project: &ProjectLayout,
         runner: &dyn ProcessRunner,
         name: &str,
+        library: &Path,
         crates: &[String],
     ) -> Result<Self> {
         let rules = metadata(project);
-        let mut externs = externs(&fs::read(&rules)?, &built(project).join("deps"), crates)?;
+        let dependencies = library.with_file_name("deps");
+        let mut externs = externs(&fs::read(&rules)?, &dependencies, crates)?;
         externs.push(format!("--extern=lyracore_module={}", rules.display()));
-        let base = link_input(project, runner, name)?;
-        Ok(Self { externs, base })
+        let base = link_input(project, runner, name, library)?;
+        Ok(Self {
+            externs,
+            dependencies,
+            base,
+        })
     }
 
     /// Compiles the patch crate at `input` and links it to `output`. An error can be the fault of
@@ -131,10 +140,7 @@ impl Rules {
             .arg("-Ccodegen-units=1")
             .arg(OWN_COPIES)
             .env("RUSTC_BOOTSTRAP", "lyracore_patch")
-            .arg(format!(
-                "-Ldependency={}",
-                built(project).join("deps").display()
-            ));
+            .arg(format!("-Ldependency={}", self.dependencies.display()));
         for one in &self.externs {
             compile = compile.arg(one);
         }

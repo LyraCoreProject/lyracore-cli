@@ -2306,6 +2306,9 @@ mod tests {
         fn terminate(&self, pid: u32) -> Result<()> {
             self.stack.runner().terminate(pid)
         }
+        fn run_streaming_stderr(&self, cmd: &CommandSpec) -> Result<String> {
+            self.stack.runner().run_streaming_stderr(cmd)
+        }
         fn run_streaming(&self, cmd: &CommandSpec) -> Result<()> {
             self.stack.runner().run_streaming(cmd)?;
             if cmd.args().iter().any(|arg| arg == "--spell-snapshot") {

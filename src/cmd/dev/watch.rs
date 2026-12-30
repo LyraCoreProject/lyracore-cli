@@ -192,14 +192,6 @@ pub(super) fn target_dir(project: &ProjectLayout) -> PathBuf {
     project.state_dir.join("dev-reload-target")
 }
 
-fn library(project: &ProjectLayout) -> PathBuf {
-    target_dir(project).join("dev-reload").join(format!(
-        "{}lyracore_module.{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_EXTENSION
-    ))
-}
-
 /// A Rust `dylib` carries the compiler's metadata, a quarter of the file. Patches read it from a
 /// file of its own.
 const NO_METADATA: &str = "SECTIONS { /DISCARD/ : { *(.rustc) } } INSERT AFTER .comment;\n";
@@ -226,6 +218,7 @@ fn build_command(project: &ProjectLayout, name: Option<&str>) -> CommandSpec {
         .arg("--profile")
         .arg("dev-reload")
         .arg(ProjectLayout::DEPLOY_FEATURES)
+        .arg(rules::NAME_FILES)
         .arg("--")
         .arg("-Cstrip=symbols")
         .env("CARGO_TARGET_DIR", target_dir(project).to_string_lossy());
@@ -340,23 +333,25 @@ impl Reload {
         };
         // Cargo can replace the metadata even if this candidate never reaches the writer.
         self.base = None;
-        let mut result = runner.run_streaming(&command);
+        let targets = ["lyracore_module"];
+        let mut result = rules::cargo_build(runner, &command, &targets);
         if result.is_err() && base.is_some() {
             println!("Checking the original source without development dispatch.");
             source::freeze(project, before, &self.stubs)?;
             let plain = build_command(project, None);
             metadata["args"] = serde_json::json!(plain.args());
-            result = runner.run_streaming(&plain);
+            result = rules::cargo_build(runner, &plain, &targets);
             base = None;
         }
-        result
-            .map_err(|error| Error::Process(format!("Build failed. No rules changed.\n{error}")))?;
+        let library = result
+            .map_err(|error| Error::Process(format!("Build failed. No rules changed.\n{error}")))?
+            .remove(0);
         let artifact = step("writing the rules to disk", || {
-            rules::stage(project, &library(project), "dev", Some(&metadata))
+            rules::stage(project, &library, "dev", Some(&metadata))
         })?;
         if let Some(base) = &mut base {
             base.rules = Some(step("reading the names in the rules", || {
-                link::Rules::read(project, runner, &name, &self.crates)
+                link::Rules::read(project, runner, &name, &library, &self.crates)
             })?);
         }
         Ok(Candidate {
@@ -1015,12 +1010,19 @@ mod tests {
         ) -> Compiler<'_, impl Fn() -> Result<()>> {
             Compiler {
                 stack: &self.stack,
+                library: self.library(),
                 build,
             }
         }
 
+        fn library(&self) -> PathBuf {
+            target_dir(self.project())
+                .join("dev-reload")
+                .join(format!("rules{}", std::env::consts::DLL_SUFFIX))
+        }
+
         fn artifact(&self, bytes: &[u8]) -> Result<()> {
-            let path = library(self.project());
+            let path = self.library();
             fs::create_dir_all(path.parent().unwrap().join("deps"))?;
             fs::write(link::metadata(self.project()), "")?;
             fs::write(path, bytes)?;
@@ -1030,6 +1032,7 @@ mod tests {
 
     struct Compiler<'a, F> {
         stack: &'a FakeStack,
+        library: PathBuf,
         build: F,
     }
 
@@ -1048,13 +1051,15 @@ mod tests {
             self.stack.runner().run_with_secret_stdin(command, secret)
         }
         fn run_streaming(&self, command: &CommandSpec) -> Result<()> {
-            self.stack.runner().run_streaming(command)?;
-            if command.program() == "cargo"
-                && command.args().first().is_some_and(|arg| arg == "rustc")
-            {
+            self.stack.runner().run_streaming(command)
+        }
+        fn run_streaming_stderr(&self, command: &CommandSpec) -> Result<String> {
+            let messages = self.stack.runner().run_streaming_stderr(command)?;
+            if command.args().first().is_some_and(|arg| arg == "rustc") {
                 (self.build)()?;
+                return Ok(crate::proc::fake::built_library(&self.library));
             }
-            Ok(())
+            Ok(messages)
         }
         fn spawn_logged(
             &self,
@@ -1370,10 +1375,7 @@ mod tests {
             )
             .unwrap());
         assert_eq!(fixture.publish_count(), 1);
-        assert_eq!(
-            fs::read(library(fixture.project())).unwrap(),
-            b"latest rules"
-        );
+        assert_eq!(fs::read(fixture.library()).unwrap(), b"latest rules");
     }
 
     #[test]

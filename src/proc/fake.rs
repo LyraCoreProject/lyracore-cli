@@ -478,14 +478,47 @@ fn materialize_generated_bindings(cmd: &CommandSpec, extra: &HashMap<String, Str
     );
 }
 
-/// `cargo` leaves a library where a publish picks it up.
-fn materialize_rules(cmd: &CommandSpec) -> Result<()> {
+/// `cargo build` leaves the rules in its target folder and names its files: the library, or the
+/// program of each Package.
+fn materialize_build(cmd: &CommandSpec) -> Result<String> {
     use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
     let target = cmd.cwd_value().unwrap().join("target/release");
-    std::fs::create_dir_all(&target)?;
-    let library = target.join(format!("{DLL_PREFIX}lyracore_module{DLL_SUFFIX}"));
-    std::fs::write(library, "rules")?;
-    Ok(())
+    if cmd.args().iter().any(|arg| arg == "--lib") {
+        std::fs::create_dir_all(&target)?;
+        let library = target.join(format!("{DLL_PREFIX}lyracore_module{DLL_SUFFIX}"));
+        std::fs::write(&library, "rules")?;
+        return Ok(built_library(&library));
+    }
+    let packages = cmd.args().windows(2).filter(|pair| pair[0] == "-p");
+    Ok(packages
+        .map(|pair| match pair[1].as_str() {
+            "lyracore-package-delta" => "lyracore-delta-check",
+            package => package,
+        })
+        .map(|program| {
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": {"name": program},
+                "filenames": [target.join(program)],
+                "executable": target.join(program),
+            })
+            .to_string()
+                + "\n"
+        })
+        .collect())
+}
+
+/// How Cargo names the rules that it built.
+pub(crate) fn built_library(library: &Path) -> String {
+    let rlib = library.with_extension("rlib");
+    serde_json::json!({
+        "reason": "compiler-artifact",
+        "target": {"name": "lyracore_module"},
+        "filenames": [library, rlib],
+        "executable": null,
+    })
+    .to_string()
+        + "\n"
 }
 
 /// Materialize a cloned or fetched working copy. The `.git` is part of it: stripping
@@ -567,14 +600,16 @@ impl ProcessRunner for FakeProcessRunner {
     fn run_streaming(&self, cmd: &CommandSpec) -> Result<()> {
         let render = cmd.render();
         self.record(Call::Stream(cmd.clone()), &render)?;
-        if render.starts_with("cargo build --locked --release --lib") {
-            materialize_rules(cmd)?;
-        }
         if render.contains("--example native_schema") {
             let schema = r#"{"V10":{"sections":[]}}"#;
             std::fs::write(cmd.args().last().unwrap(), schema)?;
         }
         Ok(())
+    }
+
+    fn run_streaming_stderr(&self, cmd: &CommandSpec) -> Result<String> {
+        self.record(Call::Stream(cmd.clone()), &cmd.render())?;
+        materialize_build(cmd)
     }
 
     fn run_with_secret_stdin(&self, cmd: &CommandSpec, secret: &[u8]) -> Result<String> {

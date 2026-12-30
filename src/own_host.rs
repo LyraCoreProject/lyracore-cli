@@ -92,6 +92,11 @@ impl<T: ProcessRunner> ProcessRunner for OwnHost<'_, T> {
         self.inner.run_streaming(cmd)
     }
 
+    fn run_streaming_stderr(&self, cmd: &CommandSpec) -> Result<String> {
+        self.check_command(cmd)?;
+        self.inner.run_streaming_stderr(cmd)
+    }
+
     fn run_streaming_observing_stderr(
         &self,
         cmd: &CommandSpec,
