@@ -501,7 +501,7 @@ impl Update<'_> {
             };
             packages::apply::run(self.project, runner, inspector, http, prompt, &options)?;
         }
-        import::run_check(self.project, runner, http, &[])
+        import::run_check(self.project, http, &[])
     }
 
     /// From here on, the folder belongs to the new Release.
@@ -1026,7 +1026,7 @@ mod tests {
         stack: FakeStack,
         state_file: PathBuf,
         data: PathBuf,
-        lock: RefCell<Option<fs::File>>,
+        lock: RefCell<Option<Lock>>,
     }
 
     impl HttpClient for Node {

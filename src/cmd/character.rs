@@ -11,19 +11,12 @@
 
 use crate::cmd::dev::{operator_call_failure, reducer_url};
 use crate::http::HttpClient;
-use crate::proc::ProcessRunner;
 use crate::project::ProjectLayout;
 use crate::{Error, Result};
 
-pub fn gm(
-    project: &ProjectLayout,
-    runner: &dyn ProcessRunner,
-    http: &dyn HttpClient,
-    name: &str,
-    enabled: bool,
-) -> Result<()> {
+pub fn gm(project: &ProjectLayout, http: &dyn HttpClient, name: &str, enabled: bool) -> Result<()> {
     let level = if enabled { 3 } else { 0 };
-    let credential = crate::token::operator(project, runner)?;
+    let credential = crate::token::operator(project)?;
     // Serialized rather than concatenated: hand-escaping a character name would be one more place
     // to forget an edge case.
     let arguments = serde_json::to_string(&(name, level))?;
@@ -49,7 +42,6 @@ pub fn gm(
 mod tests {
     use super::*;
     use crate::http::fake::FakeHttp;
-    use crate::proc::fake::FakeStack;
     use tempfile::TempDir;
 
     fn project(tmp: &TempDir) -> ProjectLayout {
@@ -57,18 +49,9 @@ mod tests {
         ProjectLayout::from_root(tmp.path()).unwrap()
     }
 
-    /// A checkout with a persisted coordinator credential, so `resolve_existing` succeeds without
-    /// touching the `spacetime` CLI.
+    /// A checkout whose Host ran before.
     fn with_credential(project: &ProjectLayout) {
-        crate::token::resolve_or_mint(
-            &FakeStack::new()
-                .fail_on("login show", "not logged in")
-                .runner(),
-            &FakeHttp::new(),
-            &project.token_file(),
-            "http://127.0.0.1:3000",
-        )
-        .unwrap();
+        crate::token::keep_for_test(project);
     }
 
     #[test]
@@ -78,11 +61,11 @@ mod tests {
         with_credential(&project);
 
         let http = FakeHttp::new();
-        gm(&project, &FakeStack::new().runner(), &http, "Ginger", true).unwrap();
+        gm(&project, &http, "Ginger", true).unwrap();
         assert_eq!(http.requests()[0].body, r#"["Ginger",3]"#);
 
         let http = FakeHttp::new();
-        gm(&project, &FakeStack::new().runner(), &http, "Ginger", false).unwrap();
+        gm(&project, &http, "Ginger", false).unwrap();
         assert_eq!(http.requests()[0].body, r#"["Ginger",0]"#);
     }
 
@@ -93,14 +76,7 @@ mod tests {
         with_credential(&project);
 
         let http = FakeHttp::new();
-        gm(
-            &project,
-            &FakeStack::new().runner(),
-            &http,
-            "Weird\"Name",
-            true,
-        )
-        .unwrap();
+        gm(&project, &http, "Weird\"Name", true).unwrap();
         assert_eq!(http.requests()[0].body, r#"["Weird\"Name",3]"#);
     }
 
@@ -111,9 +87,7 @@ mod tests {
         with_credential(&project);
 
         let http = FakeHttp::failing("no player named 'Nobody' here");
-        let error = gm(&project, &FakeStack::new().runner(), &http, "Nobody", true)
-            .unwrap_err()
-            .to_string();
+        let error = gm(&project, &http, "Nobody", true).unwrap_err().to_string();
         assert!(error.contains("no player named 'Nobody'"), "{error}");
         assert_eq!(http.requests().len(), 1);
     }
@@ -125,9 +99,7 @@ mod tests {
         with_credential(&project);
 
         let http = FakeHttp::failing("operator not claimed");
-        let error = gm(&project, &FakeStack::new().runner(), &http, "Ginger", true)
-            .unwrap_err()
-            .to_string();
+        let error = gm(&project, &http, "Ginger", true).unwrap_err().to_string();
         assert!(error.contains("dev up"), "{error}");
         // A refusal that is not a miss must stop the walk rather than trying every shard.
         assert_eq!(http.requests().len(), 1);
@@ -140,9 +112,7 @@ mod tests {
         with_credential(&project);
 
         let http = FakeHttp::failing("operator only");
-        let error = gm(&project, &FakeStack::new().runner(), &http, "Ginger", true)
-            .unwrap_err()
-            .to_string();
+        let error = gm(&project, &http, "Ginger", true).unwrap_err().to_string();
         assert!(error.contains("different Operator identity"), "{error}");
         assert!(
             error.contains("Restore the original Operator credential"),
@@ -161,44 +131,34 @@ mod tests {
         with_credential(&project);
 
         let http = FakeHttp::failing("connection refused");
-        let error = gm(&project, &FakeStack::new().runner(), &http, "Ginger", true)
-            .unwrap_err()
-            .to_string();
+        let error = gm(&project, &http, "Ginger", true).unwrap_err().to_string();
         assert!(error.contains("connection refused"), "{error}");
         assert!(error.contains("lyracore dev status"), "{error}");
         assert_eq!(http.requests().len(), 1, "must not try every shard");
     }
 
     #[test]
-    fn the_token_reaches_the_request_as_a_bearer_and_never_as_an_argument() {
+    fn the_token_reaches_the_request_as_a_bearer_only() {
         let tmp = TempDir::new().unwrap();
         let project = project(&tmp);
         with_credential(&project);
 
-        let stack = FakeStack::new();
         let http = FakeHttp::new();
-        gm(&project, &stack.runner(), &http, "Ginger", true).unwrap();
+        gm(&project, &http, "Ginger", true).unwrap();
 
         let request = &http.requests()[0];
         assert!(request.bearer.is_some());
         assert!(!request.url.contains(request.bearer.as_deref().unwrap()));
         assert!(!request.body.contains(request.bearer.as_deref().unwrap()));
-        for rendered in stack.rendered() {
-            assert!(
-                !rendered.contains(request.bearer.as_deref().unwrap()),
-                "leaked into: {rendered}"
-            );
-        }
     }
 
     #[test]
     fn no_credential_at_all_refuses_and_makes_no_request() {
         let tmp = TempDir::new().unwrap();
         let project = project(&tmp);
-        let stack = FakeStack::new().fail_on("login show", "You are not logged in");
         let http = FakeHttp::new();
 
-        let error = gm(&project, &stack.runner(), &http, "Ginger", true).unwrap_err();
+        let error = gm(&project, &http, "Ginger", true).unwrap_err();
         assert!(error.to_string().contains("lyracore dev up"), "{error}");
         assert!(http.requests().is_empty());
     }

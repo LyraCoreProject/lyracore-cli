@@ -337,7 +337,7 @@ mod tests {
         assert!(http
             .requests()
             .iter()
-            .all(|request| request.bearer.as_ref() == Some(&token)));
+            .all(|request| request.bearer.as_deref() == Some(token)));
         let repair = stack.rendered().pop().unwrap();
         assert!(
             repair.contains("call --server http://127.0.0.1:13000 lyracore debug_repair"),

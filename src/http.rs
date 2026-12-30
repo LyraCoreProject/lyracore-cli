@@ -157,14 +157,6 @@ impl HttpClient for LoopbackHttpClient {
     }
 }
 
-pub fn json_field(body: &str, field: &str) -> Option<String> {
-    serde_json::from_str::<serde_json::Value>(body)
-        .ok()?
-        .get(field)?
-        .as_str()
-        .map(str::to_owned)
-}
-
 #[cfg(test)]
 pub mod fake {
     //! A recording HTTP client, and a real one-shot responder to exercise the socket path.
@@ -180,11 +172,6 @@ pub mod fake {
         pub bearer: Option<String>,
         pub body: String,
     }
-
-    /// The identity a fake node mints. Distinctive so a test can assert it is absent from
-    /// everything rendered, logged or serialized.
-    pub const MINTED_TOKEN: &str = "eyJtaW50ZWQ.SERVER-ISSUED-must-never-be-rendered.SIG";
-    pub const MINTED_IDENTITY: &str = "c200deadbeef";
 
     #[derive(Clone, Default)]
     pub struct FakeHttp {
@@ -243,14 +230,6 @@ pub mod fake {
             let puts = self.requests().into_iter().filter(|r| r.method == "PUT");
             puts.map(|request| request.url).collect()
         }
-
-        /// Just the mint requests, which is what "did this run mint a NEW identity?" asks.
-        pub fn mints(&self) -> Vec<Request> {
-            self.requests()
-                .into_iter()
-                .filter(|r| r.url.ends_with("/v1/identity"))
-                .collect()
-        }
     }
 
     impl HttpClient for FakeHttp {
@@ -288,9 +267,7 @@ pub mod fake {
                     return Ok(reply);
                 }
             }
-            Ok(if url.ends_with("/v1/identity") {
-                format!(r#"{{"identity":"{MINTED_IDENTITY}","token":"{MINTED_TOKEN}"}}"#)
-            } else if url.contains("/pre_publish?") {
+            Ok(if url.contains("/pre_publish?") {
                 r#"{"AutoMigrate":{"break_clients":false,"token":"plan"}}"#.into()
             } else {
                 String::new()
@@ -379,7 +356,7 @@ mod tests {
         let body = LoopbackHttpClient
             .post_json(&url, Some("secret"), "[]")
             .unwrap();
-        assert_eq!(json_field(&body, "token").as_deref(), Some("example"));
+        assert_eq!(body, r#"{"token":"example"}"#);
         let request = node.request().to_lowercase();
         assert!(request.starts_with("post /v1/identity http/1.1\r\n"));
         assert!(request.contains("authorization: bearer secret\r\n"));

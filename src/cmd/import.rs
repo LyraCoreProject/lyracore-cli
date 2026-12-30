@@ -430,8 +430,7 @@ pub fn run_world(
         floors.insert(profile, selected);
     }
 
-    let credential = crate::token::operator(project, runner)?;
-    let owner_config = temporary_owner_config(&credential)?;
+    let credential = crate::token::operator(project)?;
 
     let total = 3 + 3 * destinations.len() as u8;
 
@@ -507,7 +506,6 @@ pub fn run_world(
             collision::Rollout::prepare(project, database, http, &credential, options)?;
         call_as_operator(
             project,
-            runner,
             http,
             &credential,
             database,
@@ -532,7 +530,6 @@ pub fn run_world(
         {
             println!();
             println!("   -> {what}");
-            let command = with_owner_config(command, owner_config.as_ref());
             timed_stage(what, || {
                 run_import_stage(runner, &command, database, &mut findings)
             })
@@ -555,7 +552,6 @@ pub fn run_world(
         );
         call_as_operator(
             project,
-            runner,
             http,
             &credential,
             database,
@@ -586,7 +582,6 @@ pub fn run_world(
                 database,
                 destination.profile,
                 &floors[profile],
-                owner_config.as_ref().map(|file| file.path()),
             )
             .map_err(|error| {
                 Error::Process(format!(
@@ -594,13 +589,7 @@ pub fn run_world(
                 ))
             })?;
             if destination.profile == WorldProfile::FullWorld {
-                verify_spatial_maps(
-                    project,
-                    runner,
-                    database,
-                    &maps,
-                    owner_config.as_ref().map(|file| file.path()),
-                )?;
+                verify_spatial_maps(project, runner, database, &maps)?;
             }
             Ok(())
         })?;
@@ -617,7 +606,6 @@ pub fn run_world(
         let args = [serde_json::json!(maps)];
         call_as_operator(
             project,
-            runner,
             http,
             &credential,
             database,
@@ -627,7 +615,6 @@ pub fn run_world(
         .map_err(|error| content_failure(destination, error))?;
         call_as_operator(
             project,
-            runner,
             http,
             &credential,
             database,
@@ -636,7 +623,7 @@ pub fn run_world(
         )
         .map_err(|error| content_failure(destination, error))?;
         if let Some(rollout) = rollout {
-            rollout.finish(runner)?;
+            rollout.finish()?;
         }
     }
 
@@ -672,41 +659,13 @@ fn run_import_stage(
 
 pub(crate) const SPACETIME_CONFIG_VAR: &str = "LYRACORE_SPACETIME_CONFIG_PATH";
 
-fn temporary_owner_config(
-    credential: &crate::token::Credential,
-) -> Result<Option<tempfile::NamedTempFile>> {
-    if !credential.is_server_issued() {
-        return Ok(None);
-    }
-    let mut file = tempfile::NamedTempFile::new()?;
-    let token = serde_json::to_string(credential.token())
-        .map_err(|error| Error::Process(error.to_string()))?;
-    writeln!(file, "spacetimedb_token = {token}")?;
-    file.flush()?;
-    Ok(Some(file))
-}
-
-fn with_owner_config(
-    command: CommandSpec,
-    config: Option<&tempfile::NamedTempFile>,
-) -> CommandSpec {
-    match config {
-        Some(file) => command.env(
-            SPACETIME_CONFIG_VAR,
-            file.path().to_string_lossy().to_string(),
-        ),
-        None => command.env_remove(SPACETIME_CONFIG_VAR),
-    }
-}
-
 pub fn run_check(
     project: &ProjectLayout,
-    runner: &dyn ProcessRunner,
     http: &dyn HttpClient,
     profile_shards: &[String],
 ) -> Result<()> {
     let destinations = import_destinations(profile_shards)?;
-    let credential = crate::token::operator(project, runner)?;
+    let credential = crate::token::operator(project)?;
     let mut failures = Vec::new();
     for mut destination in destinations {
         let maps = if let Some(maps) = destination.recorded_maps(project)? {
@@ -716,7 +675,6 @@ pub fn run_check(
         };
         match call_as_operator(
             project,
-            runner,
             http,
             &credential,
             &destination.shard,
@@ -918,14 +876,6 @@ pub fn run_vmaps(
     prepare_importer(project, runner)?;
 
     let mut destinations = import_destinations(&options.profile_shards)?;
-    let owner_config = if project.token_file().is_file() {
-        temporary_owner_config(&crate::token::resolve_existing(
-            runner,
-            &project.token_file(),
-        )?)?
-    } else {
-        None
-    };
     for destination in &mut destinations {
         destination.recorded_maps(project)?;
     }
@@ -938,10 +888,7 @@ pub fn run_vmaps(
         let profile = destination.profile.name();
         println!();
         println!("==> {shard}: vmap extract + import ({profile})");
-        let command = with_owner_config(
-            vmap_command(project, destination, &data),
-            owner_config.as_ref(),
-        );
+        let command = vmap_command(project, destination, &data);
         timed_stage(
             &format!("collision geometry on {shard} ({profile})"),
             || runner.run_streaming(&command),
@@ -1334,6 +1281,10 @@ fn world_etl_commands(
                 .env("DUMP", &snapshot.sqlite_path)
                 .env("SOURCE_SHA", &snapshot.commit)
                 .env("LYRACORE_DEFER_CONTENT_READY", "1")
+                .env(
+                    SPACETIME_CONFIG_VAR,
+                    project.native_cli_config().to_string_lossy(),
+                )
                 .cwd(project.root.clone()),
         ));
     }
@@ -1365,22 +1316,9 @@ pub(crate) fn call_command_to(
 
 /// Native SQL uses the same publisher and HTTP node as [`call_command`].
 pub(crate) fn sql_command(project: &ProjectLayout, database: &str, query: &str) -> CommandSpec {
-    sql_command_with_config(project, database, query, Some(&project.native_cli_config()))
-}
-
-fn sql_command_with_config(
-    project: &ProjectLayout,
-    database: &str,
-    query: &str,
-    config: Option<&Path>,
-) -> CommandSpec {
-    let mut command = CommandSpec::new("spacetime");
-    if let Some(path) = config {
-        command = command
-            .arg("--config-path")
-            .arg(path.to_string_lossy().to_string());
-    }
-    command
+    CommandSpec::new("spacetime")
+        .arg("--config-path")
+        .arg(project.native_cli_config().to_string_lossy().to_string())
         .arg("sql")
         .arg("--server")
         .arg(project.stdb_uri())
@@ -1693,7 +1631,6 @@ struct Assertions<'a> {
     runner: &'a dyn ProcessRunner,
     database: &'a str,
     floors: &'a Floors,
-    owner_config: Option<&'a Path>,
     failed: usize,
 }
 
@@ -1703,12 +1640,7 @@ impl Assertions<'_> {
     /// FAILs — so the first failure aborts the whole pass instead of reading as a count of 0.
     fn sql(&self, query: &str) -> Result<String> {
         self.runner
-            .run_and_wait(&sql_command_with_config(
-                self.project,
-                self.database,
-                query,
-                self.owner_config,
-            ))
+            .run_and_wait(&sql_command(self.project, self.database, query))
             .map_err(|e| {
                 Error::Process(format!(
                     "a verification query against '{db}' failed — a failed query is NOT zero \
@@ -2029,7 +1961,6 @@ fn verify_spatial_maps(
     runner: &dyn ProcessRunner,
     database: &str,
     maps: &[u32],
-    config: Option<&Path>,
 ) -> Result<()> {
     let mut seen = BTreeSet::new();
     for table in [
@@ -2039,11 +1970,10 @@ fn verify_spatial_maps(
         "game_geometry_generation WHERE state = 1",
         "game_nav_chunk",
     ] {
-        let output = runner.run_and_wait(&sql_command_with_config(
+        let output = runner.run_and_wait(&sql_command(
             project,
             database,
             &format!("SELECT map_id FROM {table}"),
-            config,
         ))?;
         seen.extend(
             output
@@ -2172,14 +2102,12 @@ fn assert_floors(
     database: &str,
     profile: WorldProfile,
     floors: &Floors,
-    owner_config: Option<&Path>,
 ) -> Result<()> {
     let mut a = Assertions {
         project,
         runner,
         database,
         floors,
-        owner_config,
         failed: 0,
     };
     println!("   assertions ({} → {database}):", profile.name());
@@ -2725,7 +2653,30 @@ pub(crate) mod tests {
         }
         let project = ProjectLayout::from_root(tmp.path()).unwrap();
         stage_test_snapshot(&project);
+        crate::token::keep_for_test(&project);
         project
+    }
+
+    /// A Host that shows each reducer call among the commands, so that a test can check their order.
+    struct Calls<'a>(&'a ProjectLayout, &'a FakeStack);
+
+    impl HttpClient for Calls<'_> {
+        fn post_json(&self, url: &str, bearer: Option<&str>, body: &str) -> Result<String> {
+            let (_, call) = url.split_once("/v1/database/").unwrap();
+            let (database, reducer) = call.split_once("/call/").unwrap();
+            assert!(bearer.is_some(), "only the Operator may call {reducer}");
+            let arguments: Vec<serde_json::Value> = serde_json::from_str(body).unwrap();
+            let command = call_command(self.0, database, reducer);
+            self.1.runner().run_and_wait(
+                &arguments
+                    .iter()
+                    .fold(command, |command, value| command.arg(value.to_string())),
+            )
+        }
+
+        fn publish_module(&self, url: &str, _: &str, _: &[u8]) -> Result<()> {
+            panic!("an import publishes nothing: {url}")
+        }
     }
 
     /// A directory that passes for a 1.12.1 client's Data/.
@@ -2820,7 +2771,7 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         let stack = healthy();
-        run_check(&project, &stack.runner(), &FakeHttp::new(), &three_shards()).unwrap();
+        run_check(&project, &Calls(&project, &stack), &three_shards()).unwrap();
         let calls: Vec<String> = rendered(&stack)
             .into_iter()
             .filter(|command| command.contains("check_world_content"))
@@ -2838,7 +2789,7 @@ pub(crate) mod tests {
                 format!("{prefix} lyracore-instances check_world_content [36]")
             ]
         );
-        assert_eq!(stack.calls().len(), 4);
+        assert_eq!(stack.calls().len(), 3);
     }
 
     #[test]
@@ -2846,7 +2797,7 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         let stack = healthy().fail_on("check_world_content", "no completed world import for map");
-        let error = run_check(&project, &stack.runner(), &FakeHttp::new(), &three_shards())
+        let error = run_check(&project, &Calls(&project, &stack), &three_shards())
             .unwrap_err()
             .to_string();
         for name in [
@@ -2872,7 +2823,7 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         let stack = healthy();
-        run_check(&project, &stack.runner(), &FakeHttp::new(), &[]).unwrap();
+        run_check(&project, &Calls(&project, &stack), &[]).unwrap();
         assert!(rendered(&stack)
             .iter()
             .any(|command| command.ends_with("check_world_content [0,1,36,369]")));
@@ -2888,7 +2839,6 @@ pub(crate) mod tests {
         let http = FakeHttp::new();
         run_check(
             &project,
-            &stack.runner(),
             &http,
             &[
                 "starting-eastern=custom-east".into(),
@@ -2923,7 +2873,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &accepted(&data),
         )
@@ -2946,7 +2896,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &sharded(&data),
         )
@@ -2978,75 +2928,39 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn minted_operator_imports_use_a_private_temporary_cli_config() {
+    fn an_import_names_the_publisher_and_never_the_token() {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         let data = client_data(&tmp);
-        std::fs::create_dir_all(project.token_file().parent().unwrap()).unwrap();
-        std::fs::write(project.token_file(), crate::proc::fake::FAKE_TOKEN).unwrap();
+        let token = crate::token::keep_for_test(&project);
         let stack = healthy();
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &accepted(&data),
         )
         .unwrap();
-        let mut paths = BTreeSet::new();
+        let publisher = project.native_cli_config();
+        let publisher = publisher.to_str();
+        let mut named = 0;
         for call in stack.calls() {
             let (Call::Stream(command) | Call::Wait(command)) = call else {
                 continue;
             };
-            assert!(!command.render().contains(crate::proc::fake::FAKE_TOKEN));
-            // The map list comes from the snapshot, without the Realm.
-            let reads_only = command.render().contains("--print-scope-maps");
-            if command.render().contains("--db") && !reads_only {
-                paths.insert(
-                    command
-                        .env_value(SPACETIME_CONFIG_VAR)
-                        .expect("importer needs the claimed identity")
-                        .to_string(),
-                );
+            assert!(!command.render().contains(token));
+            if command.render().contains("--db") {
+                assert_eq!(command.env_value(SPACETIME_CONFIG_VAR), publisher);
+                named += 1;
             }
             if command.program() == "spacetime" {
                 assert_eq!(command.args()[0], "--config-path");
-                let config = &command.args()[1];
-                if Path::new(config) != project.native_cli_config() {
-                    paths.insert(config.clone());
-                }
+                assert_eq!(command.args().get(1).map(String::as_str), publisher);
+                named += 1;
             }
         }
-        assert_eq!(paths.len(), 1);
-        assert!(!Path::new(paths.iter().next().unwrap()).exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn temporary_cli_config_contains_the_operator_token_and_is_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = TempDir::new().unwrap();
-        let project = checkout(&tmp);
-        std::fs::create_dir_all(project.token_file().parent().unwrap()).unwrap();
-        std::fs::write(project.token_file(), crate::proc::fake::FAKE_TOKEN).unwrap();
-        let credential =
-            crate::token::resolve_existing(&healthy().runner(), &project.token_file()).unwrap();
-        let config = temporary_owner_config(&credential).unwrap().unwrap();
-        assert_eq!(
-            std::fs::metadata(config.path())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-        assert_eq!(
-            std::fs::read_to_string(config.path()).unwrap(),
-            format!(
-                "spacetimedb_token = \"{}\"\n",
-                crate::proc::fake::FAKE_TOKEN
-            )
-        );
+        assert!(named > 1);
     }
 
     // ---- consent ----
@@ -3084,7 +2998,7 @@ pub(crate) mod tests {
             let error = run_world(
                 &project,
                 &stack.runner(),
-                &FakeHttp::new(),
+                &Calls(&project, &stack),
                 &prompt,
                 &options,
             )
@@ -3117,7 +3031,7 @@ pub(crate) mod tests {
             run_world(
                 &project,
                 &stack.runner(),
-                &FakeHttp::new(),
+                &Calls(&project, &stack),
                 &prompt,
                 &options,
             )
@@ -3141,7 +3055,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &prompt,
             &accepted(&data),
         )
@@ -3183,7 +3097,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &accepted(&data),
         )
@@ -3221,7 +3135,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &options,
         )
@@ -3269,7 +3183,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &options,
         )
@@ -3322,7 +3236,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &sharded(&data),
         )
@@ -3334,7 +3248,7 @@ pub(crate) mod tests {
         let instances = "lyracore-instances";
         let queried = |database: &str, needle: &str| {
             calls.iter().any(|command| {
-                command.starts_with("spacetime sql")
+                command.contains(" sql ")
                     && command.contains(&format!(" {database} "))
                     && command.contains(needle)
             })
@@ -3423,7 +3337,7 @@ pub(crate) mod tests {
         let error = run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &accepted(&data),
         )
@@ -3526,7 +3440,7 @@ pub(crate) mod tests {
         let error = run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &prompt,
             &options,
         )
@@ -3553,7 +3467,7 @@ pub(crate) mod tests {
         assert!(run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &prompt,
             &options
         )
@@ -3571,7 +3485,7 @@ pub(crate) mod tests {
         let err = run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &accepted(&client_data(&tmp)),
         )
@@ -3592,7 +3506,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &options,
         )
@@ -3605,7 +3519,7 @@ pub(crate) mod tests {
             .iter()
             .any(|c| c.contains("pull-vmangos.py") && c.ends_with(" --locked")));
         let checks = healthy();
-        run_check(&project, &checks.runner(), &FakeHttp::new(), &[]).unwrap();
+        run_check(&project, &Calls(&project, &checks), &[]).unwrap();
         assert!(rendered(&checks)
             .iter()
             .any(|c| c.ends_with("check_world_content [0,1,36,369]")));
@@ -3622,7 +3536,7 @@ pub(crate) mod tests {
             run_world(
                 &project,
                 &stack.runner(),
-                &FakeHttp::new(),
+                &Calls(&project, &stack),
                 &ScriptedPrompt::new(&[]),
                 &options,
             )
@@ -3644,7 +3558,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &accepted(&data),
         )
@@ -3672,7 +3586,7 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(got, expected);
         let checks = healthy();
-        run_check(&project, &checks.runner(), &FakeHttp::new(), &[]).unwrap();
+        run_check(&project, &Calls(&project, &checks), &[]).unwrap();
         assert!(rendered(&checks)
             .iter()
             .any(|c| c.ends_with("check_world_content [0,1,36,249,369]")));
@@ -3915,7 +3829,7 @@ pub(crate) mod tests {
         let error = run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &accepted(&client_data(&tmp)),
         )
@@ -3945,7 +3859,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &accepted(&data),
         )
@@ -3964,7 +3878,7 @@ pub(crate) mod tests {
             "--talents",
             "import-class-spells.sh",
             "debug_repair_after_publish",
-            "spacetime sql",
+            " sql ",
         ];
         assert!(calls.iter().all(|call| !call.contains("arm_all_pools")));
         for pair in order.windows(2) {
@@ -3979,7 +3893,7 @@ pub(crate) mod tests {
         for call in stack.calls() {
             match call {
                 Call::Wait(spec) if spec.render() == "python3 --version" => {}
-                Call::Stream(spec) | Call::Wait(spec) if !spec.render().contains("login show") => {
+                Call::Stream(spec) | Call::Wait(spec) => {
                     assert_eq!(
                         spec.cwd_value(),
                         Some(project.root.as_path()),
@@ -3987,7 +3901,6 @@ pub(crate) mod tests {
                         spec.render()
                     );
                 }
-                Call::Wait(spec) if spec.render().contains("login show") => {}
                 other => panic!("unexpected call kind: {other:?}"),
             }
         }
@@ -4006,7 +3919,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &sharded(&data),
         )
@@ -4015,14 +3928,14 @@ pub(crate) mod tests {
         let calls = rendered(&stack);
         // The default shard's floors assert BEFORE the instance pool's first mode runs. The
         // trailing space matters: "lyracore " must not match "lyracore-instances".
-        let sql_prefix = format!(
-            "spacetime sql --server {} {} ",
+        let sql = format!(
+            " sql --server {} {} ",
             project.stdb_uri(),
             ProjectLayout::DATABASE
         );
         let world_floors = calls
             .iter()
-            .position(|c| c.starts_with(&sql_prefix))
+            .position(|c| c.contains(&sql))
             .expect("the default shard's floors never ran");
         let pool_first_mode = calls
             .iter()
@@ -4043,7 +3956,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &accepted(&data),
         )
@@ -4068,7 +3981,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &sharded(&data),
         )
@@ -4125,7 +4038,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &accepted(&data),
         )
@@ -4151,7 +4064,7 @@ pub(crate) mod tests {
             }
             // Every spacetime query/call is pinned to the loopback node (#440) and the fixture
             // database.
-            if render.starts_with("spacetime") && !render.contains("login show") {
+            if render.starts_with("spacetime") {
                 assert!(
                     render.contains(&format!("--server {}", project.stdb_uri())),
                     "{render}"
@@ -4171,7 +4084,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &sharded(&data),
         )
@@ -4193,7 +4106,7 @@ pub(crate) mod tests {
                 assert!(shards.contains(&spec.args()[1].as_str()), "{render}");
                 assert_eq!(&spec.args()[2..4], &["--server", server.as_str()]);
             }
-            if render.starts_with("spacetime") && !render.contains("login show") {
+            if render.starts_with("spacetime") {
                 let names = |shard| render.contains(&format!("--server {server} {shard} "));
                 assert!(shards.into_iter().any(names), "{render}");
             }
@@ -4243,7 +4156,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &accepted(&data),
         )
@@ -4267,7 +4180,7 @@ pub(crate) mod tests {
         let error = run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &accepted(&data),
         )
@@ -4307,7 +4220,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ConcurrentFetch(&project, client_data(&tmp)),
             &ImportOptions {
                 accept: true,
@@ -4332,7 +4245,7 @@ pub(crate) mod tests {
             let error = run_world(
                 &project,
                 &stack.runner(),
-                &FakeHttp::new(),
+                &Calls(&project, &stack),
                 &ScriptedPrompt::new(&[]),
                 &accepted(&client_data(&tmp)),
             )
@@ -4355,7 +4268,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &prompt,
             &ImportOptions::default(),
         )
@@ -4383,7 +4296,7 @@ pub(crate) mod tests {
         let error = run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &options,
         )
@@ -4455,7 +4368,7 @@ pub(crate) mod tests {
         let error = run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &prompt,
             &ImportOptions::default(),
         )
@@ -4477,7 +4390,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &accepted(&flagged),
         )
@@ -4504,7 +4417,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &accepted(&flagged),
         )
@@ -4533,7 +4446,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &prompt,
             &ImportOptions::default(),
         )
@@ -4558,7 +4471,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &prompt,
             &ImportOptions::default(),
         )
@@ -4588,7 +4501,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &prompt,
             &ImportOptions::default(),
         )
@@ -4637,7 +4550,7 @@ pub(crate) mod tests {
             let error = run_world(
                 &project,
                 &stack.runner(),
-                &FakeHttp::new(),
+                &Calls(&project, &stack),
                 &ScriptedPrompt::new(&[]),
                 &accepted(&data),
             )
@@ -4667,7 +4580,7 @@ pub(crate) mod tests {
         let error = run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &sharded(&data),
         )
@@ -4698,7 +4611,7 @@ pub(crate) mod tests {
         let error = run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &accepted(&data),
         )
@@ -4746,7 +4659,7 @@ pub(crate) mod tests {
         let error = run_world(
             project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(project, &stack),
             &prompt,
             &ImportOptions::default(),
         )
@@ -4773,7 +4686,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &accepted(&data),
         )
@@ -4799,7 +4712,7 @@ pub(crate) mod tests {
                 let error = run_world(
                     &project,
                     &stack.runner(),
-                    &FakeHttp::new(),
+                    &Calls(&project, &stack),
                     &ScriptedPrompt::new(&[]),
                     &options(&data),
                 )
@@ -4833,7 +4746,7 @@ pub(crate) mod tests {
             let error = run_world(
                 &project,
                 &stack.runner(),
-                &FakeHttp::new(),
+                &Calls(&project, &stack),
                 &ScriptedPrompt::new(&[]),
                 &sharded(&data),
             )
@@ -4862,7 +4775,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &accepted(&data),
         )
@@ -4883,7 +4796,7 @@ pub(crate) mod tests {
             let error = run_world(
                 &project,
                 &stack.runner(),
-                &FakeHttp::new(),
+                &Calls(&project, &stack),
                 &ScriptedPrompt::new(&[]),
                 &sharded(&data),
             )
@@ -4909,7 +4822,7 @@ pub(crate) mod tests {
         let error = run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &accepted(&data),
         )
@@ -4928,12 +4841,12 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         let data = client_data(&tmp);
-        let stack = healthy().with_stdout("spacetime sql", "");
+        let stack = healthy().with_stdout(" sql ", "");
 
         let error = run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &accepted(&data),
         )
@@ -4944,7 +4857,7 @@ pub(crate) mod tests {
         // Every assertion ran — a first-FAIL abort would hide the real regression's shape.
         let queries = rendered(&stack)
             .iter()
-            .filter(|c| c.starts_with("spacetime sql"))
+            .filter(|c| c.contains(" sql "))
             .count();
         assert!(queries > 40, "only {queries} queries ran");
     }
@@ -4956,12 +4869,12 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         let data = client_data(&tmp);
-        let stack = healthy().fail_on("spacetime sql", "Unable to connect");
+        let stack = healthy().fail_on(" sql ", "Unable to connect");
 
         let error = run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &accepted(&data),
         )
@@ -4984,7 +4897,7 @@ pub(crate) mod tests {
         run_world(
             &project,
             &stack.runner(),
-            &FakeHttp::new(),
+            &Calls(&project, &stack),
             &ScriptedPrompt::new(&[]),
             &accepted(&data),
         )

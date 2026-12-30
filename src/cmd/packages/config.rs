@@ -137,7 +137,7 @@ pub fn run(
                 value,
                 allow_new: *allow_new,
             };
-            set(project, runner, http, &shards, &package, &write)
+            set(project, http, &shards, &package, &write)
         }
     }
 }
@@ -323,13 +323,12 @@ fn disagreement(realm: &RealmConfig, key: &str) -> String {
 /// Write one key to every named Shard.
 fn set(
     project: &ProjectLayout,
-    runner: &dyn ProcessRunner,
     http: &dyn HttpClient,
     shards: &[String],
     package: &PackageName,
     write: &Write,
 ) -> Result<()> {
-    let credential = crate::token::operator(project, runner)?;
+    let credential = crate::token::operator(project)?;
     // Serialized rather than concatenated: the value is arbitrary Operator text, and hand-escaping
     // it would be one more place to forget a quote or a newline.
     let arguments =
@@ -413,15 +412,7 @@ mod tests {
             let tmp = TempDir::new().unwrap();
             std::fs::write(tmp.path().join("Cargo.toml"), "[workspace]\n").unwrap();
             let project = ProjectLayout::from_root(tmp.path()).unwrap();
-            crate::token::resolve_or_mint(
-                &FakeStack::new()
-                    .fail_on("login show", "not logged in")
-                    .runner(),
-                &FakeHttp::new(),
-                &project.token_file(),
-                "http://127.0.0.1:3000",
-            )
-            .unwrap();
+            crate::token::keep_for_test(&project);
             Self { tmp, project }
         }
 
@@ -1011,7 +1002,7 @@ mod tests {
         let project = ProjectLayout::from_root(tmp.path()).unwrap();
         std::fs::create_dir_all(tmp.path().join("packages/greeter/src")).unwrap();
         std::fs::write(tmp.path().join("packages/greeter/src/mod.rs"), "").unwrap();
-        let stack = FakeStack::new().fail_on("login show", "You are not logged in");
+        let stack = FakeStack::new();
         let http = FakeHttp::new();
 
         let error = run(

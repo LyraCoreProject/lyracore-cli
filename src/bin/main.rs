@@ -275,7 +275,7 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
         }
         Command::DevCheck => {
             let dev = cmd::dev::DevManager::new(ProjectLayout::discover()?)?;
-            dev.check(&runner, &http).map(|_| EXIT_OK)
+            dev.check(&http).map(|_| EXIT_OK)
         }
         Command::DevSmoke {
             account,
@@ -302,7 +302,7 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
             dev.down(&runner, &inspector, forget).map(|_| EXIT_OK)
         }
         Command::ImportCheck { profile_shards } => {
-            cmd::import::run_check(&ProjectLayout::discover()?, &runner, &http, &profile_shards)
+            cmd::import::run_check(&ProjectLayout::discover()?, &http, &profile_shards)
                 .map(|_| EXIT_OK)
         }
         Command::ImportWorld(options) => cmd::import::run_world(
@@ -326,7 +326,7 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
             source,
         } => {
             let project = ProjectLayout::discover()?;
-            cmd::account::apply(&project, change, &user, source, &runner, &http).map(|_| EXIT_OK)
+            cmd::account::apply(&project, change, &user, source, &http).map(|_| EXIT_OK)
         }
         Command::ConfigShow => cmd::config::show(&ProjectLayout::discover()?).map(|_| EXIT_OK),
         Command::ConfigSetClientData { path } => {
@@ -403,7 +403,7 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
         .map(|_| EXIT_OK),
         Command::CharacterGm { name, enabled } => {
             let project = ProjectLayout::discover()?;
-            cmd::character::gm(&project, &runner, &http, &name, enabled).map(|_| EXIT_OK)
+            cmd::character::gm(&project, &http, &name, enabled).map(|_| EXIT_OK)
         }
         Command::ProductionStatus(options) => {
             let status = cmd::production::inspect(&options, &runner);

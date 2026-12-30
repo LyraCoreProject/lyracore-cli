@@ -181,7 +181,7 @@ pub fn disable(project: &ProjectLayout, realm: &Realm, name: &str, yes: bool) ->
 /// The tables of the Package that the Realm has. The Module refuses other names for them, but
 /// `pkg_a_b_c` can also belong to the Package `a_b`. Then this names one table too many.
 fn tables_of(project: &ProjectLayout, realm: &Realm, name: &PackageName) -> Result<Vec<String>> {
-    let credential = crate::token::operator(project, realm.runner)?;
+    let credential = crate::token::operator(project)?;
     let tables: Vec<(String,)> = query_as_operator(
         project,
         realm.http,
@@ -219,7 +219,7 @@ fn teardown(
     shards: &[String],
 ) -> Result<()> {
     let name = &package.name;
-    let credential = crate::token::operator(project, realm.runner)?;
+    let credential = crate::token::operator(project)?;
     let arguments = serde_json::to_string(&(name.as_str(),))?;
     for _pass in 0..2 {
         for shard in shards {

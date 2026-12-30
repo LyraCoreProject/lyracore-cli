@@ -112,7 +112,7 @@ impl DevManager {
                     Ok(true) => {
                         observed = reload.installed_sources.clone();
                         if let Some(credential) = initialize.as_ref() {
-                            self.initialize_native(runner, inspector, http, credential)?;
+                            self.initialize_native(inspector, http, credential)?;
                             initialize = None;
                         }
                         pending = false;
@@ -240,14 +240,9 @@ fn build_command(project: &ProjectLayout, name: Option<&str>) -> CommandSpec {
 }
 
 /// Runs the repairs `dev up` runs, which seed a new table and arm its schedule.
-fn repair(
-    project: &ProjectLayout,
-    runner: &dyn ProcessRunner,
-    http: &dyn HttpClient,
-) -> Result<()> {
+fn repair(project: &ProjectLayout, http: &dyn HttpClient) -> Result<()> {
     call_as_operator(
         project,
-        runner,
         http,
         &crate::token::native_owner(project)?,
         ProjectLayout::DATABASE,
@@ -455,7 +450,7 @@ impl Reload {
         }
         self.installed_sources = before;
         if self.repair_due {
-            step("repairing the tables", || repair(project, runner, http)).map_err(|error| {
+            step("repairing the tables", || repair(project, http)).map_err(|error| {
                 Error::Process(format!(
                     "Rules installed. Repair failed, the next reload runs it again.\n{error}"
                 ))

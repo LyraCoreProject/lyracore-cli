@@ -188,7 +188,7 @@ impl<'a> Client<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::{fake::FakeHttp, LoopbackHttpClient};
+    use crate::http::LoopbackHttpClient;
     use std::io::{BufRead, BufReader, Write};
 
     #[test]
@@ -204,10 +204,12 @@ mod tests {
             let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
             second.write_all((head + body).as_bytes()).unwrap();
         });
-        let store = tempfile::TempDir::new().unwrap();
-        let token = store.path().join("token");
+        let checkout = tempfile::TempDir::new().unwrap();
+        fs::write(checkout.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        let project = ProjectLayout::from_root(checkout.path()).unwrap();
+        crate::token::keep_for_test(&project);
         let client = Client {
-            credential: crate::token::retained_or_mint(&FakeHttp::new(), &token, &url).unwrap(),
+            credential: crate::token::operator(&project).unwrap(),
             url,
             http: &LoopbackHttpClient,
         };

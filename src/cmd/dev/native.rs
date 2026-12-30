@@ -520,28 +520,14 @@ impl DevManager {
         let started = Instant::now();
         self.wait_for_port(Component::Spacetime, inspector)?;
         self.state.save(&self.project.state_file())?;
-        // The Host has written the token by now. Only an older Host needs the other sources.
-        let credential = match self.project.release() {
-            Some(_) => crate::token::retained_or_mint(
-                http,
-                &self.project.token_file(),
-                &self.project.stdb_uri(),
-            )?,
-            None => crate::token::resolve_or_mint(
-                runner,
-                http,
-                &self.project.token_file(),
-                &self.project.stdb_uri(),
-            )?,
-        };
-        // Native Core connections and operator calls must use the Module publisher's identity.
-        let credential = crate::token::retain_native_owner(&self.project, credential)?;
+        // The Host has written the token by now.
+        let credential = crate::token::retain_native_owner(&self.project)?;
         self.wait_for_database(inspector, http, &credential, started)?;
         if mode == NativeMode::HotReload {
             return Ok(Some(credential));
         }
         self.publish(runner, http)?;
-        self.initialize_native(runner, inspector, http, &credential)?;
+        self.initialize_native(inspector, http, &credential)?;
         self.state.native_start_unfinished = false;
         self.state.save(&self.project.state_file())?;
         Ok(None)
@@ -590,19 +576,17 @@ impl DevManager {
 
     pub(super) fn initialize_native(
         &self,
-        runner: &dyn ProcessRunner,
         inspector: &dyn ProcessInspector,
         http: &dyn HttpClient,
         credential: &Credential,
     ) -> Result<()> {
-        self.claim_operator(runner, http, credential)?;
+        self.claim_operator(http, credential)?;
         for (reducer, arguments) in [
             ("debug_repair_after_publish", vec![]),
             ("install_guid_range", vec![serde_json::json!(0)]),
         ] {
             call_as_operator(
                 &self.project,
-                runner,
                 http,
                 credential,
                 ProjectLayout::DATABASE,
@@ -610,7 +594,7 @@ impl DevManager {
                 &arguments,
             )?;
         }
-        self.provision_realm(runner, http, credential)?;
+        self.provision_realm(http, credential)?;
         // The game listeners can come up after the HTTP listener and the publish.
         let started = Instant::now();
         let mut progress = Progress::new(started);
@@ -1184,27 +1168,27 @@ mod tests {
 
     #[test]
     fn a_fresh_native_realm_publishes_and_provisions_as_the_same_local_identity() {
-        use crate::http::fake::MINTED_TOKEN;
         let tmp = TempDir::new().unwrap();
         let mut dev = DevManager::new(project(&tmp)).unwrap();
-        let stack = FakeStack::new().fail_on("login show", "no login");
+        let stack = FakeStack::new();
         let http = FakeHttp::new();
         guarded_up(&mut dev, &stack, &http).unwrap();
-        assert_eq!(http.mints().len(), 1);
+        let credential = crate::token::operator(&dev.project).unwrap();
+        let token = credential.token();
         let requests = http.requests();
         assert!(requests
             .iter()
             .filter(|request| request.url.contains("/v1/database/lyracore"))
-            .all(|request| request.bearer.as_deref() == Some(MINTED_TOKEN)));
+            .all(|request| request.bearer.as_deref() == Some(token)));
         assert_eq!(http.published().len(), 1);
         assert_eq!(
             std::fs::read_to_string(dev.project.native_cli_config()).unwrap(),
-            format!("spacetimedb_token = \"{MINTED_TOKEN}\"\n")
+            format!("spacetimedb_token = \"{token}\"\n")
         );
         assert!(stack
             .rendered()
             .iter()
-            .all(|command| !command.contains(MINTED_TOKEN)));
+            .all(|command| !command.contains(token)));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1293,7 +1277,6 @@ mod tests {
                 "a Release ran `{absent}`: {rendered:?}"
             );
         }
-        assert_eq!(http.mints().len(), 1);
         assert!(http
             .requests()
             .iter()
@@ -1471,6 +1454,7 @@ mod tests {
             pid: 42,
             identity: "native-host".into(),
         };
+        crate::token::keep_for_test(&dev.project);
         dev.state.spacetime = Some(host.clone());
         dev.state.native_runtime = true;
         let stack = FakeStack::new()

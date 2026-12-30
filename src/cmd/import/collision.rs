@@ -2,7 +2,6 @@
 
 use crate::cmd::dev::{call_as_operator, query_as_operator};
 use crate::http::HttpClient;
-use crate::proc::ProcessRunner;
 use crate::project::ProjectLayout;
 use crate::token::Credential;
 use crate::{Error, Result};
@@ -110,7 +109,7 @@ impl<'a> Rollout<'a> {
         Ok(())
     }
 
-    pub(super) fn finish(self, runner: &dyn ProcessRunner) -> Result<()> {
+    pub(super) fn finish(self) -> Result<()> {
         let call = &self.call;
         let reason = match self.decision {
             Decision::PreviouslyDisabled => {
@@ -130,7 +129,6 @@ impl<'a> Rollout<'a> {
         } else {
             call_as_operator(
                 self.project,
-                runner,
                 self.http,
                 self.credential,
                 self.database,

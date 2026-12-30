@@ -11,6 +11,7 @@ use super::{CommandSpec, ProcessInspector, ProcessRunner};
 
 use crate::{Error, Result};
 use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -329,8 +330,6 @@ fn canned_stdout(render: &str) -> String {
         "fake native JWT private key\n".into()
     } else if render.starts_with("openssl pkey ") && render.ends_with(" -pubout") {
         "fake native JWT public key\n".into()
-    } else if render.contains("login show") {
-        format!("You are logged in as fake-identity\nYour auth token (don't share this!) is {FAKE_TOKEN}\n")
     } else if render == "python3 --version" {
         "Python 3.12.3\n".into()
     } else if let Some(toolchain) = render
@@ -557,6 +556,13 @@ impl ProcessRunner for FakeProcessRunner {
             if let Some(endpoint) = endpoint {
                 inner.endpoints.insert(endpoint.clone());
                 inner.listeners.insert(pid, vec![endpoint]);
+            }
+        }
+        // The Host makes a new Operator when it finds no token.
+        if let Some(token) = cmd.env_value("LYRACORE_NATIVE_OPERATOR_TOKEN") {
+            if !Path::new(token).exists() {
+                std::fs::write(token, format!("{FAKE_TOKEN}-{pid}"))?;
+                std::fs::set_permissions(token, std::fs::Permissions::from_mode(0o600))?;
             }
         }
         for variable in ["LYRACORE_NATIVE_WORLD_ADDR", "LYRACORE_NATIVE_LOGON_ADDR"] {

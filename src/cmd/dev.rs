@@ -346,19 +346,10 @@ impl DevManager {
         )
     }
 
-    /// Claim the Operator as the identity that makes every later call. A claim is final, so a claim
-    /// by the `spacetime` CLI's own identity would lock a server-issued one out.
-    fn claim_operator(
-        &self,
-        runner: &dyn ProcessRunner,
-        http: &dyn HttpClient,
-        credential: &Credential,
-    ) -> Result<()> {
+    /// Claim the Operator as the identity that makes every later call. A claim is final.
+    fn claim_operator(&self, http: &dyn HttpClient, credential: &Credential) -> Result<()> {
         let database = ProjectLayout::DATABASE;
         println!("· claiming the operator identity on {database}...");
-        if !credential.is_server_issued() {
-            return runner.run_and_wait(&claim_command(database)).map(|_| ());
-        }
         http.post_json(
             &reducer_url(&self.project, database, "claim_operator"),
             Some(credential.token()),
@@ -369,23 +360,10 @@ impl DevManager {
     }
 
     /// The Operator owns the name, type and time zone. A start changes only the address.
-    fn provision_realm(
-        &self,
-        runner: &dyn ProcessRunner,
-        http: &dyn HttpClient,
-        credential: &Credential,
-    ) -> Result<()> {
+    fn provision_realm(&self, http: &dyn HttpClient, credential: &Credential) -> Result<()> {
         let shard = ProjectLayout::DATABASE;
         let call = |reducer: &str, args: &[serde_json::Value]| {
-            call_as_operator(
-                &self.project,
-                runner,
-                http,
-                credential,
-                shard,
-                reducer,
-                args,
-            )
+            call_as_operator(&self.project, http, credential, shard, reducer, args)
         };
         let address = serde_json::json!(ProjectLayout::realm_address(&self.bind));
         let result = match call("set_realm_address", std::slice::from_ref(&address)) {
@@ -405,8 +383,8 @@ impl DevManager {
         Ok(())
     }
 
-    pub fn check(&self, runner: &dyn ProcessRunner, http: &dyn HttpClient) -> Result<()> {
-        import::run_check(&self.project, runner, http, &[])
+    pub fn check(&self, http: &dyn HttpClient) -> Result<()> {
+        import::run_check(&self.project, http, &[])
     }
 
     fn spawn_recorded(
@@ -619,7 +597,7 @@ impl DevManager {
             }
         }
 
-        self.check(runner, http)?;
+        self.check(http)?;
 
         // Resolved AFTER the stack check, so a `dev smoke` against a stopped stack does not clone
         // a harness release to tell you to run `dev up`.
@@ -818,16 +796,6 @@ impl DevManager {
     }
 }
 
-/// The TOFU operator claim, for the credential the `spacetime` CLI already carries.
-fn claim_command(database: &str) -> CommandSpec {
-    CommandSpec::new("spacetime")
-        .arg("call")
-        .arg("-s")
-        .arg(ProjectLayout::STDB_SERVER)
-        .arg(database)
-        .arg("claim_operator")
-}
-
 /// An operator-gated reducer over the node's HTTP API, which is the only way to call one as an
 /// identity the `spacetime` CLI does not hold — and the way `dev up` calls `claim_operator`,
 /// because a claim made by one identity and a write made by another is the lock-out this path
@@ -860,30 +828,18 @@ pub(crate) fn query_as_operator<T: serde::de::DeserializeOwned>(
 
 pub(crate) fn call_as_operator(
     project: &ProjectLayout,
-    runner: &dyn ProcessRunner,
     http: &dyn HttpClient,
     credential: &Credential,
     shard: &str,
     reducer: &str,
     args: &[serde_json::Value],
 ) -> Result<String> {
-    if credential.is_server_issued() {
-        let body =
-            serde_json::to_string(args).map_err(|error| Error::Process(error.to_string()))?;
-        return http.post_json(
-            &reducer_url(project, shard, reducer),
-            Some(credential.token()),
-            &body,
-        );
-    }
-    let mut command = import::call_command(project, shard, reducer);
-    for value in args {
-        command = command.arg(match value {
-            serde_json::Value::String(text) => text.clone(),
-            value => value.to_string(),
-        });
-    }
-    runner.run_and_wait(&command)
+    let body = serde_json::to_string(args).map_err(|error| Error::Process(error.to_string()))?;
+    http.post_json(
+        &reducer_url(project, shard, reducer),
+        Some(credential.token()),
+        &body,
+    )
 }
 
 /// What to do about a failed call to an operator-gated reducer, keeping the node's own message.
@@ -1004,7 +960,7 @@ fn classify(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::fake::{FakeHttp, MINTED_TOKEN};
+    use crate::http::fake::FakeHttp;
     use crate::proc::fake::{Call, FakeStack};
     use tempfile::TempDir;
 
@@ -1553,7 +1509,7 @@ mod tests {
         ] {
             let tmp = TempDir::new().unwrap();
             let mut dev = DevManager::new(project(&tmp)).unwrap();
-            let stack = FakeStack::new().fail_on("login show", "no login");
+            let stack = FakeStack::new();
             let http = FakeHttp::refusing("set_realm_address", refusal);
             let result = dev.up(&stack.runner(), &stack.inspector(), &http, lan());
             assert_eq!(result.is_ok(), created);
@@ -1705,13 +1661,10 @@ mod tests {
     }
 
     #[test]
-    fn a_minted_identity_claims_the_operator_as_itself_not_as_the_spacetime_cli() {
-        // The lock-out this prevents: `spacetime call claim_operator` runs as the CLI's identity,
-        // which for a minted credential is a DIFFERENT identity — the operator would be claimed by
-        // one identity and the gateway would run as another, and every provision would be refused.
+    fn the_token_of_the_host_claims_the_operator() {
         let tmp = TempDir::new().unwrap();
         let mut dev = DevManager::new(project(&tmp)).unwrap();
-        let stack = FakeStack::new().fail_on("login show", "You are not logged in");
+        let stack = FakeStack::new();
         let http = FakeHttp::new();
 
         dev.up(
@@ -1740,20 +1693,23 @@ mod tests {
             claims[0].url,
             "http://127.0.0.1:3000/v1/database/lyracore/call/claim_operator"
         );
-        assert_eq!(claims[0].bearer.as_deref(), Some(MINTED_TOKEN));
+        assert_eq!(
+            claims[0].bearer.as_deref(),
+            Some(crate::token::operator(&dev.project).unwrap().token())
+        );
         assert_eq!(claims[0].body, "[]", "claim_operator takes no arguments");
     }
 
     #[test]
-    fn the_minted_identity_survives_into_the_next_run() {
+    fn the_operator_survives_into_the_next_run() {
         // `claim_operator` refuses a second identity, so the credential MUST be stable across
         // invocations — including a fresh process that reloads everything from `.lyracore/`.
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().to_path_buf();
         let http = FakeHttp::new();
-        {
+        let first = {
             let mut dev = DevManager::new(project(&tmp)).unwrap();
-            let stack = FakeStack::new().fail_on("login show", "You are not logged in");
+            let stack = FakeStack::new();
             dev.up(
                 &stack.runner(),
                 &stack.inspector(),
@@ -1763,9 +1719,10 @@ mod tests {
             .unwrap();
             dev.down(&stack.runner(), &stack.inspector(), false)
                 .unwrap();
-        }
+            crate::token::operator(&dev.project).unwrap()
+        };
         let mut dev = DevManager::new(ProjectLayout::from_root(&root).unwrap()).unwrap();
-        let stack = FakeStack::new().fail_on("login show", "You are not logged in");
+        let stack = FakeStack::new();
         dev.up(
             &stack.runner(),
             &stack.inspector(),
@@ -1774,12 +1731,11 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(
-            http.mints().len(),
-            1,
-            "the second run minted a second identity: {:?}",
-            http.requests()
-        );
+        assert_eq!(crate::token::native_owner(&dev.project).unwrap(), first);
+        assert!(http
+            .requests()
+            .iter()
+            .all(|request| request.bearer.as_deref() == Some(first.token())));
     }
 
     #[test]

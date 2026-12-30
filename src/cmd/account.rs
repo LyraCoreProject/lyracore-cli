@@ -1,5 +1,4 @@
 use crate::http::HttpClient;
-use crate::proc::ProcessRunner;
 use crate::project::ProjectLayout;
 use crate::{Error, Result};
 use std::io::{BufReader, Read, Write};
@@ -68,19 +67,15 @@ pub fn apply(
     change: AccountChange,
     user: &str,
     source: PasswordSource,
-    runner: &dyn ProcessRunner,
     http: &dyn HttpClient,
 ) -> Result<()> {
-    apply_with_password(project, change, user, runner, http, || {
-        read_password(source)
-    })
+    apply_with_password(project, change, user, http, || read_password(source))
 }
 
 fn apply_with_password(
     project: &ProjectLayout,
     change: AccountChange,
     user: &str,
-    runner: &dyn ProcessRunner,
     http: &dyn HttpClient,
     password: impl FnOnce() -> Result<Zeroizing<Vec<u8>>>,
 ) -> Result<()> {
@@ -89,7 +84,7 @@ fn apply_with_password(
     }
     let username = NormalizedString::new(user)
         .map_err(|_| Error::Usage("username must contain 1-16 non-control ASCII bytes".into()))?;
-    let credential = crate::token::operator(project, runner)?;
+    let credential = crate::token::operator(project)?;
     let password = password()?;
     validate(&password)?;
     let password = std::str::from_utf8(&password)
@@ -230,14 +225,9 @@ mod tests {
         let project = native_project(&tmp);
         let stack = FakeStack::new();
         let http = FakeHttp::new();
-        apply_with_password(
-            &project,
-            AccountChange::Create,
-            "alice",
-            &stack.runner(),
-            &http,
-            || Ok(Zeroizing::new(b"hunter2".to_vec())),
-        )
+        apply_with_password(&project, AccountChange::Create, "alice", &http, || {
+            Ok(Zeroizing::new(b"hunter2".to_vec()))
+        })
         .unwrap();
         let requests = http.requests();
         assert_eq!(requests.len(), 1);
@@ -287,14 +277,9 @@ mod tests {
         let project = ProjectLayout::discover_from(&root, Some(release)).unwrap();
         std::fs::write(project.token_file(), FAKE_TOKEN).unwrap();
         let http = FakeHttp::new();
-        apply_with_password(
-            &project,
-            AccountChange::Create,
-            "TEST",
-            &FakeStack::new().runner(),
-            &http,
-            || Ok(Zeroizing::new(b"fixture".to_vec())),
-        )
+        apply_with_password(&project, AccountChange::Create, "TEST", &http, || {
+            Ok(Zeroizing::new(b"fixture".to_vec()))
+        })
         .unwrap();
         assert_eq!(
             http.requests()[0].url,
@@ -306,19 +291,16 @@ mod tests {
         std::fs::write(tmp.path().join("Cargo.toml"), "[workspace]\n").unwrap();
         std::fs::create_dir(tmp.path().join("native-host")).unwrap();
         std::fs::write(tmp.path().join("native-host/prepare-host.py"), "").unwrap();
-        ProjectLayout::from_root(tmp.path()).unwrap()
+        let project = ProjectLayout::from_root(tmp.path()).unwrap();
+        crate::token::keep_for_test(&project);
+        project
     }
 
     fn apply_to(http: &FakeHttp, change: AccountChange) -> Result<()> {
         let tmp = TempDir::new().unwrap();
-        apply_with_password(
-            &native_project(&tmp),
-            change,
-            "mike",
-            &FakeStack::new().runner(),
-            http,
-            || Ok(Zeroizing::new(b"hunter2".to_vec())),
-        )
+        apply_with_password(&native_project(&tmp), change, "mike", http, || {
+            Ok(Zeroizing::new(b"hunter2".to_vec()))
+        })
     }
 
     #[test]
@@ -365,16 +347,10 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         std::fs::write(tmp.path().join("Cargo.toml"), "[workspace]\n").unwrap();
         let project = ProjectLayout::from_root(tmp.path()).unwrap();
-        let stack = FakeStack::new().fail_on("login show", "not logged in");
         let http = FakeHttp::new();
-        let error = apply_with_password(
-            &project,
-            AccountChange::Create,
-            "TEST",
-            &stack.runner(),
-            &http,
-            || panic!("password must not be read"),
-        )
+        let error = apply_with_password(&project, AccountChange::Create, "TEST", &http, || {
+            panic!("password must not be read")
+        })
         .unwrap_err();
         assert!(error.to_string().contains("lyracore dev up"));
         assert!(http.requests().is_empty());
@@ -386,14 +362,9 @@ mod tests {
         std::fs::write(tmp.path().join("Cargo.toml"), "[workspace]\n").unwrap();
         let project = ProjectLayout::from_root(tmp.path()).unwrap();
         let http = FakeHttp::new();
-        let error = apply_with_password(
-            &project,
-            AccountChange::Create,
-            "TEST",
-            &FakeStack::new().runner(),
-            &http,
-            || Ok(Zeroizing::new(b"private\tsecret".to_vec())),
-        )
+        let error = apply_with_password(&project, AccountChange::Create, "TEST", &http, || {
+            Ok(Zeroizing::new(b"private\tsecret".to_vec()))
+        })
         .unwrap_err();
         assert!(!error.to_string().contains("private"));
         assert!(http.requests().is_empty());
@@ -436,14 +407,9 @@ mod tests {
         let project = ProjectLayout::from_root(tmp.path()).unwrap();
         let stack = FakeStack::new();
         let http = FakeHttp::new();
-        let error = apply_with_password(
-            &project,
-            AccountChange::Create,
-            "",
-            &stack.runner(),
-            &http,
-            || panic!("password must not be read"),
-        )
+        let error = apply_with_password(&project, AccountChange::Create, "", &http, || {
+            panic!("password must not be read")
+        })
         .unwrap_err();
         assert_eq!(error.exit_code(), crate::error::EXIT_USAGE);
         assert!(stack.calls().is_empty());
