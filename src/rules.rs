@@ -218,18 +218,14 @@ fn place(
         file.sync_all()?;
     }
     File::open(dir.path())?.sync_all()?;
-    use rustix::fs::{renameat_with, RenameFlags, CWD};
-    let swapped = renameat_with(CWD, dir.path(), CWD, &place, RenameFlags::EXCHANGE);
-    if swapped.is_err() {
-        // Usually nothing is there. Some filesystems cannot swap.
-        let damaged = tempfile::Builder::new()
-            .prefix(".stage-")
-            .tempdir_in(&root)?;
-        if fs::symlink_metadata(&place).is_ok() {
-            fs::rename(&place, damaged.path().join("rules"))?;
-        }
-        fs::rename(dir.path(), &place)?;
+    let damaged = tempfile::Builder::new()
+        .prefix(".stage-")
+        .tempdir_in(&root)?;
+    // The Host refuses what is there, so a moment without it changes nothing.
+    if fs::symlink_metadata(&place).is_ok() {
+        fs::rename(&place, damaged.path().join("rules"))?;
     }
+    fs::rename(dir.path(), &place)?;
     folder.sync_all()?;
     Ok(())
 }

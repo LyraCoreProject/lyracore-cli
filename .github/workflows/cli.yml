@@ -17,6 +17,12 @@ jobs:
       - run: cargo +1.93.0 fmt --all --check
       - run: cargo +1.93.0 clippy --all-targets --locked -- -D warnings
       - run: cargo +1.93.0 test --locked
+      - name: Check the FreeBSD build
+        env:
+          CC_x86_64_unknown_freebsd: clang
+        run: |
+          rustup target add --toolchain 1.93.0 x86_64-unknown-freebsd
+          cargo +1.93.0 check --locked --target x86_64-unknown-freebsd
       - name: Ask the SpacetimeDB CLI that LyraCore pins whether it takes the commands of the tests
         env:
           VERSION: 2.14.0
