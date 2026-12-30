@@ -5,7 +5,8 @@ use crate::http::HttpClient;
 use crate::proc::{CommandSpec, ProcessRunner};
 use crate::project::ProjectLayout;
 use crate::{Error, Result};
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::env::consts;
 use std::fs::{self, File, Permissions};
@@ -116,32 +117,48 @@ pub(crate) fn stage(
     Ok(digest)
 }
 
-/// Whether the Host will take the rules in `dir`: the same questions as it asks.
+/// The same type as in the Host, native-host/src/native/publish.rs, so both read the same receipts.
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Receipt {
+    sha256: String,
+    version: String,
+    platform: String,
+    abi: u32,
+}
+
+impl Receipt {
+    fn new(digest: &str, version: &str) -> Self {
+        Self {
+            sha256: digest.into(),
+            version: version.into(),
+            platform: platform(),
+            abi: 1,
+        }
+    }
+}
+
+/// Whether the Host takes the rules in `dir`: the same questions as it asks for a reload, which has the
+/// strictest ones.
 fn is_placed(dir: &Path, digest: &str) -> bool {
-    let mine = |path: &Path, directory: bool| {
+    let mine = |path: &Path, is_kind: fn(&fs::Metadata) -> bool, others: u32| {
         fs::symlink_metadata(path).is_ok_and(|found| {
-            found.is_dir() == directory
-                && !found.is_symlink()
+            is_kind(&found)
                 && found.uid() == rustix::process::geteuid().as_raw()
-                && found.mode() & 0o022 == 0
+                && found.mode() & others == 0
         })
     };
     let (library, receipt) = (dir.join(file_name()), dir.join("receipt.json"));
-    mine(dir, true)
-        && mine(&library, false)
-        && mine(&receipt, false)
+    mine(dir, fs::Metadata::is_dir, 0o077)
+        && mine(&library, fs::Metadata::is_file, 0o022)
+        && mine(&receipt, fs::Metadata::is_file, 0o022)
         && fs::read(receipt)
             .ok()
-            .and_then(|receipt| serde_json::from_slice::<Value>(&receipt).ok())
+            .and_then(|receipt| serde_json::from_slice::<Receipt>(&receipt).ok())
             .is_some_and(|found| {
-                let version = found["version"].as_str().unwrap_or_default();
-                !version.is_empty() && found == receipt_of(digest, version)
+                !found.version.is_empty() && found == Receipt::new(digest, &found.version)
             })
         && file_digest(&library).is_ok_and(|found| found == digest)
-}
-
-fn receipt_of(digest: &str, version: &str) -> Value {
-    json!({"sha256": digest, "abi": 1, "version": version, "platform": platform()})
 }
 
 /// Copies a library, unless a good copy is there. A database keeps the receipt of its rules, so a good
@@ -161,6 +178,8 @@ fn place(
     rustix::fs::flock(&folder, rustix::fs::FlockOperation::LockExclusive)
         .map_err(std::io::Error::from)?;
     let place = root.join(digest);
+    // Good rules that others can read need no new copy, and a copy can have another version.
+    let _ = crate::project::restrict_state_dir(&place);
     if is_placed(&place, digest) {
         return Ok(());
     }
@@ -191,7 +210,7 @@ fn place(
     }
     fs::write(
         dir.path().join("receipt.json"),
-        receipt_of(digest, version).to_string(),
+        serde_json::to_vec(&Receipt::new(digest, version))?,
     )?;
     for file in fs::read_dir(dir.path())? {
         let file = File::open(file?.path())?;
@@ -360,6 +379,7 @@ mod tests {
     use super::*;
     use crate::http::fake::FakeHttp;
     use crate::proc::fake::FakeStack;
+    use serde_json::json;
     use tempfile::TempDir;
 
     const SERVER: &str = "http://127.0.0.1:3000";
@@ -421,6 +441,12 @@ mod tests {
         let again = stage(&project, &library, "0.2.1", None);
         fs::set_permissions(project.rules_dir(), Permissions::from_mode(0o700)).unwrap();
         assert_eq!(again.unwrap(), digest);
+        // A reload refuses a folder that others can read.
+        let dir = receipt.parent().unwrap();
+        fs::set_permissions(dir, Permissions::from_mode(0o755)).unwrap();
+        assert!(!is_placed(dir, &digest));
+        stage(&project, &library, "0.2.1", None).unwrap();
+        assert!(is_placed(dir, &digest));
         // A database can hold the old receipt already.
         assert_eq!(fs::read(receipt).unwrap(), before);
     }
@@ -428,7 +454,7 @@ mod tests {
     #[test]
     fn a_damaged_folder_is_replaced() {
         type Damage = fn(&Path);
-        let damages: [(&str, Damage); 7] = [
+        let damages: [(&str, Damage); 8] = [
             ("other bytes", |dir| {
                 fs::remove_file(dir.join(file_name())).unwrap();
                 fs::write(dir.join(file_name()), "rule").unwrap();
@@ -445,8 +471,14 @@ mod tests {
             }),
             ("a receipt of other rules", |dir| {
                 fs::remove_file(dir.join("receipt.json")).unwrap();
-                let other = receipt_of("0", "0.2.0").to_string();
+                let other = serde_json::to_vec(&Receipt::new("0", "0.2.0")).unwrap();
                 fs::write(dir.join("receipt.json"), other).unwrap();
+            }),
+            ("a receipt that names a field twice", |dir| {
+                let receipt = dir.join("receipt.json");
+                let twice = fs::read_to_string(&receipt).unwrap();
+                fs::remove_file(&receipt).unwrap();
+                fs::write(receipt, twice.replacen('{', "{\"abi\":1,", 1)).unwrap();
             }),
             ("others can write", |dir| {
                 fs::set_permissions(dir, Permissions::from_mode(0o722)).unwrap()
