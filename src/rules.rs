@@ -178,6 +178,8 @@ pub(crate) fn generate(
         .prefix("schema-")
         .tempdir_in(&project.state_dir)?;
     let definition = scratch.path().join("definition.json");
+    // The SpacetimeDB CLI wants this folder even when it reads the schema from a file.
+    std::fs::create_dir(scratch.path().join("spacetimedb"))?;
     runner.run_streaming(&schema_command(project, &definition))?;
     let mut command = CommandSpec::new(spacetime)
         .arg("generate")
@@ -190,7 +192,7 @@ pub(crate) fn generate(
         // Ignore any spacetime.json above this folder; its generate entries could change the output.
         .arg("--no-config")
         .arg("-y")
-        .cwd(&project.root);
+        .cwd(scratch.path());
     for option in options {
         command = command.arg(*option);
     }

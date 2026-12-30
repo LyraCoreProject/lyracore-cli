@@ -469,6 +469,10 @@ impl ProcessRunner for FakeProcessRunner {
     fn run_and_wait(&self, cmd: &CommandSpec) -> Result<String> {
         let render = cmd.render();
         self.record(Call::Wait(cmd.clone()), &render)?;
+        if render.contains("spacetime generate") {
+            let source = cmd.cwd_value().unwrap().join("spacetimedb");
+            assert!(source.is_dir(), "Could not find module source");
+        }
         if render.contains("spacetime generate --lang rust") {
             materialize_generated_bindings(cmd, &self.0.lock().unwrap().generated_bindings);
         }
