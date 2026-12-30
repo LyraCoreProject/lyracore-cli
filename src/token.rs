@@ -73,21 +73,27 @@ fn publisher_holds_token(project: &crate::project::ProjectLayout) -> bool {
 }
 
 /// The token in that configuration, which is TOML, if a shell command can read it too. Every token of a
-/// Host is that plain. An empty value or a string with an escape is not.
+/// Host is that plain. An empty value or a string with an escape is not, and a key that comes twice is
+/// no TOML.
 fn token_in(config: &str) -> Option<&str> {
     // A line of a longer string can look like the key.
     if config.contains("\"\"\"") || config.contains("'''") {
         return None;
     }
-    let before_tables = |line: &&str| !line.trim_start().starts_with('[');
-    let token = config.lines().take_while(before_tables).find_map(|line| {
-        let value = line.trim_start().strip_prefix("spacetimedb_token")?;
-        let value = value.trim_start().strip_prefix('=')?.trim_start();
-        let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
-        value[1..].split_once(quote).map(|(token, _)| token)
-    });
+    let mut keys = config
+        .lines()
+        .map(str::trim_start)
+        .take_while(|line| !line.starts_with('['))
+        .filter(|line| !line.starts_with('#') && line.contains("spacetimedb_token"));
+    let (Some(line), None) = (keys.next(), keys.next()) else {
+        return None;
+    };
+    let value = line.strip_prefix("spacetimedb_token")?.trim_start();
+    let value = value.strip_prefix('=')?.trim_start();
+    let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let (token, _) = value[1..].split_once(quote)?;
     let plain = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
-    token.filter(|token| token.len() >= MIN_TOKEN_LEN && token.chars().all(plain))
+    (token.len() >= MIN_TOKEN_LEN && token.chars().all(plain)).then_some(token)
 }
 
 /// Refuses what would start a Realm that has a database, but no token file. The Host would make a new
@@ -119,11 +125,11 @@ pub(crate) fn require_kept(project: &crate::project::ProjectLayout) -> Result<()
             file.display()
         )
     } else if copies.first().is_some_and(|(copy, _)| *copy == config) {
-        // It writes nothing if it finds no token.
+        // It writes nothing unless it finds exactly one token.
         format!(
-            "write the file again:\n      (umask 077; token=$(sed -n \"/^[[:space:]]*\\[/q; \
+            "write the file again:\n      (umask 077; set -- $(sed -n \"/^[[:space:]]*\\[/q; \
              s/^[[:space:]]*spacetimedb_token[[:space:]]*=[[:space:]]*[\\\"']\\([[:alnum:]_.-]*\\)[\\\"'].*/\\1/p\" {}); \
-             [ -n \"$token\" ] && echo \"$token\" > {token})",
+             [ $# = 1 ] && echo \"$1\" > {token})",
             shell_quote(&config)
         )
     } else if let Some((backup, _)) = copies.first() {
@@ -258,6 +264,7 @@ mod tests {
         for config in [
             "spacetimedb_token = \"\"",
             "spacetimedb_token = \"\"\"\na-token-on-its-own-line\"\"\"",
+            "spacetimedb_token = 'the-first-of-two-tokens'\nspacetimedb_token = 'the-second-of-two'",
         ] {
             std::fs::write(project.native_cli_config(), config).unwrap();
             assert!(!refusal().contains("again"), "{config}");
@@ -366,6 +373,7 @@ mod tests {
                 format!("[mine]\nspacetimedb_token = \"{FAKE_TOKEN}\""),
                 false,
             ),
+            (format!("spacetimedb_token = '{FAKE_TOKEN}'\nspacetimedb_token = 'another-token-of-mine'"), false),
             ("spacetimedb_token = \"\"".to_owned(), false),
         ] {
             std::fs::write(project.native_cli_config(), &config).unwrap();
