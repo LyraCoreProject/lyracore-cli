@@ -114,8 +114,6 @@ pub enum Command {
     },
     PackagesDisable {
         name: String,
-        /// `--yes`: the teardown confirmation was answered in advance (scripted runs).
-        yes: bool,
     },
     PackagesRemove {
         name: String,
@@ -352,8 +350,9 @@ impl Command {
                 name: parse_packages_move("enable", rest)?,
             }),
             ["packages", "disable", rest @ ..] => {
-                let (name, yes) = parse_packages_name_and_yes("disable", rest)?;
-                Ok(Command::PackagesDisable { name, yes })
+                // It asks nothing. Scripts can still give `--yes`.
+                let (name, _) = parse_packages_name_and_yes("disable", rest)?;
+                Ok(Command::PackagesDisable { name })
             }
             ["packages", "remove", rest @ ..] => {
                 let (name, yes) = parse_packages_name_and_yes("remove", rest)?;
@@ -2400,16 +2399,15 @@ mod tests {
                 name: "greeter".to_string()
             }
         );
-        for (line, yes) in [
-            ("packages disable greeter", false),
-            ("packages disable greeter --yes", true),
-            ("packages disable --yes greeter", true),
+        for line in [
+            "packages disable greeter",
+            "packages disable greeter --yes",
+            "packages disable --yes greeter",
         ] {
             assert_eq!(
                 parse(line).unwrap(),
                 Command::PackagesDisable {
                     name: "greeter".to_string(),
-                    yes
                 },
                 "{line}"
             );

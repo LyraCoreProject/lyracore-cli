@@ -10,13 +10,10 @@
 //! untouched. A re-enabled Package still says where it came from and what it looked like when it
 //! was installed.
 //!
-//! `disable` runs Package Teardown first when the project has a Realm: `teardown_package` on every
-//! Shard, then once more on each. Teardown deletes the Package's data, so `disable` asks first, the way `remove`
-//! does. `enable` destroys nothing and does not ask.
-//!
 //! The next build has no table of a disabled Package, and the Host refuses rules that remove a table.
-//! So `disable` refuses a Package whose tables the Realm has, before it empties them. A Custom Release
-//! keeps the rules that it was built with, so `disable` refuses a Package there that they contain.
+//! Only the Realm knows its tables, and a publish can add one at any time. So `disable` refuses every
+//! compiled Package of a Realm that has data. A Custom Release keeps the rules that it was built with,
+//! so `disable` refuses a Package there that they contain. For every other Package it moves the folder.
 //!
 //! `remove` is the one that deletes, so it is the one with gates. It requires the Package to be
 //! disabled already, because the build must stop compiling a Package before the folder goes. It
@@ -29,20 +26,14 @@
 
 use super::stamp::{self, SOURCE_GIT, SOURCE_LOCAL, SOURCE_OFFICIAL};
 use super::{
-    collision, collision_reason, confirm, find, review::TrustReview, shard_list, shell_quote,
-    InstalledPackage, PackageName, PackageState,
+    collision, collision_reason, confirm, find, review::TrustReview, shell_quote, InstalledPackage,
+    PackageName, PackageState,
 };
-use crate::cmd::dev::{operator_call_failure, query_as_operator, reducer_url};
 use crate::cmd::import::Prompt;
-use crate::http::HttpClient;
-use crate::proc::{ProcessInspector, ProcessRunner};
 use crate::project::{Component, ProjectLayout};
 use crate::state::RuntimeState;
 use crate::{Error, Result};
 use std::path::Path;
-
-/// The Module reducer that stops a Package on one Shard. Idempotent.
-const TEARDOWN_REDUCER: &str = "teardown_package";
 
 /// Move a disabled Package back into `packages/`, where the next build compiles it.
 pub fn enable(project: &ProjectLayout, name: &str) -> Result<()> {
@@ -78,17 +69,8 @@ pub fn enable(project: &ProjectLayout, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// What `disable` needs to reach the Realm for Package Teardown.
-pub struct Realm<'a> {
-    pub runner: &'a dyn ProcessRunner,
-    pub inspector: &'a dyn ProcessInspector,
-    pub http: &'a dyn HttpClient,
-    pub prompt: &'a dyn Prompt,
-}
-
-/// Move an enabled Package out of `packages/`, so the build stops seeing it. Package Teardown runs
-/// on every Shard first for a compiled Package when the project has a Realm.
-pub fn disable(project: &ProjectLayout, realm: &Realm, name: &str, yes: bool) -> Result<()> {
+/// Move an enabled Package out of `packages/`, so the build stops seeing it.
+pub fn disable(project: &ProjectLayout, name: &str) -> Result<()> {
     let name = PackageName::parse(name)?;
     let package = find(project, &name)?;
     if package.state == PackageState::Disabled {
@@ -105,9 +87,9 @@ pub fn disable(project: &ProjectLayout, realm: &Realm, name: &str, yes: bool) ->
     {
         return Err(Error::Usage(format!(
             "cannot disable '{0}': this Custom Release has its Rust built in, so it runs with or \
-             without its folder. After a Package Teardown, only rules without the Package can start it \
-             again. Disable '{0}' in the Source Checkout that builds the Release, and build a new one. \
-             Nothing was changed.",
+             without its folder. A new Release without '{0}' cannot take over a Realm that has its \
+             tables, because the Native Host cannot remove a table from the data of a Realm. Nothing \
+             was changed. Keep the Package, or make a new Realm with a Release that was built without it.",
             name.as_str()
         )));
     }
@@ -116,40 +98,18 @@ pub fn disable(project: &ProjectLayout, realm: &Realm, name: &str, yes: bool) ->
         .record(Component::Spacetime)
         .is_some();
     if compiled && (started || project.has_data()) {
-        // The folder can have changed since the publish, so only the Realm knows its tables.
-        let tables =
-            crate::cmd::publish::require_own_realm(project, realm.inspector, &project.stdb_uri())
-                .and_then(|()| tables_of(project, realm, &name))
-                .map_err(|error| {
-                    Error::Usage(format!(
-                "cannot disable '{}', because the tables that it has in the Realm are unknown: \
-                 {error}. Nothing was emptied or moved.\n{}",
-                name.as_str(),
-                by_hand(project, &package)
-            ))
-                })?;
-        if !tables.is_empty() {
-            return Err(Error::Usage(format!(
-                "cannot disable '{}' yet: the Realm has its table(s) {}, and the Native Host cannot \
-                 remove a table from the data of a Realm. Without the Package, every later publish \
-                 would fail. Nothing was emptied or moved.",
-                name.as_str(),
-                tables.join(", ")
-            )));
-        }
-        let shards = [ProjectLayout::DATABASE.to_owned()];
-        println!();
-        print!("{}", teardown_notice(&name, &shards));
-        confirm(
-            realm.prompt,
-            &format!(
-                "Tear down '{}' on every Shard and move it out of the build?",
-                name.as_str()
-            ),
-            "Nothing was torn down or moved.",
-            yes,
-        )?;
-        teardown(project, realm, &package, &shards)?;
+        let disabled = project.packages_disabled_dir();
+        return Err(Error::Usage(format!(
+            "cannot disable '{}', because this Realm has data. The Native Host cannot remove a table from \
+             the data of a Realm. If the Package has a table, every later publish would fail without it. \
+             Nothing was changed. Keep the Package, or make a new Realm without it.\nIf you never published this Package, move \
+             its folder yourself, because `{}` would publish it:\n      mkdir -p {} && mv {} {}",
+            name.as_str(),
+            project.start_command(),
+            shell_quote(&disabled),
+            shell_quote(&package.dir),
+            shell_quote(&disabled.join(name.as_str())),
+        )));
     }
 
     let destination = project.packages_disabled_dir().join(name.as_str());
@@ -170,91 +130,8 @@ pub fn disable(project: &ProjectLayout, realm: &Realm, name: &str, yes: bool) ->
         "re-enable the source with `lyracore packages enable {}`.",
         name.as_str()
     );
-    if compiled {
-        println!("Re-enabling does not restore data deleted by Package Teardown.");
-    } else {
-        println!("Disabling only moves the Package folder. Data and scripts already applied to the Realm remain in place.");
-    }
+    println!("Disabling only moves the Package folder. Data and scripts already applied to a Realm remain in place.");
     Ok(())
-}
-
-/// The tables of the Package that the Realm has. The Module refuses other names for them, but
-/// `pkg_a_b_c` can also belong to the Package `a_b`. Then this names one table too many.
-fn tables_of(project: &ProjectLayout, realm: &Realm, name: &PackageName) -> Result<Vec<String>> {
-    let credential = crate::token::operator(project)?;
-    let tables: Vec<(String,)> = query_as_operator(
-        project,
-        realm.http,
-        &credential,
-        ProjectLayout::DATABASE,
-        "SELECT table_name FROM st_table",
-    )?;
-    if tables.is_empty() {
-        return Err(Error::Http("the Realm names no tables".into()));
-    }
-    let prefix = format!("pkg_{}_", name.rust_ident());
-    let tables = tables.into_iter().map(|(table,)| table);
-    Ok(tables.filter(|table| table.starts_with(&prefix)).collect())
-}
-
-/// The way out for a Package that the Realm never had.
-fn by_hand(project: &ProjectLayout, package: &InstalledPackage) -> String {
-    let disabled = project.packages_disabled_dir();
-    format!(
-        "If you never published this Package, move its folder yourself, because `{}` would publish \
-         it:\n      mkdir -p {} && mv {} {}",
-        project.start_command(),
-        shell_quote(&disabled),
-        shell_quote(&package.dir),
-        shell_quote(&disabled.join(package.name.as_str())),
-    )
-}
-
-/// Run `teardown_package` for `package` on every Shard, then once more on each. The second pass
-/// catches a Character that crossed into a Shard the first pass had already torn down.
-fn teardown(
-    project: &ProjectLayout,
-    realm: &Realm,
-    package: &InstalledPackage,
-    shards: &[String],
-) -> Result<()> {
-    let name = &package.name;
-    let credential = crate::token::operator(project)?;
-    let arguments = serde_json::to_string(&(name.as_str(),))?;
-    for _pass in 0..2 {
-        for shard in shards {
-            realm
-                .http
-                .post_json(
-                    &reducer_url(project, shard, TEARDOWN_REDUCER),
-                    Some(credential.token()),
-                    &arguments,
-                )
-                .map_err(|error| {
-                    Error::Process(format!(
-                        "{}\n  Package Teardown stopped at {shard}. Nothing was moved. Teardown is \
-                         idempotent: fix the cause and re-run `lyracore packages disable {}`.\n{}",
-                        operator_call_failure(project, shard, error),
-                        name.as_str(),
-                        by_hand(project, package)
-                    ))
-                })?;
-        }
-    }
-    println!("torn down {} on: {}", name.as_str(), shard_list(shards));
-    Ok(())
-}
-
-/// What Package Teardown will do, printed before the question that allows it.
-fn teardown_notice(name: &PackageName, shards: &[String]) -> String {
-    format!(
-        "Before the move, Package Teardown stops '{}' on {} Shard(s): {}\n  It empties the \
-         Package's tables and deletes its Package Config. Its Characters go offline and stay\n  as \
-         Dormant Characters. Enabling the Package again starts it with empty tables.\n",
-        name.as_str(),
-        shards.len(),
-        shard_list(shards)
-    )
 }
 
 /// Delete a disabled Package from this checkout, after the operator confirms it.
@@ -451,32 +328,17 @@ fn recovery_note(name: &PackageName, stamp: Option<&stamp::ProvenanceStamp>) -> 
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::stamp::ProvenanceStamp;
     use super::*;
     use crate::cmd::packages::tests::{candidate, checkout, Answer};
     use crate::cmd::packages::{add, inventory};
-    use crate::http::fake::FakeHttp;
     use crate::proc::fake::FakeStack;
     use crate::state::ProcessRecord;
     use tempfile::TempDir;
 
-    /// `disable` in a checkout with no recorded dev stack, where no teardown runs.
-    pub(crate) fn disable_without_stack(project: &ProjectLayout, name: &str) -> Result<()> {
-        let stack = FakeStack::new();
-        let runner = stack.runner();
-        let realm = Realm {
-            runner: &runner,
-            inspector: &stack.inspector(),
-            http: &FakeHttp::failing("no stack is recorded, so nothing may call the Realm"),
-            prompt: &Answer("no"),
-        };
-        disable(project, &realm, name, false)
-    }
-
-    /// A running Realm and its Operator.
-    fn with_stack(project: &ProjectLayout) -> FakeStack {
-        crate::token::keep_for_test(project);
+    /// Records a Host that this folder started.
+    fn record_host(project: &ProjectLayout) {
         RuntimeState {
             native_runtime: true,
             spacetime: Some(ProcessRecord {
@@ -487,129 +349,25 @@ pub(crate) mod tests {
         }
         .save(&project.state_file())
         .unwrap();
-        FakeStack::new()
-            .with_process(42, "native host")
-            .with_port(3000)
-    }
-
-    /// The answer of a Realm that has these tables.
-    fn tables(names: &[&str]) -> [String; 1] {
-        let rows: Vec<_> = names.iter().map(|name| [name]).collect();
-        [serde_json::json!([{"schema": {}, "rows": rows}]).to_string()]
-    }
-
-    fn teardown_calls(http: &FakeHttp) -> Vec<String> {
-        http.requests()
-            .into_iter()
-            .filter(|request| request.url.ends_with("/call/teardown_package"))
-            .map(|request| {
-                assert_eq!(request.body, r#"["greeter"]"#);
-                assert!(request.bearer.is_some(), "teardown is an Operator call");
-                request.url
-            })
-            .collect()
     }
 
     #[test]
-    fn with_a_running_realm_disable_tears_down_twice_before_the_move() {
-        let tmp = TempDir::new().unwrap();
-        let project = checkout(&tmp);
-        installed(&tmp, &project, "greeter");
-        let stack = with_stack(&project);
-        let runner = stack.runner();
-        let http = FakeHttp::answering("/sql", &tables(&["game_config", "pkg_greetings_log"]));
-        let realm = Realm {
-            runner: &runner,
-            inspector: &stack.inspector(),
-            http: &http,
-            prompt: &Answer("yes"),
-        };
-
-        disable(&project, &realm, "greeter", false).unwrap();
-
-        let calls = teardown_calls(&http);
-        assert_eq!(calls.len(), 2, "{calls:?}");
-        assert!(calls
-            .iter()
-            .all(|call| call.contains("/database/lyracore/")));
-        assert!(project.packages_disabled_dir().join("greeter").is_dir());
-    }
-
-    #[test]
-    fn disabling_a_data_package_with_a_running_stack_only_moves_the_folder() {
+    fn disabling_a_data_package_of_a_realm_with_data_only_moves_the_folder() {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         let data = project.packages_dir().join("greeter/data");
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(data.join("sample.json"), "{}").unwrap();
-        let stack = with_stack(&project);
-        let http = FakeHttp::failing("data-only disable must not reach the Realm");
-        let realm = Realm {
-            runner: &stack.runner(),
-            inspector: &stack.inspector(),
-            http: &http,
-            prompt: &Answer("no"),
-        };
+        std::fs::create_dir_all(project.data_dir()).unwrap();
+        record_host(&project);
 
-        disable(&project, &realm, "greeter", false).unwrap();
+        disable(&project, "greeter").unwrap();
 
-        assert!(http.requests().is_empty());
         assert!(!data.exists());
         assert!(project
             .packages_disabled_dir()
             .join("greeter/data/sample.json")
             .is_file());
-    }
-
-    #[test]
-    fn a_refused_teardown_moves_nothing() {
-        let tmp = TempDir::new().unwrap();
-        let project = checkout(&tmp);
-        installed(&tmp, &project, "greeter");
-        let stack = with_stack(&project);
-        let runner = stack.runner();
-        let http = FakeHttp::refusing("teardown_package", "Character 7 is crossing between Shards")
-            .answer("/sql", &tables(&["game_config"]));
-        let realm = Realm {
-            runner: &runner,
-            inspector: &stack.inspector(),
-            http: &http,
-            prompt: &Answer("yes"),
-        };
-
-        let error = disable(&project, &realm, "greeter", true)
-            .unwrap_err()
-            .to_string();
-
-        assert!(error.contains("crossing between Shards"), "{error}");
-        assert!(error.contains("Nothing was moved"), "{error}");
-        assert_eq!(
-            teardown_calls(&http).len(),
-            1,
-            "teardown stops at the first Refusal"
-        );
-        assert!(project.packages_dir().join("greeter").is_dir());
-    }
-
-    #[test]
-    fn an_answer_other_than_yes_tears_down_nothing_and_moves_nothing() {
-        let tmp = TempDir::new().unwrap();
-        let project = checkout(&tmp);
-        installed(&tmp, &project, "greeter");
-        let stack = with_stack(&project);
-        let runner = stack.runner();
-        let http = FakeHttp::answering("/sql", &tables(&["game_config"]));
-        let realm = Realm {
-            runner: &runner,
-            inspector: &stack.inspector(),
-            http: &http,
-            prompt: &Answer("no"),
-        };
-
-        assert!(disable(&project, &realm, "greeter", false).is_err());
-
-        assert!(teardown_calls(&http).is_empty());
-        assert!(project.packages_dir().join("greeter").is_dir());
     }
 
     /// Install `name` from a folder outside the checkout, the way an operator would, so every
@@ -634,7 +392,7 @@ pub(crate) mod tests {
         let enabled = project.packages_dir().join("greeter");
         let disabled = project.packages_disabled_dir().join("greeter");
 
-        disable_without_stack(&project, "greeter").unwrap();
+        disable(&project, "greeter").unwrap();
 
         assert!(!enabled.exists(), "the build must not still see it");
         assert!(disabled.join("src/mod.rs").is_file());
@@ -659,7 +417,7 @@ pub(crate) mod tests {
         installed(&tmp, &project, "greeter");
         let before = ProvenanceStamp::read(&project.packages_dir().join("greeter")).unwrap();
 
-        disable_without_stack(&project, "greeter").unwrap();
+        disable(&project, "greeter").unwrap();
         let disabled = project.packages_disabled_dir().join("greeter");
         assert_eq!(ProvenanceStamp::read(&disabled), Some(before.clone()));
         assert_eq!(
@@ -704,8 +462,8 @@ pub(crate) mod tests {
         let error = enable(&project, "greeter").unwrap_err();
         assert!(error.to_string().contains("already enabled"), "{error}");
 
-        disable_without_stack(&project, "greeter").unwrap();
-        let error = disable_without_stack(&project, "greeter").unwrap_err();
+        disable(&project, "greeter").unwrap();
+        let error = disable(&project, "greeter").unwrap_err();
         assert!(error.to_string().contains("already disabled"), "{error}");
     }
 
@@ -715,7 +473,7 @@ pub(crate) mod tests {
         let project = checkout(&tmp);
         installed(&tmp, &project, "greeter");
 
-        let error = disable_without_stack(&project, "absent").unwrap_err();
+        let error = disable(&project, "absent").unwrap_err();
         assert!(error.to_string().contains("packages list"), "{error}");
 
         std::fs::rename(
@@ -723,7 +481,7 @@ pub(crate) mod tests {
             project.packages_dir().join("my-package"),
         )
         .unwrap();
-        let error = disable_without_stack(&project, "my_package").unwrap_err();
+        let error = disable(&project, "my_package").unwrap_err();
         assert!(error.to_string().contains("'my-package'"), "{error}");
         assert!(
             project.packages_dir().join("my-package").is_dir(),
@@ -745,64 +503,44 @@ pub(crate) mod tests {
         }
         let rust = project.packages_dir().join("greeter/src/mod.rs");
         std::fs::write(&rust, "pub fn install() {}\n").unwrap();
-        let stack = with_stack(&project);
-        let http = FakeHttp::new();
-        let realm = Realm {
-            runner: &stack.runner(),
-            inspector: &stack.inspector(),
-            http: &http,
-            prompt: &Answer("yes"),
-        };
+        record_host(&project);
 
-        let error = disable(&project, &realm, "greeter", true)
-            .unwrap_err()
-            .to_string();
+        let error = disable(&project, "greeter").unwrap_err().to_string();
 
-        assert!(error.contains("build a new one"), "{error}");
-        assert!(http.requests().is_empty(), "{:?}", http.requests());
+        assert!(error.contains("cannot take over a Realm"), "{error}");
         assert!(rust.is_file());
-        disable(&project, &realm, "scripts", true).unwrap();
+        disable(&project, "scripts").unwrap();
         assert!(project.packages_disabled_dir().join("scripts").is_dir());
     }
 
     #[test]
-    fn a_package_stays_whole_when_the_realm_has_its_tables_or_cannot_tell() {
-        let tmp = TempDir::new().unwrap();
-        let project = checkout(&tmp);
-        installed(&tmp, &project, "greeter");
-        std::fs::create_dir_all(project.data_dir()).unwrap();
-        // The tables are gone from the folder, and nobody published that.
-        let rust = project.packages_dir().join("greeter/src/mod.rs");
-        std::fs::write(&rust, "pub fn install() {}\n").unwrap();
-        let refused = |stack: &FakeStack, http: &FakeHttp| {
-            let realm = Realm {
-                runner: &stack.runner(),
-                inspector: &stack.inspector(),
-                http,
-                prompt: &Answer("yes"),
-            };
-            let error = disable(&project, &realm, "greeter", true).unwrap_err();
-            assert!(teardown_calls(http).is_empty());
-            assert!(rust.is_file());
-            let error = error.to_string();
-            assert!(error.contains("Nothing was emptied or moved"), "{error}");
-            error
-        };
+    fn a_compiled_package_of_a_realm_with_data_stays_whole() {
+        for started in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            let project = checkout(&tmp);
+            installed(&tmp, &project, "greeter");
+            // Without tables, because the ones in the Realm can have any name.
+            let rust = project.packages_dir().join("greeter/src/mod.rs");
+            std::fs::write(&rust, "pub fn install() {}\n").unwrap();
+            if started {
+                record_host(&project);
+            } else {
+                std::fs::create_dir_all(project.data_dir()).unwrap();
+            }
 
-        let error = refused(&FakeStack::new(), &FakeHttp::new());
-        assert!(error.contains("are unknown"), "{error}");
-        assert!(error.contains("If you never published"), "{error}");
-        let stack = with_stack(&project);
-        for http in [
-            FakeHttp::refusing("/sql", "the database is closed"),
-            FakeHttp::answering("/sql", &tables(&[])),
-        ] {
-            let error = refused(&stack, &http);
-            assert!(error.contains("are unknown"), "{error}");
+            let error = disable(&project, "greeter").unwrap_err().to_string();
+
+            assert!(error.contains("this Realm has data"), "{error}");
+            assert!(rust.is_file());
+            // The command for a Package that was never published moves the folder.
+            let (_, command) = error.rsplit_once(":\n").unwrap();
+            let mut shell = std::process::Command::new("sh");
+            assert!(shell.args(["-c", command]).status().unwrap().success());
+            assert_eq!(
+                inventory(&project).unwrap()[0].state,
+                PackageState::Disabled
+            );
         }
-        let http = FakeHttp::answering("/sql", &tables(&["game_config", "pkg_greeter_log"]));
-        let error = refused(&stack, &http);
-        assert!(error.contains("pkg_greeter_log"), "{error}");
     }
 
     #[test]
@@ -812,7 +550,7 @@ pub(crate) mod tests {
         installed(&tmp, &project, "greeter");
         installed(&tmp, &project, "keeper");
         let source = tmp.path().join("sources/greeter");
-        disable_without_stack(&project, "greeter").unwrap();
+        disable(&project, "greeter").unwrap();
 
         remove(&project, &Answer("yes"), "greeter", false).unwrap();
 
@@ -848,7 +586,7 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         installed(&tmp, &project, "greeter");
-        disable_without_stack(&project, "greeter").unwrap();
+        disable(&project, "greeter").unwrap();
         let disabled = project.packages_disabled_dir().join("greeter");
         std::fs::write(disabled.join("src/mod.rs"), "// hours of local work\n").unwrap();
 
@@ -885,7 +623,7 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         installed(&tmp, &project, "greeter");
-        disable_without_stack(&project, "greeter").unwrap();
+        disable(&project, "greeter").unwrap();
         let disabled = project.packages_disabled_dir().join("greeter");
 
         let error = remove(&project, &Answer("no"), "greeter", false).unwrap_err();
@@ -985,9 +723,9 @@ pub(crate) mod tests {
         .unwrap();
         let calls_after_add = stack.rendered().len();
 
-        disable_without_stack(&project, "greeter").unwrap();
+        disable(&project, "greeter").unwrap();
         enable(&project, "greeter").unwrap();
-        disable_without_stack(&project, "greeter").unwrap();
+        disable(&project, "greeter").unwrap();
         remove(&project, &Answer("yes"), "greeter", true).unwrap();
 
         assert_eq!(

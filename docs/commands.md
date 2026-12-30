@@ -334,7 +334,7 @@ lyracore client pack --out DIR [--zip]
 lyracore packages add FOLDER|GIT-URL|NAME [--yes]
 lyracore packages update [NAME] [--yes]
 lyracore packages enable NAME
-lyracore packages disable NAME [--yes]
+lyracore packages disable NAME
 lyracore packages remove NAME [--yes]
 lyracore packages apply [DATABASE ...] [--check] [--yes] [--force-all] [--client-data PATH]
 lyracore packages config NAME [KEY [VALUE]] [--new] [--database NAME ...]
@@ -628,8 +628,7 @@ network access to the collection.
 ## `packages enable`, `disable`, `remove` — taking a Package out of the build
 
 ```bash
-./lyracore packages disable my-package        # tear down, then out of the build, still on disk
-./lyracore packages disable my-package --yes  # answer the teardown question in advance
+./lyracore packages disable my-package        # out of the build, still on disk
 ./lyracore packages enable my-package         # back into the build
 ./lyracore packages remove my-package         # delete a disabled Package, asks first
 ./lyracore packages remove my-package --yes   # answer the deletion question in advance
@@ -643,48 +642,23 @@ Packages the next build compiles.
 Both directories are on the same filesystem, so the rename is atomic and each verb undoes the other's
 move. The Provenance Stamp lives inside the folder, so it travels with the move and is never
 rewritten: a re-enabled Package still reports its Package Source and still reads as `clean` rather
-than drifted. `enable` never asks. `disable` asks before it runs Package Teardown, because teardown
-deletes the Package's rows.
+than drifted. Neither verb asks something. `disable` still takes `--yes`, which has no effect.
 
 Name collisions fail before anything moves, on the Rust identifier rather than the folder name. A
 disabled `foo_bar` cannot be enabled next to an enabled `foo-bar`, because both fold onto
 `pkg_foo_bar`.
 
-**In a Source Checkout, `disable` refuses a Package whose tables the Realm has.** The next build would have no
-such table, and the Native Host refuses rules that remove one, also an empty one. So every later publish
-would fail. `disable` empties and moves nothing then. It asks the running Realm for the tables, because
-the folder can have changed since the publish. If the Realm has data and does not run, `disable` refuses
-too. If you never published the Package, move its folder to `.lyracore/packages-disabled/` yourself.
+**`disable` refuses a Package with compiled Rust if the Realm has data.** The next build would have none of
+its tables, and the Native Host cannot remove a table from the data of a Realm, also an empty one. So every
+later publish would fail. Keep the Package, or make a new Realm without it. If you never published the
+Package, move its folder to `.lyracore/packages-disabled/` yourself. The message has the command.
 
 **A Custom Release refuses to disable a Package that it has built in.** Its rules contain the Package with
-or without the folder. After a Package Teardown, only rules without the Package can start it again, and a
-Release has no other rules. Disable the Package in the Source Checkout that builds the Release, and build
-a new Release.
+or without the folder. A new Release without the Package cannot take over a Realm that has its tables. Keep
+the Package, or make a new Realm with a Release that was built without it.
 
-**`disable` runs Package Teardown for the other compiled Packages before it moves them.** It calls
-`teardown_package`, which does these steps:
-
-- It empties the Package's tables and deletes its Package Config.
-- It stops the Package's hooks and tick passes until a build without the Package runs.
-- It makes the Package's Characters Dormant Characters. They go offline and lose their live
-  entities, and their Accounts and Characters stay.
-
-`disable` asks before the teardown, and `--yes` answers in advance. If the Realm refuses, nothing
-moves. If no Realm ever ran here, `disable` moves the folder without a teardown.
-
-For a Package without compiled Rust, `disable` moves the folder without calling Package
-Teardown. Data, Package Config, and Runtime Scripts already applied to the Realm remain in place.
-
-The off path for a Package without tables on a running Realm:
-
-```bash
-./lyracore packages disable greeter      # asks, tears down, then moves the folder
-./lyracore packages apply                # publish without its Rust and remove its artifacts
-./lyracore client sync                   # only when the Package ships client content
-```
-
-After that `packages apply`, `packages enable` and a second `packages apply` bring the Package back fresh:
-empty tables and default Package Config. Its Dormant Characters stay as they are, and the Package creates new ones.
+`disable` moves the folder of every other Package. Its data and Package Config stay in the Realm. The next
+`packages apply` removes the artifacts that it applied.
 
 **`packages remove NAME` deletes, so it has gates.** It requires the Package to be disabled already,
 and points at `packages disable` when it is not: the build has to stop compiling a Package before
@@ -982,8 +956,8 @@ If the Package Inventory contains Rust, or a target records pending Package Tear
 publishes this checkout's Module. It runs preflight and repairs schedules on each published Shard
 before continuing. Rust Packages cause a
 publish on every run, including disabled Packages whose code may still be deployed after an offline disable;
-artifact provenance does not track compiled Rust. Disable a Rust Package through
-`packages disable` before removing it so its Characters receive Package Teardown.
+artifact provenance does not track compiled Rust. If a Realm has data, `packages disable` refuses a Rust
+Package. Do not take its folder away by hand then: the Host refuses rules that remove its tables.
 
 `apply` builds the Module once for all targets. Before the first write, it asks the Host whether each
 target takes it. If one refuses, nothing changes on any of them. `--check` asks the same questions, so

@@ -369,18 +369,9 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
         Command::PackagesEnable { name } => {
             cmd::packages::lifecycle::enable(&ProjectLayout::discover()?, &name).map(|_| EXIT_OK)
         }
-        Command::PackagesDisable { name, yes } => cmd::packages::lifecycle::disable(
-            &ProjectLayout::discover()?,
-            &cmd::packages::lifecycle::Realm {
-                runner: &runner,
-                inspector: &inspector,
-                http: &http,
-                prompt: &cmd::import::TtyPrompt::packages_disable(),
-            },
-            &name,
-            yes,
-        )
-        .map(|_| EXIT_OK),
+        Command::PackagesDisable { name } => {
+            cmd::packages::lifecycle::disable(&ProjectLayout::discover()?, &name).map(|_| EXIT_OK)
+        }
         Command::PackagesApply(options) => cmd::packages::apply::run(
             &ProjectLayout::discover()?,
             &runner,

@@ -2551,8 +2551,7 @@ mod tests {
         checkout.with_rust();
         let running = std::fs::read(checkout.project.state_file()).unwrap();
         std::fs::remove_file(checkout.project.state_file()).unwrap();
-        super::super::lifecycle::tests::disable_without_stack(&checkout.project, "greeter")
-            .unwrap();
+        super::super::lifecycle::disable(&checkout.project, "greeter").unwrap();
         std::fs::write(checkout.project.state_file(), running).unwrap();
         let stack = realm();
         let http = FakeHttp::new();

@@ -84,12 +84,6 @@ impl TtyPrompt {
         }
     }
 
-    pub const fn packages_disable() -> Self {
-        Self {
-            no_terminal_remedy: "pass --yes to confirm the Package Teardown in advance",
-        }
-    }
-
     pub const fn packages_apply() -> Self {
         Self {
             no_terminal_remedy:
