@@ -1292,8 +1292,10 @@ Publishing and Operator calls use the same retained identity. The CLI names
 `.lyracore/native-owner-token` to the Host in `LYRACORE_NATIVE_OPERATOR_TOKEN`. The Host writes a
 token to that file at its first start, and lets only the owner of that token create a database. The
 CLI copies the token to its publisher configuration, `.lyracore/native-cli.toml`. Both files have
-mode `0600`. If you delete the token, the Host makes another at its next start, and that one does not
-own the Realm that you have. Native publishes target the explicit loopback URI.
+mode `0600`. If the token file is gone and `native-cli.toml` still has the token, `start` and `dev up`
+refuse and print the command that writes the file again. Without both files, the Host makes a new token at
+its next start, and that one does not own the Realm that you have. Native publishes target the explicit
+loopback URI.
 
 Native startup requires OpenSSL 3 or newer on PATH. Before starting the Host, the CLI creates a
 persistent P-256 JWT key pair in `.lyracore/native-jwt`. The directory has mode `0700`, and both

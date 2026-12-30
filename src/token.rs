@@ -201,13 +201,36 @@ pub(crate) fn retain_native_owner(
     })
 }
 
+fn publisher_holds_token(project: &crate::project::ProjectLayout) -> bool {
+    std::fs::read_to_string(project.native_cli_config())
+        .is_ok_and(|text| text.contains("spacetimedb_token"))
+}
+
+/// Refuses a start that would replace the saved Operator. Without the token file, the Host makes a new
+/// Operator, who does not own the Realm.
+pub(crate) fn require_kept(project: &crate::project::ProjectLayout) -> Result<()> {
+    if read_store(&project.token_file()).is_some() || !publisher_holds_token(project) {
+        return Ok(());
+    }
+    let [token, config] = [project.token_file(), project.native_cli_config()]
+        .map(|path| crate::cmd::packages::shell_quote(&path));
+    Err(Error::Usage(format!(
+        "{} holds no Operator token, but {} still has the one that owns this Realm. A start now would \
+         replace it with a new Operator, who does not own the Realm. Nothing was changed. Restore the \
+         token file from a copy, or write it again:\n      (umask 077; sed -n \
+         's/^spacetimedb_token = \"\\(.*\\)\"$/\\1/p' {config} > {token})",
+        project.token_file().display(),
+        project.native_cli_config().display(),
+    )))
+}
+
 /// Refuses when the configuration that `spacetime` gets holds no token. `spacetime` would then write a
 /// file without one and report only that something is forbidden.
 pub(crate) fn require_publisher(project: &crate::project::ProjectLayout) -> Result<()> {
-    let config = project.native_cli_config();
-    if std::fs::read_to_string(&config).is_ok_and(|text| text.contains("spacetimedb_token")) {
+    if publisher_holds_token(project) {
         return Ok(());
     }
+    let config = project.native_cli_config();
     // A start without the token makes a new Operator, who does not own an existing Realm.
     let remedy = if read_store(&project.token_file()).is_some() {
         format!(
