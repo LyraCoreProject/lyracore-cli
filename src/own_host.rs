@@ -148,8 +148,7 @@ mod tests {
 
     fn native_project(root: &Path) -> ProjectLayout {
         std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
-        std::fs::create_dir_all(root.join("native-host")).unwrap();
-        std::fs::write(root.join("native-host/prepare-host.py"), "").unwrap();
+        ProjectLayout::native_rules_for_test(root);
         let project = ProjectLayout::from_root(root).unwrap();
         project.ensure_dirs().unwrap();
         std::fs::write(project.native_cli_config(), "spacetimedb_token = 'fixture'").unwrap();

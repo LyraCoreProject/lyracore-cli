@@ -538,7 +538,7 @@ impl Command {
                  `{checkout}`."
             ))),
             // An old checkout can still get its own CLI.
-            (_, false) if !matches!(self, Command::Update { .. }) => project.require_native_host(),
+            (_, false) if !matches!(self, Command::Update { .. }) => project.require_native_rules(),
             _ => Ok(()),
         }
     }
@@ -1233,9 +1233,12 @@ mod tests {
     }
 
     #[test]
-    fn a_checkout_without_a_native_host_is_refused_and_can_still_update_its_cli() {
+    fn a_checkout_without_native_rules_is_refused_and_can_still_update_its_cli() {
         let tmp = tempfile::TempDir::new().unwrap();
         std::fs::write(tmp.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        // LyraCore 0.1.1 has a Native Host too. It runs a WASM Module.
+        std::fs::create_dir(tmp.path().join("native-host")).unwrap();
+        std::fs::write(tmp.path().join("native-host/prepare-host.py"), "").unwrap();
         let project = ProjectLayout::from_root(tmp.path()).unwrap();
         let every = [
             &["build", "--version", "0.1.0"][..],
@@ -1247,13 +1250,12 @@ mod tests {
         for args in every {
             let error = command(args).check_place(&project, args[0]).unwrap_err();
             assert_eq!(error.exit_code(), crate::error::EXIT_USAGE, "{args:?}");
-            assert!(error.to_string().contains("has no Native Host"), "{error}");
+            assert!(error.to_string().contains("has no native rules"), "{error}");
         }
         command(&["update"])
             .check_place(&project, "update")
             .unwrap();
-        std::fs::create_dir(tmp.path().join("native-host")).unwrap();
-        std::fs::write(tmp.path().join("native-host/prepare-host.py"), "").unwrap();
+        ProjectLayout::native_rules_for_test(tmp.path());
         for args in every {
             command(args).check_place(&project, args[0]).unwrap();
         }

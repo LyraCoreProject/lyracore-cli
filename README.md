@@ -24,9 +24,9 @@ commit pinned in `.lyracore-cli-rev`. You do not need to clone this CLI reposito
 ```
 
 Core's installer also supplies a global `lyracore` launcher that works from checkout subdirectories.
-Checkouts with `native-host/prepare-host.py` run one Native Host and one Shard. Import your world
-content before play. Use `lyracore dev status` to check the Host, game listeners and Shard.
-Stop the processes owned by the CLI with `lyracore dev down`.
+A checkout runs one Native Host and one Shard. Import your world content before play. Use
+`lyracore dev status` to check the Host, game listeners and Shard. Stop the processes owned by the CLI
+with `lyracore dev down`.
 
 A new import removes World Editor edits to spawns, patrols, gameobjects and
 imported creatures, items and spells. Items, creatures and spells created
@@ -57,7 +57,7 @@ line](docs/commands.md#update-a-project-folder).
 
 ## Older checkouts and host administration
 
-This CLI runs a Core checkout that has a Native Host. For an older checkout, use the CLI that the
+This CLI runs a Core checkout that has native rules. For a checkout of LyraCore 0.1, use the CLI that the
 checkout pins in `.lyracore-cli-rev`.
 
 `lyracore production status` inspects an explicitly named production topology without changing it.

@@ -1261,8 +1261,9 @@ Runtime files live in the git-ignored `.lyracore/` — `state.json` for the proc
 opens the logon and world listeners on ports 3724 and 8085. `--lan` changes only the two game listener
 addresses. The Host owns all three listeners.
 
-A checkout without `native-host/prepare-host.py` has no Native Host. This CLI refuses it and names the way
-out: the CLI that the checkout pins, or a newer checkout.
+A checkout of LyraCore 0.1 has no native rules: `module/examples/native_schema.rs` is missing. This CLI
+refuses it before it builds, starts or writes something, and names the way out: the CLI that the checkout
+pins, or a newer checkout. Only `update` runs there, because it gets that CLI.
 
 Startup runs preflight, publishes one Shard named `lyracore`, claims the Operator, installs its
 GUID range and sets the Realm address. It checks for an actual WoW world authentication

@@ -937,8 +937,7 @@ mod tests {
             .unwrap();
             std::fs::create_dir_all(project.datascript_types_dir()).unwrap();
             std::fs::write(project.base_snapshot_file(), "{}").unwrap();
-            std::fs::create_dir_all(root.join("native-host")).unwrap();
-            std::fs::write(root.join("native-host/prepare-host.py"), "").unwrap();
+            ProjectLayout::native_rules_for_test(root);
             crate::token::keep_for_test(&project);
             crate::state::RuntimeState {
                 native_runtime: true,

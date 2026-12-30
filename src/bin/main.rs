@@ -98,7 +98,7 @@ fn check_place(
     }
     if matches!(command, Command::Doctor) {
         return match ProjectLayout::discover() {
-            Ok(checkout) if release.is_none() => checkout.require_native_host().map(|()| None),
+            Ok(checkout) if release.is_none() => checkout.require_native_rules().map(|()| None),
             _ => Err(lyracore_cli::Error::Usage(
                 "`lyracore doctor` checks a Source Checkout. An Official Release needs no build tools; see the quickstart for what it needs at run time.".into(),
             )),

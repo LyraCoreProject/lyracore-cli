@@ -26,8 +26,7 @@ mod tests {
 
     fn native_project(tmp: &TempDir) -> ProjectLayout {
         std::fs::write(tmp.path().join("Cargo.toml"), "[workspace]\n").unwrap();
-        std::fs::create_dir_all(tmp.path().join("native-host")).unwrap();
-        std::fs::write(tmp.path().join("native-host/prepare-host.py"), "").unwrap();
+        ProjectLayout::native_rules_for_test(tmp.path());
         ProjectLayout::from_root(tmp.path()).unwrap()
     }
 

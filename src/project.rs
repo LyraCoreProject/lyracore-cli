@@ -166,6 +166,8 @@ impl ProjectLayout {
     /// package `preflight` builds under the deploy feature set.
     pub const MODULE_DIR: &'static str = "module";
     pub const MODULE_PACKAGE: &'static str = "lyracore-module";
+    /// Writes the schema of the rules. Only a checkout with native rules has it.
+    const SCHEMA_PROGRAM: &'static str = "module/examples/native_schema.rs";
     /// The Cargo feature `publish` bakes in. `module/src/debug.rs` is only ever compiled by a
     /// publish (or by `preflight`), and a plain build omits it — which makes `publish` report a
     /// FALSE "Removed table" breaking change and abort.
@@ -449,19 +451,23 @@ impl ProjectLayout {
         self.state_dir.join("native-host/SpacetimeDB")
     }
 
-    pub fn has_native_host(&self) -> bool {
-        self.release.is_some() || self.root.join("native-host/prepare-host.py").is_file()
-    }
-
-    pub fn require_native_host(&self) -> Result<()> {
-        if self.has_native_host() {
+    /// Refuses a checkout of LyraCore 0.1. Its Host runs a WASM Module.
+    pub fn require_native_rules(&self) -> Result<()> {
+        if self.release.is_some() || self.root.join(Self::SCHEMA_PROGRAM).is_file() {
             return Ok(());
         }
         Err(Error::Usage(format!(
-            "{} has no Native Host, and this LyraCore CLI runs only a checkout that has one. Use \
+            "{} has no native rules, and this LyraCore CLI runs only a checkout that has them. Use \
              the CLI that the checkout pins in `.lyracore-cli-rev`, or take a newer checkout.",
             self.root.display()
         )))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_rules_for_test(root: &Path) {
+        let program = root.join(Self::SCHEMA_PROGRAM);
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(program, "").unwrap();
     }
 
     pub fn module_dir(&self) -> PathBuf {

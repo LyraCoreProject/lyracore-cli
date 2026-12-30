@@ -636,7 +636,7 @@ mod tests {
     fn native_workspace(tmp: &TempDir, toolchain: Option<&str>) -> ProjectLayout {
         let project = workspace(tmp);
         std::fs::create_dir(tmp.path().join("native-host")).unwrap();
-        std::fs::write(tmp.path().join("native-host/prepare-host.py"), "").unwrap();
+        ProjectLayout::native_rules_for_test(tmp.path());
         if let Some(toolchain) = toolchain {
             std::fs::write(
                 tmp.path().join("native-host/rust-toolchain.toml"),

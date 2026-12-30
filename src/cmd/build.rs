@@ -696,7 +696,7 @@ mod tests {
             &root.join("native-host/rust-toolchain.toml"),
             &format!("[toolchain]\nchannel = \"{FAKE_RUST_VERSION}\"\n"),
         );
-        write(&root.join("native-host/prepare-host.py"), "");
+        ProjectLayout::native_rules_for_test(root);
         write(
             &root.join("datascripts/package.json"),
             r#"{"engines":{"bun":"1.4.3"}}"#,

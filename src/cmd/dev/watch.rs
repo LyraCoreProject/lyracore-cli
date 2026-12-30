@@ -951,7 +951,7 @@ mod tests {
             )
             .unwrap();
             fs::create_dir_all(root.join("native-host")).unwrap();
-            fs::write(root.join("native-host/prepare-host.py"), "").unwrap();
+            ProjectLayout::native_rules_for_test(root);
             fs::write(
                 root.join("native-host/rust-toolchain.toml"),
                 "[toolchain]\nchannel = \"1.97.1\"\n",

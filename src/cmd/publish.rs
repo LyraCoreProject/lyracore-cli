@@ -614,8 +614,7 @@ mod tests {
              Filter::Sql(\"SELECT * FROM game_character WHERE owner_identity = :sender\");\n",
         )
         .unwrap();
-        std::fs::create_dir_all(root.join("native-host")).unwrap();
-        std::fs::write(root.join("native-host/prepare-host.py"), "").unwrap();
+        ProjectLayout::native_rules_for_test(root);
         ProjectLayout::from_root(root).unwrap()
     }
 

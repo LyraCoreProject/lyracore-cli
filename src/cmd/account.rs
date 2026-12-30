@@ -289,8 +289,7 @@ mod tests {
 
     fn native_project(tmp: &TempDir) -> ProjectLayout {
         std::fs::write(tmp.path().join("Cargo.toml"), "[workspace]\n").unwrap();
-        std::fs::create_dir(tmp.path().join("native-host")).unwrap();
-        std::fs::write(tmp.path().join("native-host/prepare-host.py"), "").unwrap();
+        ProjectLayout::native_rules_for_test(tmp.path());
         let project = ProjectLayout::from_root(tmp.path()).unwrap();
         crate::token::keep_for_test(&project);
         project
