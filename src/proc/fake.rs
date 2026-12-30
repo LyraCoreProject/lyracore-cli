@@ -44,6 +44,7 @@ struct Inner {
     failure_cures: Vec<(String, String)>,
     /// Canned stdout, keyed by a substring of the rendered command. Overrides the defaults below.
     stdouts: HashMap<String, String>,
+    stderrs: HashMap<String, String>,
     /// The working copy a `git clone` on this stack produces. See [`FakeStack::with_git_clone`].
     git_clone: Option<PathBuf>,
     /// A spawn whose render matches `needle` (0) models a version-manager shim's `exec` (#431):
@@ -143,6 +144,16 @@ impl FakeStack {
             .unwrap()
             .stdouts
             .insert(needle.to_string(), stdout.to_string());
+        self
+    }
+
+    /// What a command that contains `needle` writes on stderr, for a caller that reads it.
+    pub fn with_stderr(self, needle: &str, stderr: &str) -> Self {
+        self.0
+            .lock()
+            .unwrap()
+            .stderrs
+            .insert(needle.to_string(), stderr.to_string());
         self
     }
 
@@ -522,6 +533,23 @@ impl ProcessRunner for FakeProcessRunner {
             std::fs::write(dir.join(crate::rules::cargo_name()), "tuned rules")?;
         }
         Ok(())
+    }
+
+    fn run_streaming_observing_stderr(
+        &self,
+        cmd: &CommandSpec,
+        observe: &mut dyn FnMut(&str),
+    ) -> Result<()> {
+        let result = self.run_streaming(cmd);
+        let render = cmd.render();
+        let stderrs = self.0.lock().unwrap().stderrs.clone();
+        for (_, text) in stderrs
+            .iter()
+            .filter(|(needle, _)| render.contains(*needle))
+        {
+            text.lines().for_each(&mut *observe);
+        }
+        result
     }
 
     fn run_streaming_stderr(&self, cmd: &CommandSpec) -> Result<String> {
