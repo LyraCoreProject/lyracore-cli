@@ -72,6 +72,20 @@ fn publisher_holds_token(project: &crate::project::ProjectLayout) -> bool {
         .is_ok_and(|text| text.contains("spacetimedb_token"))
 }
 
+/// Whether that configuration, which is TOML, has a token that a shell command can read. Every token of
+/// a Host is one. An empty value or a string with an escape is not.
+fn publisher_token_is_readable(project: &crate::project::ProjectLayout) -> bool {
+    let config = std::fs::read_to_string(project.native_cli_config()).unwrap_or_default();
+    let token = config.lines().find_map(|line| {
+        let value = line.trim_start().strip_prefix("spacetimedb_token")?;
+        let value = value.trim_start().strip_prefix('=')?.trim_start();
+        let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        value[1..].split_once(quote).map(|(token, _)| token)
+    });
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+    token.is_some_and(|token| token.len() >= MIN_TOKEN_LEN && token.chars().all(plain))
+}
+
 /// Refuses what would start the Realm and replace the saved Operator. Without the token file, the Host
 /// makes a new Operator, who does not own the Realm.
 pub(crate) fn require_kept(project: &crate::project::ProjectLayout) -> Result<()> {
@@ -80,11 +94,20 @@ pub(crate) fn require_kept(project: &crate::project::ProjectLayout) -> Result<()
     }
     let [token, config] = [project.token_file(), project.native_cli_config()]
         .map(|path| crate::cmd::packages::shell_quote(&path));
+    let again = if publisher_token_is_readable(project) {
+        // It writes nothing if it finds no token.
+        format!(
+            ", or write it again:\n      (umask 077; token=$(sed -n \"s/^[[:space:]]*spacetimedb_token\
+             [[:space:]]*=[[:space:]]*[\\\"']\\([[:alnum:]_.-]*\\)[\\\"'].*/\\1/p\" {config}); \
+             [ -n \"$token\" ] && echo \"$token\" > {token})"
+        )
+    } else {
+        ".".into()
+    };
     Err(Error::Usage(format!(
         "{} holds no Operator token, but {} still has the one that owns this Realm. A start now would \
          replace it with a new Operator, who does not own the Realm. Before you start it, restore the \
-         token file from a copy, or write it again:\n      (umask 077; sed -n \
-         's/^spacetimedb_token = \"\\(.*\\)\"$/\\1/p' {config} > {token})",
+         token file from a copy{again}",
         project.token_file().display(),
         project.native_cli_config().display(),
     )))
@@ -164,11 +187,49 @@ fn persist(path: &Path, token: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proc::fake::FAKE_TOKEN;
     use tempfile::TempDir;
 
     fn project(tmp: &TempDir) -> crate::project::ProjectLayout {
         std::fs::write(tmp.path().join("Cargo.toml"), "[workspace]\n").unwrap();
         crate::project::ProjectLayout::from_root(tmp.path()).unwrap()
+    }
+
+    #[test]
+    fn the_command_for_a_lost_token_file_writes_the_token_or_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let project = project(&tmp);
+        std::fs::create_dir_all(&project.state_dir).unwrap();
+        let refusal = || require_kept(&project).unwrap_err().to_string();
+        let run = |message: &str| {
+            let (_, command) = message.rsplit_once("again:\n").unwrap();
+            let mut shell = std::process::Command::new("sh");
+            shell.args(["-c", command]).status().unwrap().success()
+        };
+
+        for config in [
+            format!("spacetimedb_token = \"{FAKE_TOKEN}\"\n"),
+            format!("spacetimedb_token=\"{FAKE_TOKEN}\""),
+            format!("# mine\n\tspacetimedb_token\t= '{FAKE_TOKEN}' # \"kept\"\n"),
+        ] {
+            std::fs::write(project.native_cli_config(), &config).unwrap();
+            assert!(run(&refusal()), "{config}");
+            let written = std::fs::read_to_string(project.token_file()).unwrap();
+            assert_eq!(written, format!("{FAKE_TOKEN}\n"), "{config}");
+            std::fs::remove_file(project.token_file()).unwrap();
+        }
+
+        let message = refusal();
+        for config in [
+            "spacetimedb_token = \"\"",
+            "spacetimedb_token = \"\"\"\na-token-on-its-own-line\"\"\"",
+        ] {
+            std::fs::write(project.native_cli_config(), config).unwrap();
+            assert!(!refusal().contains("again"), "{config}");
+            // The file changed after the message.
+            assert!(!run(&message), "{config}");
+            assert!(!project.token_file().exists(), "{config}");
+        }
     }
 
     #[test]
