@@ -421,8 +421,25 @@ impl Reload {
         } = result?;
         let build = total.elapsed();
         let client = Client::new(project, inspector, http)?;
+        let server = project.stdb_uri();
         let pause = if let Some(host) = &mut self.host {
-            let (changed, pause) = match step("waiting for the Host to install the rules", || client.install(host,kind,&source,&artifact)) {
+            let mut install = || {
+                step("waiting for the Host to install the rules", || {
+                    client.install(host, kind, &source, &artifact)
+                })
+            };
+            let installed = if kind == "whole" {
+                rules::replacing(
+                    project,
+                    &server,
+                    ProjectLayout::DATABASE,
+                    &artifact,
+                    install,
+                )
+            } else {
+                install()
+            };
+            let (changed, pause) = match installed {
                 Ok(receipt) => receipt,
                 Err(error) if kind!="whole" && client.status().is_ok_and(|status|status==*host) => {
                     eprintln!("Patch refused, rebuilding whole rules. {error}");
@@ -440,7 +457,9 @@ impl Reload {
             pause
         } else {
             self.host = Some(step("waiting for the Host to create the Shard", || {
-                client.create(&artifact)
+                rules::replacing(project, &server, ProjectLayout::DATABASE, &artifact, || {
+                    client.create(&artifact)
+                })
             })?);
             0
         };
