@@ -230,8 +230,8 @@ fn place(
     Ok(())
 }
 
-/// Moves the good rules of an older `dev watch` to the others, while no Host runs. A Shard whose rules
-/// are missing stays closed.
+/// Moves the rules of an older `dev watch` to the others, while no Host runs. A Shard whose rules are
+/// missing stays closed, so rules that the Host would refuse stay where they are.
 pub(crate) fn take_over_dev_rules(project: &ProjectLayout) -> Result<()> {
     let (old, rules) = (
         project.state_dir.join("dev-native-rules"),
@@ -241,18 +241,31 @@ pub(crate) fn take_over_dev_rules(project: &ProjectLayout) -> Result<()> {
     if !old.is_dir() {
         return Ok(());
     }
+    let mut refused = Vec::new();
     for entry in fs::read_dir(&old)? {
         let entry = entry?;
         let place = rules.join(entry.file_name());
-        if is_placed(&entry.path(), &entry.file_name().to_string_lossy()) {
-            // The Host used the old folder until now, so a database holds the receipt from there.
-            if place.exists() {
-                fs::remove_dir_all(&place)?;
-            }
-            fs::rename(entry.path(), place)?;
+        // An older `dev watch` left folders that others can read.
+        let _ = crate::project::restrict_state_dir(&entry.path());
+        if !is_placed(&entry.path(), &entry.file_name().to_string_lossy()) {
+            refused.push(entry.path().display().to_string());
+            continue;
         }
+        // The Host used the old folder until now, so a database holds the receipt from there.
+        if place.exists() {
+            fs::remove_dir_all(&place)?;
+        }
+        fs::rename(entry.path(), place)?;
     }
-    fs::remove_dir_all(old)?;
+    if refused.is_empty() {
+        fs::remove_dir(old)?;
+    } else {
+        eprintln!(
+            "The Host cannot use these rules of an older `dev watch`, so they stay where they are:\n  {}\n\
+             If the Realm starts, it does not need them, and you can delete them.",
+            refused.join("\n  ")
+        );
+    }
     Ok(())
 }
 

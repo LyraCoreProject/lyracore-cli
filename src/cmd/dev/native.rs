@@ -1180,13 +1180,17 @@ mod tests {
         });
         fs::rename(&rules, &old).unwrap();
         fs::remove_file(old.join(&damaged).join("receipt.json")).unwrap();
+        let readable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        fs::set_permissions(old.join(&first), readable).unwrap();
         // A publish of the newer CLI put these rules there, and the Host of the older one missed them.
         fs::write(&library, "second").unwrap();
         crate::rules::stage(&dev.project, &library, "source", None).unwrap();
 
         up(&mut dev, &FakeStack::new()).unwrap();
 
-        assert!(!old.exists());
+        // Nobody can make the damaged rules again, so only the user deletes them.
+        assert!(old.join(&damaged).is_dir());
+        assert_eq!(fs::read_dir(&old).unwrap().count(), 1);
         assert!(!rules.join(damaged).exists());
         for digest in [first, second] {
             let receipt = fs::read_to_string(rules.join(digest).join("receipt.json")).unwrap();
