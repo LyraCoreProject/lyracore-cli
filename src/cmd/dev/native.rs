@@ -1217,6 +1217,7 @@ mod tests {
         dev.down(&stack.runner(), &stack.inspector(), false)
             .unwrap();
         fs::remove_file(dev.project.token_file()).unwrap();
+        fs::create_dir_all(dev.project.state_dir.join("native-data/replicas/1")).unwrap();
         let calls = stack.calls().len();
 
         let mut again = DevManager::new(dev.project).unwrap();
