@@ -61,14 +61,14 @@ commands! {
     "doctor", "doctor", "Check prerequisites for dev up.";
     "build", "build [--version VERSION] [--out DIR] [--editor DIR]", "Make a Release for this machine from a Source Checkout: the Native Host, the Module with debug_reducers and the enabled Packages' Rust, the importer, Bun and a private SpacetimeDB CLI. Writes a .tar.gz under target/lyracore-release/ unless --out names another folder. --editor DIR includes a prebuilt Meld binary and its licences.";
     "init", "init FOLDER [--http-port PORT]", "Make a project folder for this Release. HTTP listens on loopback only (default port 3000). Run the Release commands inside it.";
-    "start", "start [--lan IP] [--foreground]", "Start a Release's Realm from its project folder, with the Release's prebuilt Native Host and Module. --lan serves game clients on a private address. --foreground stays until the Native Host ends, for a service.";
+    "start", "start [--lan IP | --vpn IP] [--foreground]", "Start a Release's Realm from its project folder, with the Release's prebuilt Native Host and Module. --lan serves game clients on a private address, --vpn on a VPN address in 100.64.0.0/10. --foreground stays until the Native Host ends, for a service.";
     "stop", "stop [--forget]", "Stop the Realm that start started. --forget drops the process records without signalling them.";
     "status", "status", "Report the Realm's Native Host, listeners and Shard.";
     "logs", "logs [--all]", "Show the last 100 lines (up to 64 KiB) of the Native Host log. --all streams the complete file.";
     "bindings", "bindings [--check]", "Prepare Gateway Rust bindings outside the source tree. --check reports freshness as JSON without generating files.";
     "preflight", "preflight", "Validate the deploy build, schema, filters and artifact identities offline.";
     "publish", "publish [DATABASE ...] [--skip-preflight] [--server URL]", "Publish the Module. Native checkouts accept an explicit loopback HTTP URL with --server and use their private publisher credential. --skip-preflight skips the offline checks. Legacy checkouts retain their upgrade Gates. Data-wiping flags are refused.";
-    "dev up", "dev up [--single] [--lan IP]", "Start the local Realm. Native Host checkouts use one Shard; older checkouts support --single. --lan serves game clients on a private address.";
+    "dev up", "dev up [--single] [--lan IP | --vpn IP]", "Start the local Realm. Native Host checkouts use one Shard; older checkouts support --single. --lan serves game clients on a private address, --vpn on a VPN address in 100.64.0.0/10.";
     "dev watch", "dev watch [--whole]", "Start or reuse a local Native Host with Development reload and watch Module source. An edit to function bodies builds only those functions; --whole builds the whole Module on every edit. Requires native-host/dev-reload.patch. The Host refuses changes it cannot apply under open World Sessions. Ctrl+C leaves the Host running; dev down stops it.";
     "dev status", "dev status", "Report local processes, listeners and published Shards.";
     "dev logs", "dev logs [spacetime|gateway] [--all]", "Show the last 100 lines (up to 64 KiB) per log. --all streams the complete files.";
