@@ -1,0 +1,49 @@
+name: Round watch
+
+# Patches the creature round of a trial branch under `dev watch`. Never merged.
+on:
+  push:
+    branches: [ci/round-watch]
+
+concurrency:
+  group: round-watch
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: LyraCoreProject/LyraCore
+          ref: ci/round-trial-audit
+          path: core
+      # The Host of one commit with the same native-host/, from the workflow "Native images".
+      - name: Fetch the Host
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 52709521129 -R LyraCoreProject/LyraCore -D image
+          (cd image/host-* && sha256sum -c SHA256SUMS)
+          install -m 755 image/host-*/spacetimedb-standalone spacetimedb-standalone
+      - name: Install the tools a Source Checkout needs
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal --target wasm32-unknown-unknown
+          curl -sSf https://install.spacetimedb.com | sh -s -- -y
+          "$HOME/.local/bin/spacetime" version install 2.14.0
+          "$HOME/.local/bin/spacetime" version use 2.14.0
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          nproc; free -m; df -h .
+      - run: cargo +1.97.1 build --release --locked
+      - name: Patch the creature round
+        run: |
+          mkdir -p scratch
+          python3 -B tests/round_watch.py target/release/lyracore core spacetimedb-standalone scratch
