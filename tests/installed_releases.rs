@@ -386,7 +386,10 @@ fn the_next_line_requires_consent_and_yes_allows_scripts() {
     let shown = text(&output.stdout);
     assert!(shown.contains("LyraCore 0.2.0 is out"), "{shown}");
     assert!(shown.contains("new import of the world"), "{shown}");
-    assert!(shown.contains("what you keep and lose"), "{shown}");
+    assert!(
+        shown.contains("Read the release notes of LyraCore 0.2.0"),
+        "{shown}"
+    );
     assert!(
         shown.contains("Nothing changed") && shown.contains("--yes"),
         "{shown}"
