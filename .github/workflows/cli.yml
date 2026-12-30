@@ -26,7 +26,9 @@ jobs:
           curl --fail --location --retry 3 --output "$RUNNER_TEMP/spacetime.tar.gz" \
             "https://github.com/clockworklabs/SpacetimeDB/releases/download/v$VERSION/spacetime-x86_64-unknown-linux-gnu.tar.gz"
           echo "$SHA256  $RUNNER_TEMP/spacetime.tar.gz" | sha256sum --check --strict
-          tar --extract --gzip --file "$RUNNER_TEMP/spacetime.tar.gz" --directory "$RUNNER_TEMP" spacetimedb-cli
+          # `spacetime start` hands its flags to the standalone beside it.
+          tar --extract --gzip --file "$RUNNER_TEMP/spacetime.tar.gz" --directory "$RUNNER_TEMP" \
+            spacetimedb-cli spacetimedb-standalone
           # One at a time, because a new process holds the files and locks of the other tests for a moment.
           cargo +1.93.0 test --locked --lib -- --test-threads=1
       - run: rustup toolchain install 1.85.0 --profile minimal

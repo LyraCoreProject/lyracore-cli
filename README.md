@@ -82,7 +82,8 @@ python3 -m unittest discover -s deploy -p 'test_*.py'
 Unit tests use fake process adapters and temporary directories. Checkout-update integration tests
 also invoke the built CLI and Git against disposable local repositories, without network access.
 No test starts a real realm or administers a host service. When `LYRACORE_TEST_SPACETIME` names a
-`spacetimedb-cli`, the fakes also ask it whether it takes each command. CI does that.
+`spacetimedb-cli` with its `spacetimedb-standalone` beside it, the fakes also ask it whether it takes
+each command. CI does that.
 
 [Core contract ownership](docs/contract-ownership.md) records the interfaces needed to remove the
 remaining artifact-format and import-verification duplication without losing checks.
