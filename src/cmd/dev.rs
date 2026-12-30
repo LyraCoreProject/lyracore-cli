@@ -895,11 +895,11 @@ impl DevManager {
         let Some(record) = self.state.record(component) else {
             return Ok(());
         };
-        // Reap first: where `ps` gives the identity, an ended child still has one.
+        let live = inspector.identity(record.pid)?;
+        // Reap last, so that a child that ends meanwhile is reaped too. Where `ps` gives the identity, an
+        // ended child still has one.
         let alive = !inspector.reap_exited(record.pid)
-            && inspector
-                .identity(record.pid)?
-                .is_some_and(|live| start_signature(&live) == start_signature(&record.identity));
+            && live.is_some_and(|live| start_signature(&live) == start_signature(&record.identity));
         if alive {
             Ok(())
         } else {
@@ -1750,6 +1750,70 @@ mod tests {
             !RealProcessInspector.reap_exited(pid),
             "the wait must have reaped it"
         );
+    }
+
+    /// The Host ends right after the first question about it.
+    struct EndsMeanwhile(std::cell::Cell<Option<std::process::Child>>);
+
+    impl EndsMeanwhile {
+        fn end(&self) {
+            use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
+            if let Some(mut host) = self.0.take() {
+                host.kill().unwrap();
+                // Leaves the child for the CLI to reap.
+                let ended = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+                waitid(WaitId::Pid(Pid::from_child(&host)), ended).unwrap();
+            }
+        }
+    }
+
+    impl ProcessInspector for EndsMeanwhile {
+        fn identity(&self, pid: u32) -> Result<Option<String>> {
+            let found = crate::proc::RealProcessInspector.identity(pid);
+            self.end();
+            found
+        }
+        fn reap_exited(&self, pid: u32) -> bool {
+            let reaped = crate::proc::RealProcessInspector.reap_exited(pid);
+            self.end();
+            reaped
+        }
+        fn legacy_identity(&self, _: u32) -> Result<Option<String>> {
+            unreachable!()
+        }
+        fn serving(&self, _: &str, _: u16) -> bool {
+            unreachable!()
+        }
+        fn listens(&self, _: u32, _: &str, _: u16) -> bool {
+            unreachable!()
+        }
+        fn this_user_listens(&self, _: &str, _: u16) -> bool {
+            unreachable!()
+        }
+        fn world_ready(&self, _: &str, _: u16) -> bool {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_host_that_ends_while_the_start_looks_at_it_is_reaped() {
+        use crate::proc::RealProcessInspector;
+        let tmp = TempDir::new().unwrap();
+        let mut dev = DevManager::new(project(&tmp)).unwrap();
+        let mut sleep = std::process::Command::new("sleep");
+        let host = sleep.arg("60").spawn().unwrap();
+        let pid = host.id();
+        let identity = RealProcessInspector.identity(pid).unwrap().unwrap();
+        dev.state.spacetime = Some(ProcessRecord { pid, identity });
+
+        let inspector = EndsMeanwhile(Some(host).into());
+        let error = dev.still_running(Component::Spacetime, &inspector);
+
+        assert!(error
+            .unwrap_err()
+            .to_string()
+            .contains("exited during startup"));
+        assert!(!RealProcessInspector.reap_exited(pid));
     }
 
     #[test]
