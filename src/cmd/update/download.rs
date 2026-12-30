@@ -119,7 +119,7 @@ pub fn next(
     if next_line {
         println!(
             "LyraCore {target} is out. Moving to it needs a new import of the world. \
-             LyraCore {target} shows what you keep and lose before it changes anything."
+             Read the release notes of LyraCore {target} before you update."
         );
         if wish.check {
             println!("This check changed nothing.");

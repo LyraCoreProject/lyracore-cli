@@ -175,12 +175,20 @@ pub struct DevManager {
     /// diagnostics false-alarm a healthy one (core #541). Zero = no spawn this run (reuse paths):
     /// verify reads the whole file, the pre-fix behavior, which is right for a log we didn't add to.
     gateway_log_start: u64,
+    /// Whether `lyracore update` runs this, in a folder that is between two Releases.
+    updating: bool,
 }
 
 impl DevManager {
     pub fn new(project: ProjectLayout) -> Result<Self> {
         let state = RuntimeState::load(&project.state_file())?;
         Ok(Self::with_state(project, state))
+    }
+
+    pub(crate) fn for_update(project: ProjectLayout) -> Result<Self> {
+        let mut dev = Self::new(project)?;
+        dev.updating = true;
+        Ok(dev)
     }
 
     /// For `dev down --forget`, which exists to recover from bad state: a state file that cannot
@@ -208,6 +216,7 @@ impl DevManager {
             native_timeout: NATIVE_STARTUP_TIMEOUT,
             shutdown_timeout: SHUTDOWN_TIMEOUT,
             gateway_log_start: 0,
+            updating: false,
         }
     }
 
@@ -285,6 +294,11 @@ impl DevManager {
     ) -> Result<ReleaseStart> {
         // A second start must not rotate the log while the first is launching its Host.
         let _lock = RealmStartLock::acquire(&self.project.state_dir)?;
+        // An update can have run since this command looked at the folder.
+        if let Some(release) = self.project.release().filter(|_| !self.updating) {
+            crate::cmd::update::project::require_finished(&self.project)?;
+            crate::cmd::init::require_made_by(&self.project, release)?;
+        }
         let mut spawned = None;
         let result = self.up_native_tracking_spawn(
             runner,

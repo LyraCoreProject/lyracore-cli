@@ -861,7 +861,7 @@ impl Update<'_> {
     }
 
     fn dev(&self) -> Result<DevManager> {
-        DevManager::new(ProjectLayout::from_project_folder(
+        DevManager::for_update(ProjectLayout::from_project_folder(
             &self.project.root,
             self.release.clone(),
         )?)
@@ -1826,6 +1826,33 @@ mod tests {
         realm.assert_back_at_the_old_release();
         assert_eq!(realm.saved("failed"), "new data");
         assert_eq!(realm.old_starts(), ["start"]);
+    }
+
+    #[test]
+    fn a_start_that_waited_for_an_update_does_not_go_on_with_the_old_release() {
+        let realm = Realm::stopped();
+        // This `lyracore start` of 0.1.0 has looked at the folder, and an update comes first.
+        let start = || {
+            let mut dev = realm.dev("0.1.0");
+            let http = FakeHttp::new();
+            let started = dev.up(
+                &realm.stack.runner(),
+                &realm.stack.inspector(),
+                &http,
+                ClientBind::Loopback,
+                Topology::Single,
+            );
+            assert!(
+                http.requests().is_empty(),
+                "nothing was started or published"
+            );
+            assert_eq!(realm.state().spacetime, None);
+            started.unwrap_err().to_string()
+        };
+        realm.update("0.1.1", Publish::Works).unwrap();
+        assert!(start().contains("LyraCore 0.1.1"));
+        fs::write(journal_file(&realm.project("0.1.1")), "{}").unwrap();
+        assert!(start().contains("did not finish"));
     }
 
     #[test]
