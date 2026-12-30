@@ -337,9 +337,13 @@ impl Update<'_> {
             println!("The data that failed updates left is in {failed}. No update deletes it.");
         }
         if !self.backup.has_data()? {
-            self.commit()?;
-            println!("This Realm never started. The folder now runs LyraCore {to}.");
-            return Ok(());
+            let _starting = self.lock_start()?;
+            // The first start makes the data under this lock.
+            if !self.backup.has_data()? {
+                self.commit()?;
+                println!("This Realm never started. The folder now runs LyraCore {to}.");
+                return Ok(());
+            }
         }
         let host = self.host()?;
         self.require_possible(host)?;
@@ -1047,7 +1051,7 @@ mod tests {
         inner: FakeProcessRunner,
         data: PathBuf,
         then: Publish,
-        lock: RefCell<Option<fs::File>>,
+        lock: RefCell<Option<Lock>>,
     }
 
     impl ProcessRunner for Publisher {
@@ -1092,10 +1096,8 @@ mod tests {
         }
     }
 
-    fn lock(path: &Path) -> fs::File {
-        let file = fs::File::create(path).unwrap();
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).unwrap();
-        file
+    fn lock(path: &Path) -> Lock {
+        Lock::acquire(path, FlockOperation::LockExclusive, "held").unwrap()
     }
 
     /// A Realm that 0.1.0 made, with 0.1.1 and 0.1.2 installed too.
@@ -2083,6 +2085,18 @@ mod tests {
         }
         assert!(realm.stack.terminated().is_empty());
         assert_eq!(fs::read_to_string(realm.data()).unwrap(), "old data");
+    }
+
+    #[test]
+    fn a_first_start_keeps_an_update_out() {
+        let realm = Realm::never_started();
+        let starting = lock(&realm.state_dir().join("start.lock"));
+        let error = realm.update("0.1.1", Publish::Works).unwrap_err();
+        assert!(error.to_string().contains("another command starts"));
+        assert_eq!(realm.made_by(), "0.1.0");
+        drop(starting);
+        realm.update("0.1.1", Publish::Works).unwrap();
+        assert_eq!(realm.made_by(), "0.1.1");
     }
 
     #[test]
