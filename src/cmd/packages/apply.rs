@@ -354,6 +354,18 @@ fn resume_command(shards: &[String], options: &ApplyOptions) -> String {
     line
 }
 
+/// One Module for all these Shards, after each of them agreed to take it.
+fn fitting_module(
+    project: &ProjectLayout,
+    runner: &dyn ProcessRunner,
+    http: &dyn HttpClient,
+    shards: &[String],
+) -> Result<publish::Module> {
+    let module = publish::Module::prepare(project, runner)?;
+    module.require_fit(project, http, &project.stdb_uri(), shards)?;
+    Ok(module)
+}
+
 /// Apply every enabled Package's Delta across the named Shards.
 pub fn run(
     project: &ProjectLayout,
@@ -533,6 +545,7 @@ pub fn run(
             if !project.has_native_host() {
                 publish::require_loot_roll_upgrade_ready(project, runner, &publish_shards)?;
             }
+            fitting_module(project, runner, http, &publish_shards)?;
         }
         println!();
         println!("=== check: the plan, per Shard, writing nothing ===");
@@ -607,12 +620,15 @@ pub fn run(
     if wanted.iter().any(|t| t.spell.is_none()) {
         import::prepare_importer(project, runner)?;
     }
-    if !publish_shards.is_empty() {
+    let module = if publish_shards.is_empty() {
+        None
+    } else {
         preflight::run(project, runner)?;
         if !project.has_native_host() {
             publish::require_loot_roll_upgrade_ready(project, runner, &publish_shards)?;
         }
-    }
+        Some(fitting_module(project, runner, http, &publish_shards)?)
+    };
 
     let mut completed = Vec::new();
     let mut published = Vec::new();
@@ -630,8 +646,9 @@ pub fn run(
     for (index, target) in pending_targets.iter().enumerate() {
         println!();
         println!("==> applying {}", target.database);
-        if publish_shards.contains(&target.database) {
-            publish::publish_and_repair(project, runner, inspector, http, &target.database)
+        let publishes = publish_shards.contains(&target.database);
+        if let Some(module) = module.as_ref().filter(|_| publishes) {
+            publish::publish_and_repair(project, runner, inspector, http, module, &target.database)
                 .map_err(|error| {
                     let remaining: Vec<_> = pending_targets[index + 1..]
                         .iter()
@@ -1199,6 +1216,64 @@ mod tests {
             project.native_cli_config().display()
         );
         assert!(error.to_string().contains(&repair), "{error}");
+    }
+
+    #[test]
+    fn a_shard_that_refuses_the_rules_stops_the_check_and_the_apply_before_any_write() {
+        let checkout = Checkout::new();
+        checkout
+            .with_rust()
+            .with_script("greeter", 100300, "greeter.login");
+        let project = &checkout.project;
+        std::fs::create_dir_all(project.root.join("native-host")).unwrap();
+        std::fs::write(project.root.join("native-host/prepare-host.py"), "").unwrap();
+        crate::token::keep_for_test(project);
+        crate::state::RuntimeState {
+            native_runtime: true,
+            spacetime: Some(crate::state::ProcessRecord {
+                pid: 42,
+                identity: "native host".into(),
+            }),
+            ..Default::default()
+        }
+        .save(&project.state_file())
+        .unwrap();
+        for (refusing, check) in [(true, true), (true, false), (false, false)] {
+            let stack = FakeStack::new()
+                .with_process(42, "native host")
+                .with_port(3000);
+            let http = if refusing {
+                FakeHttp::refusing("/two/pre_publish?", "non-additive native migration")
+            } else {
+                FakeHttp::new()
+            };
+            let mut options = checkout.options_without_client_data(&["one", "two"]);
+            options.check = check;
+            let result = run(
+                project,
+                &stack.runner(),
+                &stack.inspector(),
+                &http,
+                &ScriptedPrompt::new(&[]),
+                &options,
+            );
+            let builds = stack
+                .rendered()
+                .iter()
+                .filter(|call| call.starts_with("cargo build --locked --release --lib"))
+                .count();
+            assert_eq!(builds, 1, "one library for all Shards");
+            if !refusing {
+                result.unwrap();
+                assert_eq!(http.published().len(), 2);
+                continue;
+            }
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("'two'"), "{error}");
+            assert!(error.contains("Nothing was published"), "{error}");
+            assert!(http.published().is_empty());
+            assert!(script_applies(&stack).is_empty());
+        }
     }
 
     #[test]

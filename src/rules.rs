@@ -213,6 +213,67 @@ fn place(
     Ok(())
 }
 
+/// What a publish changes in the tables of a database, if it closes the connections of clients.
+struct ClosesConnections {
+    changes: String,
+    approval: String,
+}
+
+/// Asks the Host whether a database takes the rules `digest`. Changes nothing.
+fn plan(
+    http: &dyn HttpClient,
+    token: &str,
+    server: &str,
+    database: &str,
+    digest: &str,
+) -> Result<Option<ClosesConnections>> {
+    let url = format!("{server}/v1/database/{database}/pre_publish?host_type=Native&style=NoColor");
+    let answer = match http.post_json(&url, Some(token), digest) {
+        Ok(answer) => serde_json::from_str::<Value>(&answer)?,
+        // A publish creates the database.
+        Err(Error::Http(reason)) if reason.contains("answered HTTP 404") => return Ok(None),
+        Err(error) => {
+            return Err(Error::Process(format!(
+                "'{database}' does not take these rules, and it keeps its old ones: {error}"
+            )))
+        }
+    };
+    if let Some(reason) = answer["ManualMigrate"]["reason"].as_str() {
+        return Err(Error::Process(format!(
+            "these rules do not fit the saved tables of '{database}', and it keeps its old ones.\n\
+             {reason}"
+        )));
+    }
+    let plan = &answer["AutoMigrate"];
+    let (Some(breaks_clients), Some(approval)) =
+        (plan["break_clients"].as_bool(), plan["token"].as_str())
+    else {
+        return Err(Error::Http(format!(
+            "the Host sent no migration plan for '{database}', and it keeps its old rules."
+        )));
+    };
+    Ok(breaks_clients.then(|| ClosesConnections {
+        changes: plan["migrate_plan"].as_str().unwrap_or_default().into(),
+        approval: approval.into(),
+    }))
+}
+
+/// Asks every database whether it takes the rules, before the first one changes.
+pub(crate) fn require_fit(
+    project: &ProjectLayout,
+    http: &dyn HttpClient,
+    server: &str,
+    databases: &[String],
+    digest: &str,
+) -> Result<()> {
+    let credential = crate::token::native_owner(project)?;
+    for database in databases {
+        plan(http, credential.token(), server, database, digest)
+            .map_err(|error| Error::Process(format!("{error}\nNothing was published.")))?;
+    }
+    Ok(())
+}
+
 /// Makes a database run the rules `digest`. The Host creates the database if it does not exist, and
 /// refuses a change that would lose rows.
 pub(crate) fn publish(
@@ -224,32 +285,10 @@ pub(crate) fn publish(
 ) -> Result<()> {
     let credential = crate::token::native_owner(project)?;
     let token = credential.token();
-    let database = format!("{server}/v1/database/{database}");
-    let mut url = format!("{database}?host_type=Native");
-    let plan = format!("{database}/pre_publish?host_type=Native&style=NoColor");
-    match http.post_json(&plan, Some(token), digest) {
-        Ok(answer) => {
-            let answer: Value = serde_json::from_str(&answer)?;
-            if let Some(reason) = answer["ManualMigrate"]["reason"].as_str() {
-                return Err(Error::Process(format!(
-                    "these rules do not fit the saved tables. Nothing was published.\n{reason}"
-                )));
-            }
-            let plan = &answer["AutoMigrate"];
-            let (Some(breaks_clients), Some(approval)) =
-                (plan["break_clients"].as_bool(), plan["token"].as_str())
-            else {
-                return Err(Error::Http(
-                    "the Host sent no migration plan. Nothing was published.".into(),
-                ));
-            };
-            if breaks_clients {
-                println!("{}", plan["migrate_plan"].as_str().unwrap_or_default());
-                url.push_str(&format!("&policy=BreakClients&token={approval}"));
-            }
-        }
-        Err(Error::Http(reason)) if reason.contains("answered HTTP 404") => {}
-        Err(error) => return Err(error),
+    let mut url = format!("{server}/v1/database/{database}?host_type=Native");
+    if let Some(plan) = plan(http, token, server, database, digest)? {
+        println!("{}", plan.changes);
+        url.push_str(&format!("&policy=BreakClients&token={}", plan.approval));
     }
     http.publish_module(&url, token, digest.as_bytes())
 }
@@ -505,7 +544,8 @@ mod tests {
             let http = planned(answer);
             let error = publish(&project, &http, SERVER, "lyracore", "digest").unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
-            assert!(error.to_string().contains("Nothing was published"));
+            assert!(error.to_string().contains("'lyracore'"), "{error}");
+            assert!(error.to_string().contains("keeps its old"), "{error}");
             assert!(http.published().is_empty());
         }
         let http = FakeHttp::refusing("/pre_publish?", "non-additive native migration");

@@ -153,6 +153,22 @@ impl Module {
         crate::rules::prepare(project, runner).map(Self::Rules)
     }
 
+    /// Asks every database before the first one changes.
+    pub(crate) fn require_fit(
+        &self,
+        project: &ProjectLayout,
+        http: &dyn HttpClient,
+        server: &str,
+        databases: &[String],
+    ) -> Result<()> {
+        match self {
+            Self::Rules(digest) => {
+                crate::rules::require_fit(project, http, server, databases, digest)
+            }
+            Self::Legacy => Ok(()),
+        }
+    }
+
     pub(crate) fn publish(
         &self,
         project: &ProjectLayout,
@@ -410,6 +426,7 @@ pub fn run(
     }
 
     let module = Module::prepare(project, runner)?;
+    module.require_fit(project, http, &target, &databases)?;
     for (index, database) in databases.iter().enumerate() {
         println!();
         println!("==> publishing to {database}");
@@ -442,17 +459,18 @@ pub fn run(
     Ok(())
 }
 
-/// Call after preflight and applicable migration checks; publish and repair precede activation.
+/// Call after [`Module::require_fit`]; publish and repair precede activation.
 pub(crate) fn publish_and_repair(
     project: &ProjectLayout,
     runner: &dyn ProcessRunner,
     inspector: &dyn ProcessInspector,
     http: &dyn HttpClient,
+    module: &Module,
     database: &str,
 ) -> Result<()> {
     let server = project.stdb_uri();
     require_native_host(project, inspector, &server)?;
-    Module::prepare(project, runner)?
+    module
         .publish(project, runner, http, &server, database)
         .map_err(|error| {
             Error::Process(format!("Module publish failed at '{database}': {error}"))
@@ -519,6 +537,7 @@ mod tests {
             &stack.runner(),
             &stack.inspector(),
             &FakeHttp::new(),
+            &Module::Rules("digest".into()),
             "lyracore",
         )
         .unwrap_err()
@@ -584,6 +603,36 @@ mod tests {
             "--config-path {}",
             project.native_cli_config().display()
         )));
+    }
+
+    #[test]
+    fn a_shard_that_refuses_the_rules_keeps_every_shard_on_the_old_ones() {
+        let tmp = TempDir::new().unwrap();
+        let project = healthy(&tmp);
+        std::fs::create_dir_all(tmp.path().join("native-host")).unwrap();
+        std::fs::write(tmp.path().join("native-host/prepare-host.py"), "").unwrap();
+        crate::token::keep_for_test(&project);
+        let stack = FakeStack::new();
+        let http = FakeHttp::refusing("/two/pre_publish?", "non-additive native migration");
+        let error = run(
+            &project,
+            &stack.runner(),
+            &stack.inspector(),
+            &http,
+            &names(&["one", "two", "three"]),
+            true,
+            Some("http://127.0.0.1:13000"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("'two'"), "{error}");
+        assert!(error.contains("non-additive"), "{error}");
+        assert!(error.contains("Nothing was published"), "{error}");
+        assert!(http.published().is_empty());
+        assert!(!stack
+            .rendered()
+            .iter()
+            .any(|call| call.contains("debug_repair_after_publish")));
     }
 
     #[test]
