@@ -72,18 +72,18 @@ fn publisher_holds_token(project: &crate::project::ProjectLayout) -> bool {
         .is_ok_and(|text| text.contains("spacetimedb_token"))
 }
 
-/// Whether that configuration, which is TOML, has a token that a shell command can read. Every token of
-/// a Host is one. An empty value or a string with an escape is not.
-fn publisher_token_is_readable(project: &crate::project::ProjectLayout) -> bool {
-    let config = std::fs::read_to_string(project.native_cli_config()).unwrap_or_default();
-    let token = config.lines().find_map(|line| {
+/// The token in that configuration, which is TOML, if a shell command can read it too. Every token of a
+/// Host is that plain. An empty value or a string with an escape is not.
+fn token_in(config: &str) -> Option<&str> {
+    let before_tables = |line: &&str| !line.trim_start().starts_with('[');
+    let token = config.lines().take_while(before_tables).find_map(|line| {
         let value = line.trim_start().strip_prefix("spacetimedb_token")?;
         let value = value.trim_start().strip_prefix('=')?.trim_start();
         let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
         value[1..].split_once(quote).map(|(token, _)| token)
     });
     let plain = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
-    token.is_some_and(|token| token.len() >= MIN_TOKEN_LEN && token.chars().all(plain))
+    token.filter(|token| token.len() >= MIN_TOKEN_LEN && token.chars().all(plain))
 }
 
 /// Refuses what would start a Realm that has a database, but no token file. The Host would make a new
@@ -102,7 +102,8 @@ pub(crate) fn require_kept(project: &crate::project::ProjectLayout) -> Result<()
         })
         .into_iter()
         .find(|copy| read_store(copy).is_some());
-    let advice = if publisher_token_is_readable(project) {
+    let kept = std::fs::read_to_string(&config).unwrap_or_default();
+    let advice = if token_in(&kept).is_some() {
         // It writes nothing if it finds no token.
         format!(
             "write the file again:\n      (umask 077; token=$(sed -n \"s/^[[:space:]]*spacetimedb_token\
@@ -165,11 +166,10 @@ pub(crate) fn native_owner(project: &crate::project::ProjectLayout) -> Result<Cr
             project.start_command(),
         ))
     })?;
-    let expected = format!("spacetimedb_token = {}", serde_json::to_string(&token)?);
     let config = std::fs::read_to_string(project.native_cli_config()).map_err(|_| {
         Error::Usage("cannot read native publisher configuration; restore the matching private configuration and retained token".into())
     })?;
-    if config.trim() != expected {
+    if token_in(&config) != Some(&token) {
         return Err(Error::Usage("native publisher files disagree; restore the matching private configuration and retained token".into()));
     }
     Ok(Credential { token })
@@ -272,6 +272,35 @@ mod tests {
         for path in [project.token_file(), project.native_cli_config()] {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{} is {mode:o}", path.display());
+        }
+    }
+
+    #[test]
+    fn any_format_of_the_publisher_configuration_can_match() {
+        let tmp = TempDir::new().unwrap();
+        let project = project(&tmp);
+        keep_for_test(&project);
+        for (config, matches) in [
+            (format!("spacetimedb_token=\"{FAKE_TOKEN}\"\n"), true),
+            (
+                format!("# mine\n  spacetimedb_token = '{FAKE_TOKEN}' # kept\n"),
+                true,
+            ),
+            (
+                format!("default_host = \"local\"\nspacetimedb_token = \"{FAKE_TOKEN}\""),
+                true,
+            ),
+            (format!("spacetimedb_token=\"{FAKE_TOKEN}x\""), false),
+            (format!("# spacetimedb_token = \"{FAKE_TOKEN}\""), false),
+            // `spacetime` reads only the key outside a table.
+            (
+                format!("[mine]\nspacetimedb_token = \"{FAKE_TOKEN}\""),
+                false,
+            ),
+            ("spacetimedb_token = \"\"".to_owned(), false),
+        ] {
+            std::fs::write(project.native_cli_config(), &config).unwrap();
+            assert_eq!(native_owner(&project).is_ok(), matches, "{config}");
         }
     }
 
