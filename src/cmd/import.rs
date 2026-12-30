@@ -424,7 +424,9 @@ pub fn run_world(
         floors.insert(profile, selected);
     }
 
-    let credential = crate::token::operator(project)?;
+    // The importer uses the publisher configuration. If it is stale, the import would fail after the Realm
+    // forgot its earlier import.
+    let credential = crate::token::native_owner(project)?;
 
     let total = 3 + 3 * destinations.len() as u8;
 
@@ -2882,6 +2884,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_import_with_a_stale_publisher_leaves_the_realm_alone() {
+        let tmp = TempDir::new().unwrap();
+        let project = checkout(&tmp);
+        let data = client_data(&tmp);
+        std::fs::write(
+            project.native_cli_config(),
+            "spacetimedb_token = \"the-token-of-another-realm\"\n",
+        )
+        .unwrap();
+        let stack = healthy();
+        let error = run_world(
+            &project,
+            &stack.runner(),
+            &Calls(&project, &stack),
+            &ScriptedPrompt::new(&[]),
+            &accepted(&data),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("files disagree"), "{error}");
+        assert!(!rendered(&stack)
+            .iter()
+            .any(|command| command.contains("begin_world_import")));
+    }
+
+    #[test]
     fn import_completes_each_profile_only_after_its_checks() {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
@@ -3608,7 +3635,7 @@ pub(crate) mod tests {
                 .unwrap();
         let project = ProjectLayout::from_project_folder(&folder, release.clone()).unwrap();
         stage_test_snapshot(&project);
-        std::fs::write(project.token_file(), "retained-operator-token").unwrap();
+        crate::token::keep_for_test(&project);
         (project, release)
     }
 
@@ -3736,7 +3763,10 @@ pub(crate) mod tests {
             approval.url,
             "http://127.0.0.1:13001/v1/database/lyracore/call/approve_initial_vmap_import"
         );
-        assert_eq!(approval.bearer.as_deref(), Some("retained-operator-token"));
+        assert_eq!(
+            approval.bearer.as_deref(),
+            Some(crate::proc::fake::FAKE_TOKEN)
+        );
         assert_eq!(approval.body, "[[12,23,47,18446744073709551614]]");
         assert!(requests
             .iter()
