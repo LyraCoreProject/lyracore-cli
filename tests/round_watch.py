@@ -113,6 +113,8 @@ pub fn debug_round_stage(ctx: &ReducerContext) -> Result<(), String> {
     crate::debug::debug_spawn_player_entity(ctx, player)?;
     crate::debug::debug_register_aoi_viewer(ctx, player)?;
     crate::debug::debug_teleport(ctx, player, 0, AT, AT, 0., 0.)?;
+    // A map without a spawn takes no edits.
+    crate::debug::debug_spawn_at_feet(ctx, player, GUARD, 5.)?;
     let wanderers = (0..40).map(|n| {
         let (column, row) = ((n % 8) as f32, (n / 8) as f32);
         spawn(WANDERER, AT - 28. + 8. * column, AT - 16. + 8. * row)
