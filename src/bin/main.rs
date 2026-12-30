@@ -461,6 +461,7 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
                                 inspector: &inspector,
                                 http: &http,
                                 prompt: &cmd::import::TtyPrompt::packages_apply(),
+                                yes,
                                 machine: &project::RealMachine,
                             },
                             check,

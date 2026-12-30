@@ -60,8 +60,13 @@ pub struct Tools<'a> {
     pub inspector: &'a dyn ProcessInspector,
     pub http: &'a dyn HttpClient,
     pub prompt: &'a dyn Prompt,
+    /// Answers the questions of the update in advance.
+    pub yes: bool,
     pub machine: &'a dyn Machine,
 }
+
+/// The Host writes this on stderr for each Shard whose log it can only read up to a damaged place.
+const DAMAGED_LOG: &str = "the log is damaged after transaction";
 
 /// `.lyracore/update.json`. It exists from the moment the copy is complete until the folder runs one
 /// Release again. `project.json` and the copy show how far the update came.
@@ -383,7 +388,13 @@ impl Update<'_> {
         }
         if converts {
             // Before the copy, which can take long.
-            if let Err(error) = self.convert(true) {
+            let mut damaged = Vec::new();
+            let checked = self.convert(true, &mut damaged);
+            if !damaged.is_empty() {
+                checked
+                    .and_then(|()| self.accept_loss(&from))
+                    .map_err(|error| self.stopped_by_damage(&damaged, &error, &from))?;
+            } else if let Err(error) = checked {
                 return Err(self.nothing_updated(&error, &from, running, &client_host));
             }
         }
@@ -472,7 +483,7 @@ impl Update<'_> {
                 ..journal.clone()
             };
             if let Err(error) = self
-                .convert(false)
+                .convert(false, &mut Vec::new())
                 .and_then(|()| self.write_journal(&converted))
             {
                 return Err(self.undo(journal, &error));
@@ -511,8 +522,9 @@ impl Update<'_> {
     }
 
     /// Puts the new rules into the database of a Realm of the line before, or only asks whether it takes
-    /// them. The Host skips a Shard that has them, so a second run finishes the first.
-    fn convert(&self, check: bool) -> Result<()> {
+    /// them. The Host skips a Shard that has them, so a second run finishes the first. `damaged` gets the
+    /// line of each Shard whose log is damaged.
+    fn convert(&self, check: bool, damaged: &mut Vec<String>) -> Result<()> {
         // For `lyracore start`. The Host has its own lock.
         let _starting = self.lock_start()?;
         let digest = rules::prepare(self.project, self.tools.runner)?;
@@ -535,7 +547,51 @@ impl Update<'_> {
                 self.project.rules_dir().to_string_lossy(),
             )
             .cwd(&self.project.root);
-        self.tools.runner.run_streaming(&command)
+        self.tools
+            .runner
+            .run_streaming_observing_stderr(&command, &mut |line| {
+                if line.contains(DAMAGED_LOG) {
+                    damaged.push(line.to_owned());
+                }
+            })
+    }
+
+    /// Asks whether to go on without the changes that a damaged log lost.
+    fn accept_loss(&self, from: &ProjectRecord) -> Result<()> {
+        println!(
+            "The changes after the damage are lost. LyraCore {} cannot read them either.",
+            from.release
+        );
+        if !self.tools.yes && !self.tools.prompt.can_ask() {
+            return Err(Error::Usage(
+                "there is no terminal to ask whether to go on. Run the update again in a terminal and \
+                 answer the question."
+                    .into(),
+            ));
+        }
+        packages::confirm(
+            self.tools.prompt,
+            "Go on without these changes?",
+            "Nothing was updated.",
+            self.tools.yes,
+        )
+    }
+
+    /// The Realm stays stopped here, because each start writes to the damaged data.
+    fn stopped_by_damage(&self, damaged: &[String], error: &Error, from: &ProjectRecord) -> Error {
+        let folder = self.project.root.display();
+        let data = self.project.data_dir();
+        Error::Process(format!(
+            "the Realm is stopped, because a start writes to its damaged data. Nothing was updated.\n  \
+             {}\n{error}\nFirst copy the data, because the update has not made a copy yet:\n  cp -a '{}' \
+             '{folder}/native-data-damaged'\nAn older backup can still hold the lost changes. To go on \
+             without them, use one of these in {folder}:\n  lyracore update    # moves to LyraCore {}, \
+             answer yes\n  lyracore start     # keeps LyraCore {}",
+            damaged.join("\n  "),
+            data.display(),
+            self.release.manifest.version,
+            from.release
+        ))
     }
 
     /// Publishes the Module, repairs the data and lets players in.
@@ -1043,7 +1099,7 @@ fn amount(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::import::TtyPrompt;
+    use crate::cmd::import::{tests::ScriptedPrompt, TtyPrompt};
     use crate::http::fake::FakeHttp;
     use crate::own_host::OwnHost;
     use crate::proc::fake::{Call, FakeStack};
@@ -1270,6 +1326,19 @@ mod tests {
             then: Publish,
             check: bool,
         ) -> Result<()> {
+            let prompt = TtyPrompt::packages_apply();
+            self.update_asking(machine, version, then, check, &prompt, false)
+        }
+
+        fn update_asking(
+            &self,
+            machine: &FakeMachine,
+            version: &str,
+            then: Publish,
+            check: bool,
+            prompt: &dyn Prompt,
+            yes: bool,
+        ) -> Result<()> {
             let http = Node {
                 inner: self.http.clone(),
                 then,
@@ -1297,7 +1366,8 @@ mod tests {
                         project: &project,
                         any_port: false,
                     },
-                    prompt: &TtyPrompt::packages_apply(),
+                    prompt,
+                    yes,
                     machine,
                 },
                 check,
@@ -2147,6 +2217,7 @@ mod tests {
                 inspector: &realm.stack.inspector(),
                 http: &realm.http,
                 prompt: &TtyPrompt::packages_apply(),
+                yes: false,
                 machine: &FakeMachine::new(),
             },
             backup: Backup::of(&project),
@@ -2445,6 +2516,92 @@ mod tests {
         assert_eq!(fs::read_to_string(realm.data()).unwrap(), "old data");
         assert!(!realm.state_dir().join("backups").exists());
         require_finished(&realm.project("0.1.2")).unwrap();
+    }
+
+    struct Nobody;
+
+    impl Prompt for Nobody {
+        fn ask(&self, _question: &str) -> Result<String> {
+            panic!("there is nobody to ask")
+        }
+
+        fn can_ask(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_damaged_log_is_given_up_only_with_consent() {
+        let (yes, no) = (ScriptedPrompt::new(&["yes"]), ScriptedPrompt::new(&["no"]));
+        // The last one is a second Shard that refuses the rules.
+        let cases: [(&dyn Prompt, bool, bool, bool); 5] = [
+            (&yes, false, false, true),
+            (&Nobody, true, false, true),
+            (&no, false, false, false),
+            (&Nobody, false, false, false),
+            (&Nobody, true, true, false),
+        ];
+        for (prompt, answered, refused, goes_on) in cases {
+            let realm = Realm::running(ClientBind::Loopback).of_the_line_before();
+            let _ = realm.stack.clone().with_stderr(
+                "convert",
+                "north: the log is damaged after transaction 304. It goes on after that\n",
+            );
+            if refused {
+                let _ = realm
+                    .stack
+                    .clone()
+                    .fail_on("convert --check", "pkg_old_log");
+            }
+
+            let machine = FakeMachine::new();
+            let result =
+                realm.update_asking(&machine, "0.2.0", Publish::Works, false, prompt, answered);
+
+            if goes_on {
+                result.unwrap();
+                assert_eq!(realm.moves(), ["start", "check", "convert", "start"]);
+                continue;
+            }
+            let error = result.unwrap_err().to_string();
+            let data = realm.state_dir().join("native-data");
+            for part in [
+                "error: the Realm is stopped",
+                "\n  north: the log is damaged after transaction 304.",
+                &format!("cp -a '{}'", data.display()),
+                "\n  lyracore update ",
+                "\n  lyracore start ",
+            ] {
+                assert!(error.contains(part), "{part}: {error}");
+            }
+            let nobody_was_asked = !prompt.can_ask() && !answered;
+            assert_eq!(
+                error.contains("Run the update again in a terminal and answer the question."),
+                nobody_was_asked,
+                "{error}"
+            );
+            assert_eq!(realm.moves(), ["start", "check"]);
+            assert_eq!(realm.made_by(), "0.1.2");
+            assert_eq!(fs::read_to_string(realm.data()).unwrap(), "old data");
+            assert!(!realm.state_dir().join("backups").exists());
+            require_finished(&realm.project("0.1.2")).unwrap();
+        }
+        assert_eq!((yes.asked().len(), no.asked().len()), (1, 1));
+    }
+
+    /// The Host has other lines too, such as those about a last write that is not complete.
+    #[test]
+    fn other_lines_of_the_host_ask_nothing() {
+        let realm = Realm::running(ClientBind::Loopback).of_the_line_before();
+        let _ = realm
+            .stack
+            .clone()
+            .with_stderr("convert", "north: the last transaction is not complete\n");
+        let (machine, prompt) = (FakeMachine::new(), &Nobody);
+        realm
+            .update_asking(&machine, "0.2.0", Publish::Works, false, prompt, false)
+            .unwrap();
+        realm.assert_updated("0.2.0");
     }
 
     #[test]

@@ -182,6 +182,13 @@ with its command `convert`, while the Realm is stopped:
 - Between steps 2 and 3, it tries the new rules on every Shard and saves nothing. If a Shard does not take
   them, for example because a Package that is missing in 0.2 has rows there, the update names the tables and
   starts the old Release again. Nothing has changed, and no copy was made.
+- The same try shows whether the log of a Shard is damaged. The changes after the damage are lost, for the
+  old Release too, but an older copy of the data can still hold them. So the update asks before it goes on.
+  `--yes` answers in advance, but the `lyracore` of 0.1 does not pass it on. After any other answer, and
+  without a terminal, the update fails and the Realm stays stopped, because a start writes to the damaged
+  data. No copy exists then, so the message gives the commands to copy the data first and to go on.
+  After a crash or a power cut, a last write that only lacks its end is no damage, and the update does not
+  ask. A power cut can also lose an early part of the last writes and keep a later one. That is damage.
 - Between steps 3 and 4, it puts the rules into one Shard after the other. All rows stay. If that fails, the
   update puts the copy back. This also holds for a later run, because nobody can have played before step 4.
 
