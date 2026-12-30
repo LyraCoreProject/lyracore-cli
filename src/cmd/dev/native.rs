@@ -197,7 +197,8 @@ fn previous_log(log: &Path, number: u32) -> PathBuf {
     log.with_extension(format!("log.{number}"))
 }
 
-/// `prepare-host.py`: patch the pinned SpacetimeDB checkout and, with `build`, build the Host.
+/// `prepare-host.py`: patch the pinned SpacetimeDB checkout. With `build`, build the Host too and print
+/// the path of the program.
 pub(crate) fn prepare_host_command(
     project: &ProjectLayout,
     checkout: &Path,
@@ -214,7 +215,7 @@ pub(crate) fn prepare_host_command(
         .arg(checkout.to_string_lossy())
         .cwd(&project.root);
     if build {
-        // The callers read the Host from the checkout's own target folder.
+        // The Host has a target folder of its own.
         command.arg("--build").env_remove("CARGO_TARGET_DIR")
     } else {
         command
@@ -403,17 +404,17 @@ impl DevManager {
         if current == ComponentStatus::Healthy
             && inspector.world_ready(&self.bind.host(), ProjectLayout::WORLD_PORT)
             && inspector.serving(&self.bind.host(), ProjectLayout::LOGON_PORT)
+            && !self.state.native_start_unfinished
         {
             println!("Native Realm is already running.");
             self.print_native_status(runner, inspector)?;
             self.warn_lan();
             return Ok(None);
         }
+        crate::token::require_kept(&self.project)?;
         self.bind = bind;
-        self.topology = Topology::Single;
         self.state.client_host = self.bind.host();
         self.state.database = ProjectLayout::DATABASE.into();
-        self.state.topology = Topology::Single.as_str().into();
         self.state.native_runtime = true;
         if !matches!(
             current,
@@ -436,7 +437,10 @@ impl DevManager {
                 }
             }
             let (host_bin, jwt_keys) = match self.project.release() {
-                Some(release) => (release.host_bin(), native_jwt_keys(&self.project, runner)?),
+                Some(release) => {
+                    release.check_rules()?;
+                    (release.host_bin(), native_jwt_keys(&self.project, runner)?)
+                }
                 None => {
                     crate::cmd::doctor::require_python(
                         runner,
@@ -446,18 +450,26 @@ impl DevManager {
                     let jwt_keys = native_jwt_keys(&self.project, runner)?;
                     let checkout = self.project.host_checkout();
                     println!("Building the Native Host...");
-                    runner.run_streaming(&prepare_host_command(&self.project, &checkout, true))?;
-                    (
-                        checkout.join("target/release/spacetimedb-standalone"),
-                        jwt_keys,
-                    )
+                    let build = prepare_host_command(&self.project, &checkout, true);
+                    // Cargo can put it into another folder than `target`.
+                    let printed = runner.run_streaming_stderr(&build)?;
+                    let host = printed
+                        .lines()
+                        .next_back()
+                        .filter(|path| Path::new(path).is_file());
+                    let host = host.ok_or_else(|| {
+                        Error::Process(format!("`{}` named no Native Host", build.render()))
+                    })?;
+                    (host.into(), jwt_keys)
                 }
             };
-            let data_dir = self.project.state_dir.join("native-data");
+            let data_dir = self.project.data_dir();
             // On non-Unix development checkouts, leave directory creation to the Host.
             if cfg!(unix) || self.project.release().is_some() {
                 crate::project::create_private_dir(&data_dir)?;
             }
+            let rules = self.project.rules_dir();
+            crate::rules::take_over_dev_rules(&self.project)?;
             let mut command = CommandSpec::new(host_bin.to_string_lossy())
                 .own_process_group()
                 .arg("start")
@@ -468,6 +480,7 @@ impl DevManager {
                 .arg("--jwt-key-dir")
                 .arg(jwt_keys.to_string_lossy())
                 .arg("--non-interactive")
+                .env("LYRACORE_RULES_DIR", rules.to_string_lossy())
                 .env("LYRACORE_NATIVE_DATABASE", ProjectLayout::DATABASE)
                 .env(
                     "LYRACORE_NATIVE_WORLD_ADDR",
@@ -484,15 +497,10 @@ impl DevManager {
                     self.project.token_file().to_string_lossy(),
                 )
                 .cwd(&self.project.root);
-            if mode == NativeMode::HotReload {
-                let rules = super::watch::rules_dir(&self.project);
-                crate::project::create_private_dir(&rules)?;
-                command = command
-                    .env("LYRACORE_NATIVE_DEV", "1")
-                    .env("LYRACORE_RULES_DIR", rules.to_string_lossy());
-            } else {
-                command = command.env_remove("LYRACORE_NATIVE_DEV");
-            }
+            command = match mode {
+                NativeMode::HotReload => command.env("LYRACORE_NATIVE_DEV", "1"),
+                NativeMode::Normal => command.env_remove("LYRACORE_NATIVE_DEV"),
+            };
             let log = self.project.log_file(Component::Spacetime);
             if self.project.release().is_some() {
                 prepare_release_host_logs(&data_dir, &log)?;
@@ -509,6 +517,8 @@ impl DevManager {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(0),
                 Err(_) => None,
             };
+            // The watcher finishes its own start.
+            self.state.native_start_unfinished = mode == NativeMode::Normal;
             // Persist the boundary even if the Host exits before we can record its identity.
             self.state.save(&self.project.state_file())?;
             let (record, child) =
@@ -520,28 +530,16 @@ impl DevManager {
         let started = Instant::now();
         self.wait_for_port(Component::Spacetime, inspector)?;
         self.state.save(&self.project.state_file())?;
-        // The Host has written the token by now. Only an older Host needs the other sources.
-        let credential = match self.project.release() {
-            Some(_) => crate::token::retained_or_mint(
-                http,
-                &self.project.token_file(),
-                &self.project.stdb_uri(),
-            )?,
-            None => crate::token::resolve_or_mint(
-                runner,
-                http,
-                &self.project.token_file(),
-                &self.project.stdb_uri(),
-            )?,
-        };
-        // Native Core connections and operator calls must use the Module publisher's identity.
-        let credential = crate::token::retain_native_owner(&self.project, credential)?;
+        // The Host has written the token by now.
+        let credential = crate::token::retain_native_owner(&self.project)?;
         self.wait_for_database(inspector, http, &credential, started)?;
         if mode == NativeMode::HotReload {
             return Ok(Some(credential));
         }
-        self.publish(runner)?;
-        self.initialize_native(runner, inspector, http, &credential)?;
+        self.publish(runner, http)?;
+        self.initialize_native(inspector, http, &credential)?;
+        self.state.native_start_unfinished = false;
+        self.state.save(&self.project.state_file())?;
         Ok(None)
     }
 
@@ -588,19 +586,17 @@ impl DevManager {
 
     pub(super) fn initialize_native(
         &self,
-        runner: &dyn ProcessRunner,
         inspector: &dyn ProcessInspector,
         http: &dyn HttpClient,
         credential: &Credential,
     ) -> Result<()> {
-        self.claim_operator(runner, http, credential)?;
+        self.claim_operator(http, credential)?;
         for (reducer, arguments) in [
             ("debug_repair_after_publish", vec![]),
             ("install_guid_range", vec![serde_json::json!(0)]),
         ] {
             call_as_operator(
                 &self.project,
-                runner,
                 http,
                 credential,
                 ProjectLayout::DATABASE,
@@ -608,7 +604,7 @@ impl DevManager {
                 &arguments,
             )?;
         }
-        self.provision_realm(runner, http, credential)?;
+        self.provision_realm(http, credential)?;
         // The game listeners can come up after the HTTP listener and the publish.
         let started = Instant::now();
         let mut progress = Progress::new(started);
@@ -626,7 +622,7 @@ impl DevManager {
         println!(
             "Native Realm is ready on {}. State: {}",
             self.bind.host(),
-            self.project.state_dir.join("native-data").display()
+            self.project.data_dir().display()
         );
         self.warn_lan();
         let imported = import::world_was_imported(&self.project);
@@ -683,9 +679,9 @@ impl DevManager {
         println!(
             "Shard {}: {}",
             ProjectLayout::DATABASE,
-            self.database_health(runner, &host, ProjectLayout::DATABASE, None)
+            self.database_health(runner, &host, ProjectLayout::DATABASE)
         );
-        let data_dir = self.project.state_dir.join("native-data");
+        let data_dir = self.project.data_dir();
         if let Some(warning) = low_disk_warning(
             self.needed_mib(),
             // The Host measures the volume of `replicas`, which it makes at its first start.
@@ -700,36 +696,11 @@ impl DevManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd::dev::tests::project;
     use crate::http::fake::FakeHttp;
     use crate::own_host::OwnHost;
-    use crate::proc::fake::{Call, FakeStack, FAKE_RUST_VERSION, FAKE_SPACETIME_VERSION};
+    use crate::proc::fake::{Call, FakeStack};
     use tempfile::TempDir;
-
-    fn project(tmp: &TempDir) -> ProjectLayout {
-        let root = tmp.path();
-        std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
-        std::fs::write(
-            root.join(ProjectLayout::RUST_TOOLCHAIN),
-            format!("[toolchain]\nchannel = \"{FAKE_RUST_VERSION}\"\n"),
-        )
-        .unwrap();
-        std::fs::create_dir_all(root.join("module/src")).unwrap();
-        std::fs::write(
-            root.join("module/Cargo.toml"),
-            format!("spacetimedb = {{ version = \"={FAKE_SPACETIME_VERSION}\" }}\n"),
-        )
-        .unwrap();
-        std::fs::write(root.join("module/src/lib.rs"), "").unwrap();
-        std::fs::create_dir_all(root.join("scripts")).unwrap();
-        std::fs::create_dir_all(root.join("native-host")).unwrap();
-        std::fs::write(root.join("native-host/prepare-host.py"), "").unwrap();
-        std::fs::write(
-            root.join("native-host/rust-toolchain.toml"),
-            "[toolchain]\nchannel = \"1.97.1\"\n",
-        )
-        .unwrap();
-        ProjectLayout::from_root(root).unwrap()
-    }
 
     #[test]
     fn the_last_low_disk_warning_counts_while_the_space_is_still_low() {
@@ -948,7 +919,6 @@ mod tests {
                 any_port: false,
             },
             ClientBind::Loopback,
-            Topology::Single,
         )
     }
 
@@ -1112,7 +1082,6 @@ mod tests {
             &stack.inspector(),
             &FakeHttp::new(),
             ClientBind::Loopback,
-            Topology::Single,
         )
         .unwrap();
 
@@ -1131,12 +1100,12 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mut dev = DevManager::new(project(&tmp)).unwrap();
         let stack = FakeStack::new();
+        let http = FakeHttp::new();
         dev.up(
             &stack.runner(),
             &stack.inspector(),
-            &FakeHttp::new(),
+            &http,
             ClientBind::Loopback,
-            Topology::Sharded,
         )
         .unwrap();
         let calls = stack.calls();
@@ -1148,10 +1117,19 @@ mod tests {
             })
             .collect();
         assert_eq!(spawned.len(), 1);
-        assert!(spawned[0].program().ends_with("/spacetimedb-standalone"));
+        // The path that the build printed.
+        let host = dev
+            .project
+            .root
+            .join("target/release/spacetimedb-standalone");
+        assert_eq!(spawned[0].program(), host.to_string_lossy());
         assert_eq!(spawned[0].env_value("LYRACORE_NATIVE_DEV"), None);
         assert_eq!(spawned[0].env_value(RELEASE_LOG_DIR), None);
         assert!(spawned[0].removes_env("LYRACORE_NATIVE_DEV"));
+        assert_eq!(
+            spawned[0].env_value("LYRACORE_RULES_DIR"),
+            Some(&*dev.project.rules_dir().to_string_lossy())
+        );
         assert_eq!(
             spawned[0].env_value("LYRACORE_NATIVE_DATABASE"),
             Some("lyracore")
@@ -1172,22 +1150,51 @@ mod tests {
             .rendered()
             .iter()
             .any(|cmd| cmd.contains("lyracore-gateway")));
-        let published: Vec<_> = stack
-            .rendered()
-            .into_iter()
-            .filter(|cmd| cmd.contains(" publish "))
-            .collect();
-        assert_eq!(published.len(), 1);
-        assert!(!published[0].contains("kalimdor") && !published[0].contains("realm"));
+        assert_eq!(
+            http.published(),
+            ["http://127.0.0.1:3000/v1/database/lyracore?host_type=Native"]
+        );
         assert!(dev.state.gateway.is_none());
         assert!(dev.state.native_runtime);
-        assert_eq!(dev.state.topology(), Topology::Single);
         let pid = dev.state.spacetime.as_ref().unwrap().pid;
         dev.down(&stack.runner(), &stack.inspector(), false)
             .unwrap();
         assert_eq!(stack.terminated(), [pid]);
         for port in [3000, 3724, 8085] {
             assert!(!stack.inspector().serving("127.0.0.1", port));
+        }
+    }
+
+    #[test]
+    fn a_start_takes_over_the_rules_of_an_older_dev_watch() {
+        let tmp = TempDir::new().unwrap();
+        let mut dev = DevManager::new(project(&tmp)).unwrap();
+        let (rules, old) = (
+            dev.project.rules_dir(),
+            dev.project.state_dir.join("dev-native-rules"),
+        );
+        let library = tmp.path().join("library");
+        let [first, second, damaged] = ["first", "second", "damaged"].map(|bytes| {
+            fs::write(&library, bytes).unwrap();
+            crate::rules::stage(&dev.project, &library, "development", None).unwrap()
+        });
+        fs::rename(&rules, &old).unwrap();
+        fs::remove_file(old.join(&damaged).join("receipt.json")).unwrap();
+        let readable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        fs::set_permissions(old.join(&first), readable).unwrap();
+        // A publish of the newer CLI put these rules there, and the Host of the older one missed them.
+        fs::write(&library, "second").unwrap();
+        crate::rules::stage(&dev.project, &library, "source", None).unwrap();
+
+        up(&mut dev, &FakeStack::new()).unwrap();
+
+        // Nobody can make the damaged rules again, so only the user deletes them.
+        assert!(old.join(&damaged).is_dir());
+        assert_eq!(fs::read_dir(&old).unwrap().count(), 1);
+        assert!(!rules.join(damaged).exists());
+        for digest in [first, second] {
+            let receipt = fs::read_to_string(rules.join(digest).join("receipt.json")).unwrap();
+            assert!(receipt.contains("development"), "{receipt}");
         }
     }
 
@@ -1202,7 +1209,6 @@ mod tests {
                 &stack.inspector(),
                 &FakeHttp::new(),
                 ClientBind::Loopback,
-                Topology::Single
             )
             .is_err());
         assert!(stack.calls().is_empty());
@@ -1210,39 +1216,27 @@ mod tests {
 
     #[test]
     fn a_fresh_native_realm_publishes_and_provisions_as_the_same_local_identity() {
-        use crate::http::fake::MINTED_TOKEN;
         let tmp = TempDir::new().unwrap();
         let mut dev = DevManager::new(project(&tmp)).unwrap();
-        let stack = FakeStack::new().fail_on("login show", "no login");
+        let stack = FakeStack::new();
         let http = FakeHttp::new();
         guarded_up(&mut dev, &stack, &http).unwrap();
-        assert_eq!(http.mints().len(), 1);
+        let credential = crate::token::operator(&dev.project).unwrap();
+        let token = credential.token();
         let requests = http.requests();
         assert!(requests
             .iter()
-            .filter(|request| request.url.contains("/call/"))
-            .all(|request| request.bearer.as_deref() == Some(MINTED_TOKEN)));
-        let calls = stack.calls();
-        let publish = calls
-            .iter()
-            .find_map(|call| match call {
-                Call::Stream(spec) if spec.args().iter().any(|arg| arg == "publish") => Some(spec),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(publish.args()[0], "--config-path");
+            .filter(|request| request.url.contains("/v1/database/lyracore"))
+            .all(|request| request.bearer.as_deref() == Some(token)));
+        assert_eq!(http.published().len(), 1);
         assert_eq!(
-            std::fs::read_to_string(&publish.args()[1]).unwrap(),
-            format!("spacetimedb_token = \"{MINTED_TOKEN}\"\n")
+            std::fs::read_to_string(dev.project.native_cli_config()).unwrap(),
+            format!("spacetimedb_token = \"{token}\"\n")
         );
-        assert!(publish
-            .args()
-            .iter()
-            .any(|arg| arg == "http://127.0.0.1:3000"));
         assert!(stack
             .rendered()
             .iter()
-            .all(|command| !command.contains(MINTED_TOKEN)));
+            .all(|command| !command.contains(token)));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1252,6 +1246,44 @@ mod tests {
                     0o600
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_start_without_the_token_file_keeps_the_saved_operator() {
+        for interrupted in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            let mut dev = DevManager::new(project(&tmp)).unwrap();
+            let stack = FakeStack::new();
+            let saved = crate::token::keep_for_test(&dev.project);
+            guarded_up(&mut dev, &stack, &FakeHttp::new()).unwrap();
+            if interrupted {
+                dev.state.native_start_unfinished = true;
+                dev.state.save(&dev.project.state_file()).unwrap();
+            } else {
+                dev.down(&stack.runner(), &stack.inspector(), false)
+                    .unwrap();
+            }
+            fs::remove_file(dev.project.token_file()).unwrap();
+            fs::create_dir_all(dev.project.data_dir().join("replicas/1")).unwrap();
+            let calls = stack.calls().len();
+
+            let mut again = DevManager::new(dev.project).unwrap();
+            let http = FakeHttp::new();
+            let error = guarded_up(&mut again, &stack, &http)
+                .unwrap_err()
+                .to_string();
+
+            assert!(error.contains("no Operator token"), "{error}");
+            assert_eq!(stack.calls().len(), calls);
+            assert!(http.requests().is_empty());
+            // The command in the message writes the same token again.
+            let (_, command) = error.rsplit_once("again:\n").unwrap();
+            let mut shell = std::process::Command::new("sh");
+            assert!(shell.args(["-c", command]).status().unwrap().success());
+            let kept = crate::token::native_owner(&again.project).unwrap();
+            assert_eq!(kept.token(), saved);
+            guarded_up(&mut again, &stack, &http).unwrap();
         }
     }
 
@@ -1286,10 +1318,7 @@ mod tests {
             .requests()
             .iter()
             .all(|r| r.url.starts_with("http://127.0.0.1:13001/")));
-        assert!(stack
-            .rendered()
-            .iter()
-            .any(|c| c.contains("publish -s http://127.0.0.1:13001")));
+        assert_eq!(http.published().len(), 1);
         let rendered = stack.rendered();
         for absent in ["python3", "cargo", "prepare-host", "generate", "login show"] {
             assert!(
@@ -1297,18 +1326,6 @@ mod tests {
                 "a Release ran `{absent}`: {rendered:?}"
             );
         }
-        let publish = rendered
-            .iter()
-            .find(|call| call.contains(" publish "))
-            .unwrap();
-        assert!(
-            publish.contains(&format!(
-                "--bin-path {} --yes lyracore",
-                release.module_wasm().display()
-            )),
-            "{publish}"
-        );
-        assert_eq!(http.mints().len(), 1);
         assert!(http
             .requests()
             .iter()
@@ -1347,7 +1364,6 @@ mod tests {
                 &stack.inspector(),
                 &FakeHttp::new(),
                 ClientBind::Loopback,
-                Topology::Single,
             )
             .unwrap();
         };
@@ -1408,7 +1424,6 @@ mod tests {
                     &stack.inspector(),
                     &FakeHttp::new(),
                     ClientBind::Loopback,
-                    Topology::Single,
                 )
                 .unwrap_err()
                 .to_string();
@@ -1446,7 +1461,6 @@ mod tests {
                 &stack.inspector(),
                 &FakeHttp::new(),
                 ClientBind::Loopback,
-                Topology::Single,
             ),
         ] {
             assert!(result.unwrap_err().to_string().contains("procps"));
@@ -1456,24 +1470,33 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_release_starts_no_host_and_makes_no_data() {
+        let tmp = TempDir::new().unwrap();
+        let mut dev = DevManager::new(release_project(&tmp)).unwrap();
+        fs::remove_file(dev.project.release().unwrap().rules()).unwrap();
+        let stack = FakeStack::new();
+        let error = guarded_up(&mut dev, &stack, &FakeHttp::new()).unwrap_err();
+        assert!(error.to_string().contains("is damaged"), "{error}");
+        assert!(stack.calls().is_empty(), "{:?}", stack.rendered());
+        assert!(!dev.project.has_data());
+    }
+
+    #[test]
     fn failed_release_start_stops_the_host_it_launched() {
         let tmp = TempDir::new().unwrap();
         let mut dev = DevManager::new(release_project(&tmp)).unwrap();
-        let stack = FakeStack::new().fail_on(" publish ", "publish failed");
+        let stack = FakeStack::new();
         let error = dev
             .up(
                 &stack.runner(),
                 &stack.inspector(),
-                &FakeHttp::new(),
+                &FakeHttp::refusing("?host_type=Native", "publish failed"),
                 ClientBind::Loopback,
-                Topology::Single,
             )
             .unwrap_err()
             .to_string();
 
         assert!(error.contains("publish failed"), "{error}");
-        let log = dev.project.logs_dir.join("publish.log");
-        assert!(error.contains(log.to_str().unwrap()), "{error}");
         assert_eq!(stack.terminated().len(), 1);
         assert!(RuntimeState::load(&dev.project.state_file())
             .unwrap()
@@ -1492,19 +1515,18 @@ mod tests {
             pid: 42,
             identity: "native-host".into(),
         };
+        crate::token::keep_for_test(&dev.project);
         dev.state.spacetime = Some(host.clone());
         dev.state.native_runtime = true;
         let stack = FakeStack::new()
             .with_process(host.pid, &host.identity)
-            .with_port(ProjectLayout::STDB_PORT)
-            .fail_on(" publish ", "publish failed");
+            .with_port(ProjectLayout::STDB_PORT);
         let error = dev
             .up(
                 &stack.runner(),
                 &stack.inspector(),
-                &FakeHttp::new(),
+                &FakeHttp::refusing("?host_type=Native", "publish failed"),
                 ClientBind::Loopback,
-                Topology::Single,
             )
             .unwrap_err()
             .to_string();
@@ -1534,7 +1556,6 @@ mod tests {
             &stack.inspector(),
             &FakeHttp::new(),
             ClientBind::Loopback,
-            Topology::Single,
         )
     }
 
@@ -1583,26 +1604,60 @@ mod tests {
     }
 
     #[test]
-    fn failed_publish_keeps_the_host_record_so_down_can_stop_it() {
+    fn a_failed_start_of_a_checkout_fails_again_until_its_cause_is_gone() {
         let tmp = TempDir::new().unwrap();
-        let project = project(&tmp);
-        let state_file = project.state_file();
-        let mut dev = DevManager::new(project).unwrap();
-        let stack = FakeStack::new().fail_on(" publish ", "publish failed");
-        assert!(dev
-            .up(
+        let stack = FakeStack::new();
+        let up = |http: &FakeHttp| {
+            let mut dev = DevManager::new(project(&tmp)).unwrap();
+            guarded_up(&mut dev, &stack, http)
+        };
+        for hosts in 1..=2 {
+            let http = FakeHttp::refusing("/pre_publish?", "cannot change the native program kind");
+            let error = up(&http).unwrap_err().to_string();
+            assert!(error.contains("from LyraCore 0.1"), "{error}");
+            assert!(error.contains("Keep using the matching 0.1"), "{error}");
+            assert_eq!(stack.terminated().len(), hosts);
+        }
+        let http = FakeHttp::new();
+        up(&http).unwrap();
+        assert_eq!(http.published().len(), 1);
+    }
+
+    #[test]
+    fn a_start_goes_on_where_an_interrupted_one_ended() {
+        struct Interrupted;
+        impl HttpClient for Interrupted {
+            fn post_json(&self, url: &str, bearer: Option<&str>, body: &str) -> Result<String> {
+                FakeHttp::new().post_json(url, bearer, body)
+            }
+            fn publish_module(&self, _: &str, _: &str, _: &[u8]) -> Result<()> {
+                panic!("Ctrl+C")
+            }
+        }
+        let tmp = TempDir::new().unwrap();
+        let stack = FakeStack::new();
+        let up = |http: &dyn HttpClient| {
+            DevManager::new(project(&tmp)).unwrap().up(
                 &stack.runner(),
                 &stack.inspector(),
-                &FakeHttp::new(),
+                http,
                 ClientBind::Loopback,
-                Topology::Single
             )
-            .is_err());
-        let state = RuntimeState::load(&state_file).unwrap();
-        assert!(state.spacetime.is_some());
-        dev.down(&stack.runner(), &stack.inspector(), false)
-            .unwrap();
-        assert_eq!(stack.terminated().len(), 1);
+        };
+        let interrupted = std::panic::AssertUnwindSafe(|| up(&Interrupted));
+        assert!(std::panic::catch_unwind(interrupted).is_err());
+        // Its Host still runs, with the rules from before.
+        assert!(stack.terminated().is_empty());
+        let http = FakeHttp::new();
+        up(&http).unwrap();
+        assert_eq!(http.published().len(), 1);
+        up(&http).unwrap();
+        assert_eq!(http.published().len(), 1, "the Realm is up");
+        let spawns = stack.calls().into_iter();
+        assert_eq!(
+            spawns.filter(|c| matches!(c, Call::Spawn { .. })).count(),
+            1
+        );
     }
 
     #[test]
@@ -1668,7 +1723,6 @@ mod tests {
                 &stack.inspector(),
                 &http,
                 ClientBind::Loopback,
-                Topology::Single,
             )
             .unwrap_err()
             .to_string();
@@ -1712,7 +1766,6 @@ mod tests {
             &stack.inspector(),
             &FakeHttp::new(),
             ClientBind::Loopback,
-            Topology::Single,
         )
         .unwrap();
         let error = dev
@@ -1736,7 +1789,6 @@ mod tests {
             &stack.inspector(),
             &FakeHttp::new(),
             ClientBind::Loopback,
-            Topology::Single,
         )
         .unwrap();
         dev
@@ -1871,15 +1923,11 @@ mod tests {
                 &self.stack.inspector(),
                 self,
                 ClientBind::Loopback,
-                Topology::Single,
             )
         }
 
         fn published(&self) -> bool {
-            self.stack
-                .rendered()
-                .iter()
-                .any(|call| call.contains(" publish "))
+            !self.http.published().is_empty()
         }
     }
 
@@ -1977,7 +2025,6 @@ mod tests {
                 &stack.inspector(),
                 &FakeHttp::new(),
                 ClientBind::Loopback,
-                Topology::Single,
             )
             .unwrap_err();
         assert!(
@@ -1997,7 +2044,6 @@ mod tests {
             &stack.inspector(),
             &http,
             ClientBind::Loopback,
-            Topology::Single,
         )
         .unwrap();
         let first = stack.calls().len();
@@ -2006,7 +2052,6 @@ mod tests {
             &stack.inspector(),
             &http,
             ClientBind::Loopback,
-            Topology::Single,
         )
         .unwrap();
         assert!(!stack.calls()[first..]
@@ -2018,7 +2063,6 @@ mod tests {
                 &stack.inspector(),
                 &http,
                 ClientBind::parse_lan("192.168.1.20").unwrap(),
-                Topology::Single,
             )
             .unwrap_err();
         assert!(error.to_string().contains("cannot change"));

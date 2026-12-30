@@ -22,7 +22,7 @@ impl<T> OwnHost<'_, T> {
         let own = project.stdb_uri();
         let server = server.unwrap_or(&own);
         // The port in `project.json` can change after the command chose its address.
-        if project.has_native_host() && !self.any_port && server != own {
+        if !self.any_port && server != own {
             return Err(Error::Usage(format!(
                 "this command started with {server}, but the project now uses {own}. Run it again"
             )));
@@ -92,6 +92,11 @@ impl<T: ProcessRunner> ProcessRunner for OwnHost<'_, T> {
         self.inner.run_streaming(cmd)
     }
 
+    fn run_streaming_stderr(&self, cmd: &CommandSpec) -> Result<String> {
+        self.check_command(cmd)?;
+        self.inner.run_streaming_stderr(cmd)
+    }
+
     fn run_streaming_observing_stderr(
         &self,
         cmd: &CommandSpec,
@@ -143,8 +148,7 @@ mod tests {
 
     fn native_project(root: &Path) -> ProjectLayout {
         std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
-        std::fs::create_dir_all(root.join("native-host")).unwrap();
-        std::fs::write(root.join("native-host/prepare-host.py"), "").unwrap();
+        ProjectLayout::native_rules_for_test(root);
         let project = ProjectLayout::from_root(root).unwrap();
         project.ensure_dirs().unwrap();
         std::fs::write(project.native_cli_config(), "spacetimedb_token = 'fixture'").unwrap();
@@ -165,7 +169,6 @@ mod tests {
         let find = || ProjectLayout::from_root(tmp.path());
 
         let with_token = [
-            publish::publish_command(&project, "lyracore").unwrap(),
             import::sql_command(&project, "lyracore", "SELECT 1"),
             import::call_command(&project, "lyracore", "reducer"),
             import::importer_command(&project, "lyracore"),

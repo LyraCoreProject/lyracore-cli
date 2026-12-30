@@ -6,51 +6,6 @@ use sha2::{Digest, Sha256};
 /// How long the watcher keeps asking a Host that gives no answer.
 const PATIENCE: Duration = Duration::from_secs(180);
 
-pub(super) fn stage(
-    project: &ProjectLayout,
-    path: &Path,
-    platform: &str,
-    build: &serde_json::Value,
-) -> Result<String> {
-    let root = rules_dir(project);
-    crate::project::create_private_dir(&root)?;
-    #[cfg(unix)]
-    crate::project::restrict_state_dir(&root)?;
-    let dir = tempfile::Builder::new()
-        .prefix(".stage-")
-        .tempdir_in(&root)?;
-    #[cfg(unix)]
-    crate::project::restrict_state_dir(dir.path())?;
-    fs::write(
-        dir.path().join("build.json"),
-        serde_json::to_vec_pretty(build)?,
-    )?;
-    let target = dir
-        .path()
-        .join("rules")
-        .with_extension(std::env::consts::DLL_EXTENSION);
-    // A filesystem that can share blocks between files does so here.
-    fs::copy(path, &target)?;
-    let library = File::open(&target)?;
-    let mut hash = Sha256::new();
-    std::io::copy(
-        &mut std::io::BufReader::with_capacity(1 << 20, &library),
-        &mut hash,
-    )?;
-    let mut permissions = library.metadata()?.permissions();
-    permissions.set_readonly(true);
-    library.set_permissions(permissions)?;
-    let digest = format!("{:x}", hash.finalize());
-    let receipt = json!({"sha256": digest, "abi": 1, "version": "dev", "platform": platform});
-    fs::write(dir.path().join("receipt.json"), receipt.to_string())?;
-    let destination = root.join(&digest);
-    if !destination.exists() {
-        library.sync_all()?;
-        fs::rename(dir.path(), &destination)?;
-    }
-    Ok(digest)
-}
-
 #[derive(Deserialize, PartialEq, Debug)]
 pub(super) struct Host {
     protocol: u32,
@@ -99,7 +54,7 @@ impl<'a> Client<'a> {
         inspector: &dyn ProcessInspector,
         http: &'a dyn HttpClient,
     ) -> Result<Self> {
-        publish::require_native_host(project, inspector, &project.stdb_uri())?;
+        crate::cmd::publish::require_native_host(project, inspector, &project.stdb_uri())?;
         if !RuntimeState::load(&project.state_file())?.native_hot_reload {
             return Err(Error::Usage(
                 "dev watch requires Development reload. Run `lyracore dev down` first.".into(),
@@ -233,7 +188,7 @@ impl<'a> Client<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::{fake::FakeHttp, LoopbackHttpClient};
+    use crate::http::LoopbackHttpClient;
     use std::io::{BufRead, BufReader, Write};
 
     #[test]
@@ -249,10 +204,12 @@ mod tests {
             let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
             second.write_all((head + body).as_bytes()).unwrap();
         });
-        let store = tempfile::TempDir::new().unwrap();
-        let token = store.path().join("token");
+        let checkout = tempfile::TempDir::new().unwrap();
+        fs::write(checkout.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        let project = ProjectLayout::from_root(checkout.path()).unwrap();
+        crate::token::keep_for_test(&project);
         let client = Client {
-            credential: crate::token::retained_or_mint(&FakeHttp::new(), &token, &url).unwrap(),
+            credential: crate::token::operator(&project).unwrap(),
             url,
             http: &LoopbackHttpClient,
         };

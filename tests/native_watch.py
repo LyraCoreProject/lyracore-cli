@@ -88,10 +88,8 @@ def project(core, host, root):
     add_probe(root)
     (root / "native-host").mkdir(exist_ok=True)
     shutil.copyfile(core / "native-host/rust-toolchain.toml", root / "native-host/rust-toolchain.toml")
-    (root / "native-host/prepare-host.py").write_text("# The caller supplied this test's prebuilt Host.\n")
-    target = root / ".lyracore/native-host/SpacetimeDB/target/release"
-    target.mkdir(parents=True)
-    shutil.copy2(host, target / "spacetimedb-standalone")
+    # The caller supplied this test's prebuilt Host.
+    (root / "native-host/prepare-host.py").write_text(f"print({str(host.resolve())!r})\n")
 
 
 @contextmanager

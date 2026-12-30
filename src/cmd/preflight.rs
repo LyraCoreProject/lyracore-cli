@@ -29,17 +29,12 @@
 use crate::cmd::doctor::{parse_version, Version};
 use crate::proc::{CommandSpec, ProcessRunner};
 use crate::project::ProjectLayout;
-use crate::rls;
+use crate::{rls, rules};
 use crate::{Error, Result};
 use std::path::{Path, PathBuf};
 
-/// Set this to skip check 2 where `spacetimedb-standalone` (which schema extraction shells out to)
-/// is unavailable. Same name as the shell's, so a documented workaround keeps working.
-pub const SKIP_SCHEMA_VAR: &str = "PREFLIGHT_SKIP_SCHEMA";
-
 /// A scratch directory that removes itself. `spacetime generate`'s output is read by check 3 and
-/// then thrown away: this is NOT the gateway-binding regen of danger-zones §1.2, nothing in
-/// `gateway/src/stdb/bindings/` is touched.
+/// then thrown away: the checkout gets no generated file.
 struct ScratchDir(PathBuf);
 
 impl ScratchDir {
@@ -184,7 +179,7 @@ fn check_versions(
         Some(found) if found == pinned => println!("spacetime CLI ok ({found})"),
         found => failures.bad(format!(
             "spacetime CLI reports {}, this repository is pinned to {pinned} \
-             ({}/Cargo.toml, gateway/Cargo.toml). Install the matching CLI:\n    \
+             ({}/Cargo.toml). Install the matching CLI:\n    \
              curl -sSf https://install.spacetimedb.com | sh -s -- --version {pinned}",
             found.map_or_else(|| "unknown".to_string(), |v| v.to_string()),
             ProjectLayout::MODULE_DIR,
@@ -242,13 +237,6 @@ pub fn deploy_check_command(project: &ProjectLayout) -> CommandSpec {
 // check 2 — real, offline schema extraction
 // ---------------------------------------------------------------------------------------------
 
-/// `spacetime generate` builds the wasm with our deploy features and extracts the module schema
-/// through it — the same code path that rejects a bad `#[default]` literal, reproducing publish's
-/// error verbatim. It needs no node and touches no database.
-pub fn schema_command(project: &ProjectLayout, out_dir: &Path) -> CommandSpec {
-    schema_command_for_language(project, out_dir, "rust")
-}
-
 /// Schema extraction and publishing use the checkout's Cargo configuration. Ambient Rust flags
 /// must not select a different schema while the prepared bindings still match the source hashes.
 pub(crate) fn module_command(project: &ProjectLayout, program: &str) -> CommandSpec {
@@ -257,35 +245,6 @@ pub(crate) fn module_command(project: &ProjectLayout, program: &str) -> CommandS
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("CARGO_BUILD_RUSTFLAGS")
-        .env_remove("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS")
-}
-
-/// Build the one schema-extraction command shared by preflight and Package Datascript builds.
-///
-/// The language and destination differ, but the module path, deploy feature set and
-/// non-interactive overwrite policy must stay identical: both commands describe the same wasm.
-pub(crate) fn schema_command_for_language(
-    project: &ProjectLayout,
-    out_dir: &Path,
-    language: &str,
-) -> CommandSpec {
-    module_command(project, "spacetime")
-        .arg("generate")
-        .arg("--lang")
-        .arg(language)
-        .arg("--module-path")
-        .arg(project.module_dir().to_string_lossy().to_string())
-        .arg("--out-dir")
-        .arg(out_dir.to_string_lossy().to_string())
-        .arg(format!(
-            "--build-options={}",
-            ProjectLayout::DEPLOY_FEATURES
-        ))
-        // The invocation is fully specified. Ignore any spacetime.json found by walking upward
-        // from the contributor's caller directory; its generate entries could change the output.
-        .arg("--no-config")
-        .arg("-y")
-        .cwd(&project.root)
 }
 
 /// The verdict lines out of a chatty extractor log, falling back to the whole thing.
@@ -321,36 +280,23 @@ fn check_schema(
     runner: &dyn ProcessRunner,
     scratch: &Path,
     have_cli: bool,
-    skip_schema: bool,
     failures: &mut Failures,
 ) -> bool {
-    step("module schema + #[default] values validate (offline wasm schema extraction)");
+    step("module schema + #[default] values validate (offline)");
     if !have_cli {
         println!("SKIP: no `spacetime` on PATH — schema not validated");
         return false;
     }
-    if skip_schema {
-        println!("SKIP: {SKIP_SCHEMA_VAR} is set — schema not validated");
-        failures.bad(format!(
-            "{SKIP_SCHEMA_VAR} bypassed the deployment-critical schema check; this preflight \
-             cannot approve a publish"
-        ));
-        return false;
-    }
-    match runner.run_and_wait(&schema_command(project, scratch)) {
+    match rules::generate(project, runner, "spacetime", "rust", &[], scratch) {
         Ok(_) => {
             println!("ok");
             true
         }
         Err(e) => {
             println!("{}", verdict_lines(&e.to_string()));
-            failures.bad(format!(
-                "the module schema is invalid — `spacetime publish` would reject this migration \
-                 (see above). If the failure above is the EXTRACTOR itself (no \
-                 spacetimedb-standalone), re-run with {SKIP_SCHEMA_VAR}=1 to collect the remaining \
-                 diagnostics; preflight will still fail because nothing validated your #[default] \
-                 encodings."
-            ));
+            failures.bad(
+                "the module schema is invalid — the Host would reject this migration (see above)",
+            );
             false
         }
     }
@@ -584,28 +530,13 @@ pub fn run(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<()> {
         println!("The Release's Module was checked when it was built; nothing to preflight.");
         return Ok(());
     }
-    run_with_schema_skip(project, runner, std::env::var_os(SKIP_SCHEMA_VAR).is_some())
-}
-
-fn run_with_schema_skip(
-    project: &ProjectLayout,
-    runner: &dyn ProcessRunner,
-    skip_schema: bool,
-) -> Result<()> {
     let mut failures = Failures::default();
 
     let have_cli = check_versions(project, runner, &mut failures);
     check_deploy_build(project, runner, &mut failures);
 
     let scratch = ScratchDir::new()?;
-    let generated = check_schema(
-        project,
-        runner,
-        scratch.path(),
-        have_cli,
-        skip_schema,
-        &mut failures,
-    );
+    let generated = check_schema(project, runner, scratch.path(), have_cli, &mut failures);
     check_rls(project, generated.then(|| scratch.path()), &mut failures);
     check_db_threading(project, &mut failures);
     check_datascript_identity(project, runner, &mut failures);
@@ -758,19 +689,19 @@ mod tests {
     fn schema_extraction_is_offline_and_writes_nothing_into_the_checkout() {
         let tmp = TempDir::new().unwrap();
         let project = fixture(&tmp);
-        let scratch = ScratchDir::new().unwrap();
-        let rendered = schema_command(&project, scratch.path()).render();
+        let stack = FakeStack::new();
+        check_schema(
+            &project,
+            &stack.runner(),
+            &tmp.path().join("scratch"),
+            true,
+            &mut Failures::default(),
+        );
+        let rendered = stack.rendered().join("\n");
         assert!(rendered.contains("spacetime generate"), "{rendered}");
-        assert!(
-            rendered.contains("--build-options=--features=debug_reducers"),
-            "{rendered}"
-        );
-        // NOT the gateway-binding regen: no --include-private, and the output is a scratch dir.
+        assert!(rendered.contains("--features=debug_reducers"), "{rendered}");
+        // The output is a scratch folder.
         assert!(!rendered.contains("--include-private"), "{rendered}");
-        assert!(
-            !rendered.contains("gateway"),
-            "nothing in gateway/src/stdb/bindings/ may be touched: {rendered}"
-        );
         // Offline: it must never speak to a node.
         for forbidden in ["publish", "call", " sql", "delete", "-c "] {
             assert!(
@@ -945,32 +876,6 @@ mod tests {
                 .iter()
                 .any(|command| command.contains("spacetime generate")),
             "schema extraction requires the missing CLI: {rendered:?}"
-        );
-    }
-
-    #[test]
-    fn explicitly_skipped_schema_is_a_blocker_after_independent_checks_run() {
-        let tmp = TempDir::new().unwrap();
-        let project = fixture(&tmp);
-        let stack = FakeStack::new();
-
-        let error = run_with_schema_skip(&project, &stack.runner(), true).unwrap_err();
-        assert!(
-            error.to_string().contains("Nothing was published"),
-            "{error}"
-        );
-        let rendered = stack.rendered();
-        assert!(
-            rendered
-                .iter()
-                .any(|command| command.contains("cargo check")),
-            "the independent deploy build must still run: {rendered:?}"
-        );
-        assert!(
-            !rendered
-                .iter()
-                .any(|command| command.contains("spacetime generate")),
-            "the explicit skip must bypass extraction: {rendered:?}"
         );
     }
 

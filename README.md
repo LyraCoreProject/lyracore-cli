@@ -24,9 +24,9 @@ commit pinned in `.lyracore-cli-rev`. You do not need to clone this CLI reposito
 ```
 
 Core's installer also supplies a global `lyracore` launcher that works from checkout subdirectories.
-Checkouts with `native-host/prepare-host.py` run one Native Host and one Shard. Import your world
-content before play. Use `lyracore dev status` to check the Host, game listeners and Shard.
-Stop the processes owned by the CLI with `lyracore dev down`.
+A checkout runs one Native Host and one Shard. Import your world content before play. Use
+`lyracore dev status` to check the Host, game listeners and Shard. Stop the processes owned by the CLI
+with `lyracore dev down`.
 
 A new import removes World Editor edits to spawns, patrols, gameobjects and
 imported creatures, items and spells. Items, creatures and spells created
@@ -57,9 +57,8 @@ line](docs/commands.md#update-a-project-folder).
 
 ## Older checkouts and host administration
 
-Older Core checkouts use a Gateway and four Shards by default. Use `dev up --single` for one Shard.
-Run `lyracore bindings` before a direct editor check. `dev up` prepares bindings automatically.
-See the [bindings contract](docs/commands.md#bindings).
+This CLI runs a Core checkout that has native rules. For a checkout of LyraCore 0.1, use the CLI that the
+checkout pins in `.lyracore-cli-rev`.
 
 `lyracore production status` inspects an explicitly named production topology without changing it.
 Root-only systemd reconciliation lives in the separate `lyracore-ops` binary and uses the selected
@@ -81,7 +80,9 @@ python3 -m unittest discover -s deploy -p 'test_*.py'
 
 Unit tests use fake process adapters and temporary directories. Checkout-update integration tests
 also invoke the built CLI and Git against disposable local repositories, without network access.
-No test starts a real realm or administers a host service.
+No test starts a real realm or administers a host service. When `LYRACORE_TEST_SPACETIME` names a
+`spacetimedb-cli` with its `spacetimedb-standalone` beside it, the fakes also ask it whether it takes
+each command. CI does that.
 
 [Core contract ownership](docs/contract-ownership.md) records the interfaces needed to remove the
 remaining artifact-format and import-verification duplication without losing checks.

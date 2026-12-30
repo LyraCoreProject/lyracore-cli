@@ -97,12 +97,12 @@ fn check_place(
         return Ok(None);
     }
     if matches!(command, Command::Doctor) {
-        if release.is_some() || ProjectLayout::discover().is_err() {
-            return Err(lyracore_cli::Error::Usage(
+        return match ProjectLayout::discover() {
+            Ok(checkout) if release.is_none() => checkout.require_native_rules().map(|()| None),
+            _ => Err(lyracore_cli::Error::Usage(
                 "`lyracore doctor` checks a Source Checkout. An Official Release needs no build tools; see the quickstart for what it needs at run time.".into(),
-            ));
-        }
-        return Ok(None);
+            )),
+        };
     }
     let project = ProjectLayout::discover()?;
     command.check_place(&project, &command_name(args))?;
@@ -191,14 +191,7 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
             foreground: false,
         } => {
             let mut dev = cmd::dev::DevManager::new(ProjectLayout::discover()?)?;
-            dev.up(
-                &runner,
-                &inspector,
-                &http,
-                bind,
-                lyracore_cli::project::Topology::Single,
-            )
-            .map(|_| EXIT_OK)
+            dev.up(&runner, &inspector, &http, bind).map(|_| EXIT_OK)
         }
         Command::Stop { forget } => {
             let project = ProjectLayout::discover()?;
@@ -215,7 +208,7 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
         }
         Command::Logs { all } => {
             let dev = cmd::dev::DevManager::new(ProjectLayout::discover()?)?;
-            dev.logs(None, all).map(|_| EXIT_OK)
+            dev.logs(all).map(|_| EXIT_OK)
         }
         Command::Version => {
             println!("{}", lyracore_cli::release::version_line(release.as_ref()));
@@ -244,21 +237,6 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
             let blocking = cmd::doctor::report(&checks);
             Ok(if blocking { EXIT_FAILURE } else { EXIT_OK })
         }
-        Command::Bindings { check } => {
-            let project = ProjectLayout::discover()?;
-            if check {
-                let prepared = cmd::bindings::check(&project)?;
-                println!(
-                    "{}",
-                    serde_json::to_string(&prepared)
-                        .map_err(|e| lyracore_cli::Error::Process(e.to_string()))?
-                );
-            } else {
-                cmd::bindings::ensure(&project, &runner)?;
-                println!("Gateway bindings are ready.");
-            }
-            Ok(EXIT_OK)
-        }
         Command::Preflight => {
             cmd::preflight::run(&ProjectLayout::discover()?, &runner).map(|_| EXIT_OK)
         }
@@ -276,15 +254,15 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
             &ProjectLayout::discover()?,
             &runner,
             &inspector,
+            &http,
             &databases,
             skip_preflight,
             server.as_deref(),
         )
         .map(|_| EXIT_OK),
-        Command::DevUp { bind, topology } => {
+        Command::DevUp { bind } => {
             let mut dev = cmd::dev::DevManager::new(ProjectLayout::discover()?)?;
-            dev.up(&runner, &inspector, &http, bind, topology)
-                .map(|_| EXIT_OK)
+            dev.up(&runner, &inspector, &http, bind).map(|_| EXIT_OK)
         }
         Command::DevWatch { whole } => {
             let mut dev = cmd::dev::DevManager::new(ProjectLayout::discover()?)?;
@@ -297,7 +275,7 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
         }
         Command::DevCheck => {
             let dev = cmd::dev::DevManager::new(ProjectLayout::discover()?)?;
-            dev.check(&runner, &http).map(|_| EXIT_OK)
+            dev.check(&http).map(|_| EXIT_OK)
         }
         Command::DevSmoke {
             account,
@@ -310,9 +288,9 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
             })
             .map(|_| EXIT_OK)
         }
-        Command::DevLogs { component, all } => {
+        Command::DevLogs { all } => {
             let dev = cmd::dev::DevManager::new(ProjectLayout::discover()?)?;
-            dev.logs(component, all).map(|_| EXIT_OK)
+            dev.logs(all).map(|_| EXIT_OK)
         }
         Command::DevDown { forget } => {
             let project = ProjectLayout::discover()?;
@@ -324,7 +302,7 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
             dev.down(&runner, &inspector, forget).map(|_| EXIT_OK)
         }
         Command::ImportCheck { profile_shards } => {
-            cmd::import::run_check(&ProjectLayout::discover()?, &runner, &http, &profile_shards)
+            cmd::import::run_check(&ProjectLayout::discover()?, &http, &profile_shards)
                 .map(|_| EXIT_OK)
         }
         Command::ImportWorld(options) => cmd::import::run_world(
@@ -348,7 +326,7 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
             source,
         } => {
             let project = ProjectLayout::discover()?;
-            cmd::account::apply(&project, change, &user, source, &runner, &http).map(|_| EXIT_OK)
+            cmd::account::apply(&project, change, &user, source, &http).map(|_| EXIT_OK)
         }
         Command::ConfigShow => cmd::config::show(&ProjectLayout::discover()?).map(|_| EXIT_OK),
         Command::ConfigSetClientData { path } => {
@@ -391,22 +369,14 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
         Command::PackagesEnable { name } => {
             cmd::packages::lifecycle::enable(&ProjectLayout::discover()?, &name).map(|_| EXIT_OK)
         }
-        Command::PackagesDisable { name, yes } => cmd::packages::lifecycle::disable(
-            &ProjectLayout::discover()?,
-            &cmd::packages::lifecycle::Realm {
-                runner: &runner,
-                inspector: &inspector,
-                http: &http,
-                prompt: &cmd::import::TtyPrompt::packages_disable(),
-            },
-            &name,
-            yes,
-        )
-        .map(|_| EXIT_OK),
+        Command::PackagesDisable { name } => {
+            cmd::packages::lifecycle::disable(&ProjectLayout::discover()?, &name).map(|_| EXIT_OK)
+        }
         Command::PackagesApply(options) => cmd::packages::apply::run(
             &ProjectLayout::discover()?,
             &runner,
             &inspector,
+            &http,
             &cmd::import::TtyPrompt::packages_apply(),
             &options,
         )
@@ -424,7 +394,7 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
         .map(|_| EXIT_OK),
         Command::CharacterGm { name, enabled } => {
             let project = ProjectLayout::discover()?;
-            cmd::character::gm(&project, &runner, &http, &name, enabled).map(|_| EXIT_OK)
+            cmd::character::gm(&project, &http, &name, enabled).map(|_| EXIT_OK)
         }
         Command::ProductionStatus(options) => {
             let status = cmd::production::inspect(&options, &runner);

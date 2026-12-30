@@ -119,7 +119,7 @@ pub fn next(
     if next_line {
         println!(
             "LyraCore {target} is out. Moving to it needs a new import of the world. \
-             LyraCore {target} shows what you keep and lose before it changes anything."
+             Read the release notes of LyraCore {target} before you update."
         );
         if wish.check {
             println!("This check changed nothing.");
@@ -772,7 +772,7 @@ mod tests {
         let machine = Installed::new(&["0.1.1"]);
         let stack = FakeStack::new();
         for (wanted, expected) in [
-            ("0.3.0", "from the latest one to the next line"),
+            ("0.3.0", "only to a later release of its line"),
             ("0.1.0", "cannot go back"),
             ("0.1.2+/../../x", "not a Release version"),
             ("v0.1.2", "not a Release version"),

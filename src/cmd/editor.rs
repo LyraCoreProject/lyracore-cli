@@ -47,11 +47,6 @@ fn run_with_notices(
         let install = project.editor_install(&rev);
         (install.join(MELD_BINARY), install, Some(rev))
     };
-    if !project.has_native_host() {
-        return Err(Error::Usage(
-            "lyracore editor needs a Native Host checkout (native-host/prepare-host.py)".into(),
-        ));
-    }
     crate::cmd::publish::require_native_host(project, inspector, &project.stdb_uri()).map_err(
         |error| {
             Error::Usage(format!(
@@ -355,8 +350,7 @@ mod tests {
         fn new() -> Self {
             let tmp = TempDir::new().unwrap();
             std::fs::write(tmp.path().join("Cargo.toml"), "[workspace]\n").unwrap();
-            std::fs::create_dir_all(tmp.path().join("native-host")).unwrap();
-            std::fs::write(tmp.path().join("native-host/prepare-host.py"), "").unwrap();
+            ProjectLayout::native_rules_for_test(tmp.path());
             let project = ProjectLayout::from_root(tmp.path()).unwrap();
             std::fs::write(project.editor_pin(), format!("{REV}\n")).unwrap();
             let stack = running_host(&project);

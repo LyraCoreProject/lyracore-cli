@@ -61,7 +61,7 @@ pub(crate) fn prepare(
     };
     let mut rebuild = missing() || !script::stale(project, &enabled.script_paths())?.is_empty();
     if !enabled.deltas.is_empty() && project.release().is_none() {
-        runner.run_streaming(&build::typegen_command(project))?;
+        build::generate_typings(project, runner)?;
     }
     if !enabled.deltas.is_empty() {
         for delta in &enabled.deltas {
@@ -190,11 +190,11 @@ pub fn run(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<()> {
     let mut snapshot_unverifiable = false;
 
     // The shared core parser owns Script Artifact structure, Event Binding contracts, and the
-    // one-artifact-per-Package rule. This Rust-only check needs neither Bun nor the Module wasm.
+    // one-artifact-per-Package rule. This Rust-only check needs neither Bun nor the Module.
     build::validate_script_artifacts(project, runner, &enabled.script_paths())?;
 
     // The typings are an input of a Package Delta only, so a checkout that ships Runtime Scripts
-    // and no Datascript is checked without building the module wasm at all.
+    // and no Datascript is checked without building the Module at all.
     if !enabled.deltas.is_empty() {
         if project.release().is_none() {
             println!(
@@ -202,15 +202,13 @@ pub fn run(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<()> {
                  a clean checkout)",
                 project.datascript_types_dir().display()
             );
-            runner
-                .run_streaming(&build::typegen_command(project))
-                .map_err(|e| {
-                    Error::Process(format!(
-                        "could not extract the Module schema as TypeScript, so `packages check` \
-                         cannot tell whether the generated typings are current. Nothing was \
-                         checked.\n  ({e})"
-                    ))
-                })?;
+            build::generate_typings(project, runner).map_err(|e| {
+                Error::Process(format!(
+                    "could not extract the Module schema as TypeScript, so `packages check` \
+                     cannot tell whether the generated typings are current. Nothing was \
+                     checked.\n  ({e})"
+                ))
+            })?;
         }
 
         for artifact in &enabled.deltas {
@@ -364,9 +362,10 @@ mod tests {
         run(&project, &stack.runner()).unwrap();
 
         let calls = stack.rendered();
-        assert_eq!(calls.len(), 1, "{calls:?}");
-        assert!(calls[0].contains("spacetime generate"), "{calls:?}");
-        assert!(calls[0].contains("--lang typescript"), "{calls:?}");
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls[0].contains("--example native_schema"), "{calls:?}");
+        assert!(calls[1].contains("spacetime generate"), "{calls:?}");
+        assert!(calls[1].contains("--lang typescript"), "{calls:?}");
     }
 
     /// A Package may ship both kinds into one generated directory. Each is checked against its own

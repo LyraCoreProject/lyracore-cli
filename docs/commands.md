@@ -76,17 +76,19 @@ A Custom Release build can omit the flag and needs no Go toolchain.
 | `libexec/lyracore-importer`, `libexec/lyracore-delta-check` | Core's importer and Package checker |
 | `libexec/bun` | Bun |
 | `libexec/meld` | The World Editor when supplied with `--editor` |
-| `share/module.wasm` | The Module |
+| `share/rules.so` (`share/rules.dylib` on macOS) | The Module: the game rules as a library that the Host loads |
 | `share/importer/` | `pull-vmangos.py`, its `vmangos.lock`, the import floors, `import-class-spells.sh` and `vmangos-source.sh` |
 | `share/datascripts/` | The Datascript toolchain with its dependencies and Module typings |
 | `licenses/` | LyraCore, SpacetimeDB (Business Source License 1.1), Bun and, when included, Meld |
 
 `release.json` records `version`, `core_commit`, `os`, `arch`, `glibc` (the build machine's, which
 is the oldest the Release runs on; `null` on macOS), `module_features` and `packages`, the Packages
-whose Rust the Module carries. Official Releases also record `official_packages_commit`, the
-collection revision checked against that Release. `bin/lyracore` compares `os`, `arch` and `glibc` with the machine and
-prints a sentence instead of a loader error when they do not match. It does not check `libstdc++`,
-which the Native Host also links; every glibc distribution from the same era ships one.
+whose Rust the Module carries. `rules_sha256` is the SHA-256 of the library. `start` and `update` compare
+it before they use the library, and refuse a damaged Release. Official Releases also record
+`official_packages_commit`, the collection revision checked against that Release. `bin/lyracore` compares
+`os`, `arch` and `glibc` with the machine and prints a sentence instead of a loader error when they do
+not match. It does not check `libstdc++`, which the Native Host also links; every glibc distribution from
+the same era ships one.
 
 ### Project folders
 
@@ -118,12 +120,11 @@ The update first selects a Release:
 - Otherwise the newest full release of the line on GitHub.
 - `--version VERSION` selects a Release. `--prerelease` also considers prereleases.
 
-When your 0.1 Realm is up to date, `lyracore update` offers 0.2. Moving to 0.2 needs a new import of
-the world. Type `yes` to download 0.2, or pass `--yes` in a script. LyraCore 0.2 then shows what you
-keep and lose before asking whether to move the Realm. If you already downloaded 0.2, `lyracore update`
-asks before opening it again. `--version 0.2.0` follows the same steps and still updates 0.1 first.
-`--check` names 0.2 when it is available and changes nothing. Without a terminal, `lyracore update`
-only names 0.2 and succeeds, so a script that keeps your Realm up to date goes on working.
+A Realm does not move from 0.1 to 0.2 yet. The data of a 0.1 Realm holds rules that LyraCore 0.2 cannot
+run, and the step that moves them does not exist. When your 0.1 Realm is up to date, `lyracore update`
+offers to download 0.2. LyraCore 0.2 then says that it cannot run this folder, and changes nothing. Keep
+the 0.1 Release that `project.json` names: `lyracore start` goes on using it. A Source Checkout of 0.2
+refuses the data of a 0.1 Realm in the same way, so keep the 0.1 checkout too.
 
 If the last update of the folder did not finish, the update goes on with the Release that began it,
 and downloads it if it is not installed. `--version` can name a later one of the same line, such as
@@ -139,13 +140,14 @@ on running. If the update dies, the next download deletes what is left. As in th
 For an update within the line, the link `~/.local/bin/lyracore` moves to the selected Release if it
 leads to an earlier or deleted Release in the same `releases/` directory. With `--check`, the update
 names the Release and checks free disk for the copy and the start. The download needs space too.
-When 0.1 opens 0.2, `lyracore start` still uses 0.1 until 0.2 moves the Realm.
+When 0.1 opens 0.2, `lyracore start` goes on using 0.1.
 
 ##### Move the Realm
 
-1. It checks that the Realm can be moved: that you own the project folder, the release line, the free
-   disk, that the data holds no link and is on the disk of the project folder, and that no systemd
-   service runs the Realm. If a service does, it prints the three commands to use instead.
+1. It checks that the Realm can be moved: that you own the project folder, the release line, that the
+   rules of the new Release are whole, the free disk, that the data holds no link and is on the disk of
+   the project folder, and that no systemd service runs the Realm. If a service does, it prints the three
+   commands to use instead.
 2. It stops the Realm, which saves every Character.
 3. It copies `native-data`, `native-jwt`, `native-owner-token` and `project.json` from `.lyracore/` to
    `.lyracore/backups/update/`, and syncs the copy to the disk. No Host can start meanwhile. On Btrfs and
@@ -266,12 +268,16 @@ the service manager then starts the Realm again. In a systemd service of `Type=n
 reports that the service is ready when the Realm is ready. It refuses a Realm that already runs.
 Ctrl+C ends only this command and leaves the Host running; use `stop`.
 
-`start` runs the Release's Native Host and publishes `share/module.wasm` with the Release's
-`spacetime`; it builds and preflights nothing. Then it claims the operator, runs
+`start` runs the Release's Native Host, copies the rules to `.lyracore/rules/<SHA-256>/` and publishes
+that SHA-256; it builds and preflights nothing. Then it claims the operator, runs
 `debug_repair_after_publish`, sets the Realm address and checks that the world listener answers
 with an authentication challenge, as `dev up` does. It uses the Operator's token that the Host
 writes at its first start, and never your own `spacetime login`. It prints one line saying the
 Module runs with `debug_reducers`. Like `dev up`, it needs `openssl` to make the Native Host's signing keys.
+
+If a step fails, `start` and `dev up` stop the Host that they launched. The next one starts from the
+beginning. After an interruption, such as Ctrl+C, that Host still runs, and the next `start` or `dev up`
+goes on with the publish.
 
 `account create`, `account password`, `character gm`, `sql`, `config` and the `import` and `packages` commands work in a
 project folder too. Every other command needs a Source Checkout, and `dev …` names its
@@ -303,13 +309,12 @@ lyracore start [--lan IP] [--foreground]
 lyracore stop [--forget]
 lyracore status
 lyracore logs [--all]
-lyracore bindings [--check]
 lyracore preflight
 lyracore publish [DATABASE ...] [--skip-preflight] [--server URL]
-lyracore dev up [--single] [--lan IP]
+lyracore dev up [--lan IP]
 lyracore dev watch [--whole]
 lyracore dev status
-lyracore dev logs [spacetime|gateway] [--all]
+lyracore dev logs [--all]
 lyracore dev check
 lyracore dev smoke ACCOUNT CHARACTER [--password-stdin]
 lyracore dev down [--forget]
@@ -329,7 +334,7 @@ lyracore client pack --out DIR [--zip]
 lyracore packages add FOLDER|GIT-URL|NAME [--yes]
 lyracore packages update [NAME] [--yes]
 lyracore packages enable NAME
-lyracore packages disable NAME [--yes]
+lyracore packages disable NAME
 lyracore packages remove NAME [--yes]
 lyracore packages apply [DATABASE ...] [--check] [--yes] [--force-all] [--client-data PATH]
 lyracore packages config NAME [KEY [VALUE]] [--new] [--database NAME ...]
@@ -401,7 +406,7 @@ in the editor stay.
 The CLI verifies the snapshot, finds the client’s `Data/` directory and prepares the importer.
 A Release uses its prebuilt importer. A Source Checkout builds it with Cargo. For each
 destination, the CLI runs the importer modes, re-arms runtime schedules and checks the content.
-This gives six stages for a single Shard and twelve for the sharded fixture.
+This gives six stages for one Shard.
 
 The importer arms gather pools in batches during world content loading. The full world also
 loads the curated class trainer offerings after talents. Long modes and Verification print
@@ -430,7 +435,11 @@ Server-issued Operator credentials reach importer subprocesses through a tempora
 CLI config with owner-only permissions. The CLI removes that config when the import ends. The
 global SpacetimeDB login stays intact.
 
-The sharded destination plan is fixed:
+One Shard uses `full-world` by default. The importer reads the map list from the snapshot.
+`--world-profile alliance-single` selects the Alliance early game and maps 36 and 369.
+
+To spread the world over several Shards, name each one with `--profile-shard PROFILE=SHARD`. The
+assignment must be complete, for example:
 
 | Destination | Profile | Spatial result |
 | --- | --- | --- |
@@ -438,9 +447,9 @@ The sharded destination plan is fixed:
 | `lyracore-kalimdor` | `alliance-kalimdor` | Teldrassil and Darkshore on map 1 |
 | `lyracore-instances` | `instances` | whole map 36 with required WMO geometry, no open-world terrain or navigation pass |
 
-A single Shard uses `full-world` by default. The importer reads the map list from the snapshot.
-`--world-profile alliance-single` selects the Alliance early game and maps 36 and 369.
-`import check` and `import vmaps` reuse the recorded selection.
+Without `--profile-shard`, `import check` and `import vmaps` use only `lyracore`, with the profile of its
+last import. After an import with assignments, give both the same ones again.
+
 Every importer child names its destination and loopback SpacetimeDB endpoint. The world-content
 mode loads the vmangos spell catalogue before the world AI, because the Module refuses EventAI
 relay definitions that name a missing spell. That catalogue already supplies caster spells, so
@@ -527,7 +536,7 @@ is saved and can replace a stale path.
 ```
 
 A Package is a drop-in folder under `packages/<name>/`. `module/build.rs` discovers it and compiles
-its `src/` into the module wasm; `--pack-client` picks up its `client/` half. Installing one adds
+its `src/` into the rules library; `--pack-client` picks up its `client/` half. Installing one adds
 code that runs inside the module with full access to every table in the database, so `add` is built
 around saying so.
 
@@ -619,8 +628,7 @@ network access to the collection.
 ## `packages enable`, `disable`, `remove` — taking a Package out of the build
 
 ```bash
-./lyracore packages disable my-package        # tear down, then out of the build, still on disk
-./lyracore packages disable my-package --yes  # answer the teardown question in advance
+./lyracore packages disable my-package        # out of the build, still on disk
 ./lyracore packages enable my-package         # back into the build
 ./lyracore packages remove my-package         # delete a disabled Package, asks first
 ./lyracore packages remove my-package --yes   # answer the deletion question in advance
@@ -634,44 +642,23 @@ Packages the next build compiles.
 Both directories are on the same filesystem, so the rename is atomic and each verb undoes the other's
 move. The Provenance Stamp lives inside the folder, so it travels with the move and is never
 rewritten: a re-enabled Package still reports its Package Source and still reads as `clean` rather
-than drifted. `enable` never asks. `disable` asks before it runs Package Teardown, because teardown
-deletes the Package's rows.
+than drifted. Neither verb asks something. `disable` still takes `--yes`, which has no effect.
 
 Name collisions fail before anything moves, on the Rust identifier rather than the folder name. A
 disabled `foo_bar` cannot be enabled next to an enabled `foo-bar`, because both fold onto
 `pkg_foo_bar`.
 
-**`disable` runs Package Teardown for compiled Packages before it moves them.** Disabling takes the Package's tables
-out of the schema, so the next publish removes them. SpacetimeDB refuses to remove a table that
-still holds rows, and `lyracore publish` never passes the destructive wipe flag, so that publish
-stops. Teardown prevents this. When the recorded dev stack is up, `disable` calls
-`teardown_package` on every Shard of the recorded topology, then once more on each Shard. On each
-Shard, teardown does these steps:
+**`disable` refuses a Package with compiled Rust if the Realm has data.** The next build would have none of
+its tables, and the Native Host cannot remove a table from the data of a Realm, also an empty one. So every
+later publish would fail. Keep the Package, or make a new Realm without it. If you never published the
+Package, move its folder to `.lyracore/packages-disabled/` yourself. The message has the command.
 
-- It empties the Package's tables and deletes its Package Config.
-- It stops the Package's hooks and tick passes until a build without the Package runs.
-- It makes the Package's Characters Dormant Characters. They go offline and lose their live
-  entities, and their Accounts and Characters stay.
+**A Custom Release refuses to disable a Package that it has built in.** Its rules contain the Package with
+or without the folder. A new Release without the Package cannot take over a Realm that has its tables. Keep
+the Package, or make a new Realm with a Release that was built without it.
 
-`disable` asks before the teardown, and `--yes` answers in advance. If a Shard refuses, nothing
-moves. The usual Refusal is a Package Character that is crossing
-between Shards. Re-run `disable` when the crossing settles. When the stack is down, `disable` moves
-the folder without a teardown and reports the Package's tables. The next publish then stops if
-those tables hold rows; enable the Package, start the stack, and disable it again.
-
-For a Package without compiled Rust, `disable` moves the folder without calling Package
-Teardown. Data, Package Config, and Runtime Scripts already applied to the Realm remain in place.
-
-The off path for a Package on a running Realm:
-
-```bash
-./lyracore packages disable playerbots   # asks, tears down every Shard, then moves the folder
-./lyracore packages apply                # publish without its Rust and remove its artifacts
-./lyracore client sync                   # only when the Package ships client content
-```
-
-`packages enable` followed by `packages apply` brings the Package back fresh: empty tables and default
-Package Config. Its Dormant Characters stay as they are, and the Package creates new ones.
+`disable` moves the folder of every other Package. Its data and Package Config stay in the Realm. The next
+`packages apply` removes the artifacts that it applied.
 
 **`packages remove NAME` deletes, so it has gates.** It requires the Package to be disabled already,
 and points at `packages disable` when it is not: the build has to stop compiling a Package before
@@ -729,11 +716,11 @@ Apply Package Deltas with `packages apply`, below.
 A Package Config row is one durable value a Package reads and the Operator edits. A Package seeds
 its own defaults when it initialises, so the list shows real keys with live values.
 
-**The rows are per-Shard state.** Every database of the fixture topology holds its own copy, and the
-Module coordinates none of them. A write therefore goes to every Shard of the recorded topology, the
-same set `packages apply` uses when no database is named. A read visits every Shard too: when they
-do not agree on a key, the command names each Shard's answer instead of printing one of them. A
-Shard with no row for the key reads as `(unset)`, which is the same kind of disagreement.
+**The rows are per-Shard state.** Every Shard holds its own copy, and the Module coordinates none of
+them. Without `--database`, the command uses the local Realm's Shard `lyracore`. With several names, a
+write goes to each of them, and a read visits each of them too: when they do not agree on a key, the
+command names each Shard's answer instead of printing one of them. A Shard with no row for the key reads
+as `(unset)`, which is the same kind of disagreement.
 
 **The Module owns which keys exist.** Writing a key the Package never seeded needs `--new`, which is
 the `allow_new` argument of `set_package_config`. Without it the Module refuses the write and names
@@ -766,9 +753,9 @@ typings or Datascript typecheck. With Datascripts, the steps are:
 0. `bun --version` must match the exact `engines.bun` pin in `datascripts/package.json`.
    A mismatch is a hard failure: the next steps run `bun install` and the locked `tsc`
    against the Bun on `PATH`.
-1. `spacetime generate --lang typescript` extracts the schema **through the module wasm** and writes
-   it to `datascripts/generated/`. Offline: it builds the module and reads it, and touches no
-   database.
+1. Core's `native_schema` example prints the schema of **the module itself**, and
+   `spacetime generate --lang typescript` writes the typings from it to `datascripts/generated/`.
+   Offline: it builds the module and reads it, and touches no database.
 2. `bun install --frozen-lockfile` installs exactly what `datascripts/bun.lock` records. Frozen, so
    a build never silently resolves a newer dependency than the next author will get.
 3. `tsc --noEmit` typechecks Core's Datascript project and each enabled Package's local Datascripts.
@@ -815,7 +802,7 @@ Typechecking **before emission** carries the same reasoning one step further: a 
 fails to typecheck should not run at all, so step 3 gates step 5 the way step 1 gates step 3.
 
 The typings cover **core and installed Package tables alike**, and by construction rather than by a
-second mechanism: `module/build.rs` compiles every enabled Package into the same module wasm, so a
+second mechanism: `module/build.rs` compiles every enabled Package into the same module, so a
 table a Package registers is in the schema `spacetime generate` reads. Install a Package that
 declares a table, re-run `packages build`, and its row type is in `datascripts/generated/types.ts`.
 
@@ -831,7 +818,7 @@ datascripts/
   runtime-scripts/ the Runtime Script Toolchain — a Bun workspace, so one `bun install` covers both
 ```
 
-`generated/` is git-ignored on purpose. It is a ~400-file, 2 MB projection of the module wasm that
+`generated/` is git-ignored on purpose. It is a ~400-file, 2 MB projection of the module that
 `packages build` reproduces on every run. Committing it would put a large mechanical diff in every
 schema change and create a second source of truth that can disagree with the Module. The Module is
 the schema's authority.
@@ -938,7 +925,7 @@ git-ignored output and Build Identities detect changes to their author inputs. K
 
 ## `packages apply`
 
-Native checkouts default to the single `lyracore` Shard. Package reads, Module publication,
+Package reads, Module publication,
 schedule repair and artifact application use `.lyracore/native-cli.toml`. The local Native Host
 must be recorded and running before the command starts. This command targets the local node on
 port 3000; it does not inherit `publish --server` from another invocation.
@@ -949,10 +936,9 @@ Prepare and activate the installed Packages on a running Realm:
 lyracore packages apply [DATABASE ...] [--check] [--yes] [--force-all] [--client-data PATH]
 ```
 
-With no Shard names, native checkouts use `lyracore`; legacy checkouts use the recorded development
-topology. Named Shards are used exactly as given. It never infers a production Shard list. Run it
-from the checkout whose Module and Packages you intend to deploy, with an Operator identity on
-each target.
+With no Shard names, the command uses `lyracore`. Named Shards are used exactly as given. It never infers
+a production Shard list. Run it from the checkout whose Module and Packages you intend to deploy, with an
+Operator identity on each target.
 
 The command checks Build Identities and builds missing or stale artifacts from installed sources.
 A Datascript needs the pinned Bun version and your own client data. If its Base Snapshot is missing,
@@ -968,10 +954,14 @@ Local generated files can change during a check.
 
 If the Package Inventory contains Rust, or a target records pending Package Teardown, `apply`
 publishes this checkout's Module. It runs preflight and repairs schedules on each published Shard
-before continuing. Legacy checkouts also run the Loot Roll upgrade check. Rust Packages cause a
+before continuing. Rust Packages cause a
 publish on every run, including disabled Packages whose code may still be deployed after an offline disable;
-artifact provenance does not track compiled Rust. Disable a Rust Package through
-`packages disable` before removing it so its tables and Characters receive Package Teardown.
+artifact provenance does not track compiled Rust. If a Realm has data, `packages disable` refuses a Rust
+Package. Do not take its folder away by hand then: the Host refuses rules that remove its tables.
+
+`apply` builds the Module once for all targets. Before the first write, it asks the Host whether each
+target takes it. If one refuses, nothing changes on any of them. `--check` asks the same questions, so
+with Rust in the Package Inventory it builds the Module too.
 
 Each Shard completes its publish and schedule repair, when needed, before applying artifacts.
 Only then does the command continue to the next Shard:
@@ -1019,7 +1009,7 @@ authoritative parser and tracer, so a malformed or conflicting prebuilt artifact
 invocation `packages build`'s typegen step uses, so a Module schema change makes a committed
 artifact stale even on a clean checkout that never ran `packages build` itself. The typings are an
 input of a Package Delta alone, so a checkout shipping only Runtime Scripts skips that step and
-builds no module wasm. Nothing else is regenerated: this command never runs Bun and never re-emits
+builds no module. Nothing else is regenerated: this command never runs Bun and never re-emits
 anything, so it needs neither Bun nor a Base Snapshot to do its job.
 
 A missing Base Snapshot is reported and does not fail the check: the snapshot is the Operator's own
@@ -1152,25 +1142,6 @@ directory. Neither repo carries a zip library, so a machine without the binary g
 the reason, and keeps the directory that was already built. A `<DIR>.zip` this command did not
 write is refused rather than overwritten.
 
-## `bindings`
-
-Run `./lyracore bindings` before a Gateway Cargo build or editor check on a fresh Core checkout.
-It generates private Rust bindings from the local Module with `debug_reducers`, using the pinned
-Rust and SpacetimeDB tools. Schema generation and CLI publishing take Rust flags from the
-checkout's Cargo configuration and ignore ambient Rust-flag overrides. It does not contact a Realm. `dev up` prepares them before its Gateway
-build, and the publish upgrade check reads the prepared schema.
-
-Files live under `.lyracore/generated/gateway/`, outside the source tree. Repeated preparation
-reuses output while source and generated-file hashes match. Module and workspace sources, installed
-Package sources, the Runtime Script event catalogue, Cargo configuration and lockfile, and tool
-pins determine freshness. A failed generation leaves the previous complete output in place.
-
-`./lyracore bindings --check` checks existing output without running Cargo or SpacetimeDB and
-prints JSON with `directory` and `watches`. Core's Gateway build script uses that contract through
-the installed pinned CLI. Missing or stale bindings stop the build with preparation instructions.
-Deleting `.lyracore/generated/gateway/` clears the generated cache, including old directories kept
-for compilers that were already running.
-
 ## `preflight` — the offline deploy gate
 
 ```bash
@@ -1187,8 +1158,8 @@ sql, so it is safe against a live stack:
    against. A missing or drifted CLI is a hard failure but does **not** skip checks 2–3.
 1. the module builds with `--features=debug_reducers` — the feature a publish bakes in and the
    default test config never compiles.
-2. real offline wasm schema extraction (`spacetime generate` into a scratch directory that deletes
-   itself). `PREFLIGHT_SKIP_SCHEMA=1` still skips it where `spacetimedb-standalone` is unavailable.
+2. real offline schema extraction: the module prints its schema, and `spacetime generate` writes
+   bindings from it into a scratch directory that deletes itself.
 3. every `#[client_visibility_filter]` names real tables and columns. Ported to Rust from an
    internal Python script, so **`python3` is no longer a prerequisite**; the port was verified
    differentially against the Python over the real module (same verdict and same message on every
@@ -1198,39 +1169,32 @@ sql, so it is safe against a live stack:
 ## `publish` — the one correct deploy
 
 ```bash
-./lyracore publish                                    # every database of the active fixture topology
+./lyracore publish                                    # the local Realm's Shard, `lyracore`
 ./lyracore publish lyracore lyracore-world-1 realm-core   # several shards, in order
 ```
 
-In legacy checkouts, omitting names publishes every database in the recorded fixture topology.
-An active single fixture has one database. An active sharded fixture uses all of its databases.
-Without a recorded fixture, the command uses the default sharded topology. Explicit names select
-exactly those databases, in the order given.
-
-Legacy checkouts render `spacetime publish -s local -p <checkout>/module
---build-options=--features=debug_reducers --yes <DATABASE>`. The command runs `preflight` first,
-then publishes databases in order and stops at the first failure.
+The command runs `preflight` first, then publishes the databases in the order given and stops at the
+first failure. Without names, it publishes `lyracore`.
 
 Database names cannot start with a flag. The CLI refuses destructive wipe flags and unknown
-options before starting a process. `--skip-preflight` skips offline checks. Legacy checkouts still
-prepare bindings and check Loot Roll upgrade readiness.
-
-Native checkouts publish one Shard named `lyracore` by default, using
-`.lyracore/native-cli.toml` for the publisher identity. They do not run the legacy multi-Shard
-upgrade checks. To target a separate native node on the same machine, use:
+options before starting a process. `--skip-preflight` skips offline checks. The publisher identity
+is in `.lyracore/native-cli.toml`. To target a separate Native Host on the same machine, use:
 
 ```bash
 ./lyracore publish --server http://127.0.0.1:13000
 ```
 
-`--server` requires a native checkout and its private publisher configuration. The URL must use
+A publish builds the rules as a library, copies it to `.lyracore/rules/<SHA-256>/`, asks the Host for the
+changes to the tables, and then sends the SHA-256. With several databases it asks for all of them first,
+so a refusal leaves every one on its old rules. The Host refuses a change that would lose rows. A folder
+in `.lyracore/rules/` that is whole is used again, and a damaged one is replaced. The node loads the
+library from its `LYRACORE_RULES_DIR`. `start` and `dev up` set it. For a separate node, set it to the
+absolute path of `.lyracore/rules`.
+
+`--server` requires the private publisher configuration. The URL must use
 HTTP, a numeric loopback address and a nonzero port. It cannot include credentials or a path.
-Without this option, native publishing targets `http://127.0.0.1:3000`. All native publishes
-require the private publisher configuration before any command runs. Publishing to port 3000
+Without this option, the target is `http://127.0.0.1:3000`. Publishing to port 3000
 requires a recorded Native Host with a matching live process identity that holds the port.
-A stale `native_runtime` flag is insufficient. Stop recorded legacy processes with `dev down`,
-then use `dev up` to create the native Realm. An explicit target on another port can use an isolated
-native node while the legacy runtime remains recorded.
 
 `account`, `character`, `sql`, `import`, `dev check`, `dev smoke`, `packages config` and `packages
 disable` of a compiled Package need the recorded Native Host too, because they send it the Operator's
@@ -1265,15 +1229,18 @@ write, or service action. It is the canonical log parser for the production runb
 operating system's actual sockets separately.
 
 Runtime files live in the git-ignored `.lyracore/` — `state.json` for the processes the CLI started,
-`logs/{spacetime,gateway}.log`, and `coordinator-token` (mode `0600`) if this host had no
-`spacetime login` and the CLI minted a local identity for it.
+`logs/spacetime.log`, and the Operator's `native-owner-token` and `native-cli.toml` (mode `0600`).
 
 ## Native Host startup
 
-A Core checkout with `native-host/prepare-host.py` selects the native runtime. `dev up` builds
-that pinned host, starts its HTTP endpoint on `127.0.0.1:3000`, and opens the logon and world
-listeners on ports 3724 and 8085. `--lan` changes only the two game listener addresses. The host
-owns all three listeners. No Gateway process starts.
+`dev up` builds the Native Host that the checkout pins, starts its HTTP endpoint on `127.0.0.1:3000`, and
+opens the logon and world listeners on ports 3724 and 8085. `--lan` changes only the two game listener
+addresses. The Host owns all three listeners.
+
+A checkout of LyraCore 0.1 has no native rules: `module/examples/native_schema.rs` is missing. This CLI
+refuses it before it builds, starts or writes something, and names the way out: the CLI that the checkout
+pins, or a newer checkout. `update` runs there, because it gets that CLI. `dev down`, `dev status` and
+`dev logs` run there too, because the Realm can still run when you check out an older commit.
 
 Startup runs preflight, publishes one Shard named `lyracore`, claims the Operator, installs its
 GUID range and sets the Realm address. It checks for an actual WoW world authentication
@@ -1292,8 +1259,11 @@ Publishing and Operator calls use the same retained identity. The CLI names
 `.lyracore/native-owner-token` to the Host in `LYRACORE_NATIVE_OPERATOR_TOKEN`. The Host writes a
 token to that file at its first start, and lets only the owner of that token create a database. The
 CLI copies the token to its publisher configuration, `.lyracore/native-cli.toml`. Both files have
-mode `0600`. If you delete the token, the Host makes another at its next start, and that one does not
-own the Realm that you have. Native publishes target the explicit loopback URI.
+mode `0600`. If a Realm has a database and its token file is gone, `start`, `dev up` and `update` refuse,
+because the Host would make a new token, and that one does not own the Realm. If `native-cli.toml` or a copy
+in `.lyracore/backups` still has the token, the message has the command that brings the file back. If those
+copies hold different tokens, the message names them all and recommends none. Native publishes target the
+explicit loopback URI.
 
 Native startup requires OpenSSL 3 or newer on PATH. Before starting the Host, the CLI creates a
 persistent P-256 JWT key pair in `.lyracore/native-jwt`. The directory has mode `0700`, and both
@@ -1303,23 +1273,21 @@ private key, corrupt key material or a mismatched pair stops startup without rep
 keys. The Host receives this directory through `--jwt-key-dir`; a certificate authority already
 set in `native-data/config.toml` retains precedence.
 
-`doctor` checks the same OpenSSL requirement for native checkouts. A missing command, LibreSSL,
+`doctor` checks the same OpenSSL requirement. A missing command, LibreSSL,
 or an unsupported version is a blocking failure with a link to the installation instructions.
 The check reads the version only; it does not create or change signing keys.
 
-Native state lives in `.lyracore/native-data`; startup creates a new local Realm there. It does
-not merge data from the old Shards. Stop a recorded legacy runtime with `dev down` first. An
+The Realm lives in `.lyracore/native-data`; the first start creates it there. If processes of an older
+checkout are still recorded, stop them with `dev down` first. An
 unrelated process on any required port causes startup to stop before publishing. The CLI records
 the Native Host before publishing, so `dev down` can still stop it after a later step fails.
 
-`publish` without names, content imports and Character operations select the single Shard for
-native checkouts. `account create` computes the SRP salt and verifier locally and calls the Module
-over authenticated loopback HTTP. It does not build or invoke a Gateway binary. The password stays
-out of process arguments and HTTP requests.
+`account create` computes the SRP salt and verifier locally and calls the Module
+over authenticated loopback HTTP. The password stays out of process arguments and HTTP requests.
 
 `dev status` reports the host and its listeners. `dev logs` shows the host log, and `dev down`
 stops the recorded host. Repeating `dev up` reuses a healthy native runtime. Changing its listener
-addresses requires `dev down` first. `--single` remains accepted and has no effect on native startup.
+addresses requires `dev down` first. `--single` is still accepted and changes nothing.
 The Native Host runs in a separate process group. Ctrl+C during startup leaves it running; use
 `dev down` to stop it.
 
@@ -1348,8 +1316,8 @@ Cargo settings. Files directly in the `tests`, `benches` or `examples` folder of
 of the rules, so saving one builds nothing. Build errors leave the running rules intact. Save again
 after fixing them.
 
-The CLI stages immutable libraries under `.lyracore/dev-native-rules`. Keep this directory
-with the development database. The Host opens the last whole install again on restart.
+The CLI stages immutable libraries under `.lyracore/rules`, as `start` and `publish` do. Keep this
+directory with the database. The Host opens the last whole install again on restart.
 Requests carry digests only. If the Host does not answer an install, the watcher sends the same
 request ID again, and the Host carries it out once. A status request waits 5 seconds and is then
 sent again on a new connection. The watcher names every step that takes longer than 3 seconds.
@@ -1397,62 +1365,7 @@ trait or dereference. A glob import in another file keeps its old meaning when y
 A patched function's `module_path!()` names the patch crate. For the ordinary visibility and
 name checks use `./lyracore dev watch --whole` or a regular build.
 
-## Startup for older Core checkouts
-
-1. Starts SpacetimeDB on `127.0.0.1:3000`, **or reuses one already listening there.** A node the CLI
-   did not start is never recorded and never stopped by `dev down`.
-2. Builds the gateway.
-3. Runs `preflight`, then publishes **every database in the recorded topology** — all four of the
-   default sharded fixture, or just `lyracore` under `--single` — through the same internal command
-   `lyracore publish` uses — which is what guarantees `--features=debug_reducers`, `--yes`,
-   `-s local`, and the unreachability of a `-c` wipe. No path here renders a `spacetime publish` any
-   other way, clears a database, or re-selects the SpacetimeDB server. A checkout the gate rejects
-   is not published and no gateway is started against it.
-4. Resolves the **coordinator credential** (below), minting one from the local node if this host has
-   no SpacetimeDB login.
-5. Calls `claim_operator` as that identity (idempotent for the same identity, so repeating `dev up`
-   is not an error).
-6. Starts the gateway, with the same credential, bound to loopback.
-
-Re-running `dev up` on a healthy stack does nothing. On a partially-up stack it starts only the
-missing part.
-
-### The coordinator credential — no spacetimedb.com account required
-
-The gateway's coordinator connection reads the **private** `game_account`/`game_session` tables and
-calls the operator-gated `provision_account`, so it must authenticate as the identity that claimed
-the operator. Without that it starts, warns, and dies ~15s later on `coordinator subscriptions not
-applied within 15s`, which reads like a node fault rather than a credential one.
-
-`dev up` takes the first credential that exists (#297):
-
-1. **`.lyracore/coordinator-token`** — one this CLI minted for this checkout earlier. It wins,
-   because it is the identity that already claimed the operator; `claim_operator` is TOFU and
-   refuses a different one, so preferring anything else here would lock the checkout out of its own
-   database.
-2. **`spacetime login show --token`** — an existing SpacetimeDB login is reused, and nothing is
-   minted or copied into the checkout.
-3. **`POST /v1/identity` on the local node** — a *server-issued* identity, persisted at mode `0600`
-   for rung 1.
-
-Rung 3 is what keeps `git clone && ./lyracore dev up` anonymous: `spacetime login` offers only the
-spacetimedb.com browser flow, and this fixture never needs it. The claim then follows the
-credential — a login token *is* the `spacetime` CLI's identity, so that path still shells out to
-`spacetime call`; a server-issued one is sent to the node's HTTP API with a bearer header, because
-shelling out would claim the operator for the CLI's identity while the gateway ran as the minted
-one.
-
-`account create` walks the same ladder **without** rung 3: a freshly minted identity has claimed
-nothing, so provisioning would be refused *after* the password had been read. It refuses first and
-names `dev up`.
-
-The credential reaches a child as an environment variable, never argv, and the node as an
-`Authorization` header, never a URL — so it is absent from rendered commands, logs, errors and
-`state.json`. Its only on-disk copy is the `0600` file above.
-
-A fresh Module creates configuration and runtime schedules. `dev up` claims the Operator on
-each Shard, repairs schedules, sets the Realm address on the default World Shard,
-and starts the Gateway. It creates no Accounts, Characters, or playable content.
+## After the first start
 
 Provision your Account, import your world, and check content before play:
 
@@ -1462,9 +1375,8 @@ Provision your Account, import your world, and check content before play:
 ./lyracore dev check
 ```
 
-`dev check` asks each World Shard and Instance Pool to check its completed import and actual
-content dependencies. It reports missing content with the Module's diagnostic. Realm-core
-needs no spatial content. The command changes no content and is separate from offline
+`dev check` asks the Shard to check its completed import and actual content dependencies. It reports
+missing content with the Module's diagnostic. The command changes no content and is separate from offline
 `preflight` and the process status in `dev status`.
 
 Use `./lyracore import check --profile-shard PROFILE=SHARD ...` to check the same explicit
@@ -1480,12 +1392,12 @@ profile floors, and dependency checks pass. A failed import stays unavailable fo
 
 In an Official Release, use `lyracore start --lan 192.168.1.50`. Both commands bind the logon
 (3724) and world (8085) listeners to the chosen address. The CLI sets that address in
-`game_realm`. Older Gateways read it from `LYRACORE_REALM_ADDRESS` in `gateway/src/config.rs`.
+`game_realm`.
 Other devices on this network can reach the Realm. Keep LyraCore 0.1 off the internet.
 
 **SpacetimeDB stays on loopback.** Its default address is `127.0.0.1:3000`. The LAN address must be
 private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`); a public address or `0.0.0.0` is a usage
-error, not a wildcard bind. A running gateway cannot be rebound — switching modes is refused, with
+error, not a wildcard bind. A running Host cannot change its addresses — switching modes is refused, with
 the `dev down` to run first, rather than reported as "already up".
 
 LAN mode supports local development. It uses the Accounts and passwords you provision.
@@ -1511,83 +1423,6 @@ It performs no fixture restoration or automatic Account provisioning.
 override each time. Smoke requires running local processes and uses the recorded client
 address, including LAN mode.
 
-### Sharded out of the box, on purpose
-
-**This reverses a documented decision** (#327). This section used to read "One database, on purpose",
-and the fixture used to *unset* the topology variables so a contributor could not end up with a
-gateway pointed at databases the CLI never published. That was the right call for "get a client
-connected" and the wrong call for "show what this project is": a visitor who followed the quickstart
-never met the sharded topology at all, and sharding is the thing that makes LyraCore different.
-
-> **The fixture shrank on 2026-08-08 (#471):** the region tier — and with it the `lyracore-elwynn`
-> region shard and the Northshire Valley | rest-of-Elwynn seam the quickstart used to walk — was
-> removed from the codebase. The fixture keeps the broad splits: the continental shard map and
-> realm-core.
-
-> **The instance pool joined on 2026-08-11 (#108):** for the reason the region shard left. It is a
-> production tier a fresh clone could not exercise at all, so instance routing was the one split
-> nobody developed against.
-
-`dev up` brings up a **four-database** fixture, one per production tier in
-[`architecture.md`](https://github.com/LyraCoreProject/LyraCore/blob/main/docs/architecture.md) §3.1, all of it published and health-checked by the CLI
-itself:
-
-| Database | Role |
-| --- | --- |
-| `lyracore` | default World Shard for imported Eastern Kingdoms maps and the Realm advertisement |
-| `lyracore-kalimdor` | world shard for map 1, reached via a `LYRACORE_SHARD_MAP` rule |
-| `lyracore-instances` | the instance pool — every dungeon run (map 36, the Deadmines), reached by a second rule of the same shape |
-| `lyracore-realm` | realm-core — accounts and sessions, the character→shard index, load samples |
-
-So a fresh clone has two live splits: the **Eastern Kingdoms | Kalimdor** continental divide,
-crossed by the escrowed cross-database transfer rather than by walking, and the **open world |
-instance** one, crossed at a dungeon portal.
-
-Both shard-map rules are the same shape (`<map>:*=<db>`), because an instance map routes exactly
-like a continent one. The bucket half of a rule exists to spread ONE map's instances over a pool of
-several databases; a one-database pool does not need it, and map 0 is named by neither rule —
-Eastern Kingdoms stays whole on the default database.
-
-Three of those four names are production's own, and deliberately: what keeps a fixture off a
-production node is the node it is published to (`-s local`, loopback:3000), never the name.
-
-All World Shards and the Instance Pool require `./lyracore import` with public world data and
-your own client MPQs before play. The import assigns `alliance-eastern` to `lyracore`, `alliance-kalimdor` to
-`lyracore-kalimdor`, and the instance-only `instances` profile to `lyracore-instances`. The single
-topology receives their union in `lyracore`. Each destination is verified independently after its
-clear-and-reload stages, so rerun the command after fixing a failure.
-
-⚠ **Dungeon populations still spawn on the world shard until you say otherwise.** Routing map 36 off
-`lyracore` does not move the spawning with it: `game_config.hosts_instances` is a per-database flag
-that defaults to on everywhere, so the gateway logs one WARNING per start saying every entry spawns
-~207 creatures on the world writer and evicts them again after the transfer. The run works. To model
-the production split, turn the flag off on the world shard once — it survives a republish:
-
-```bash
-spacetime sql -s local lyracore "UPDATE game_config SET hosts_instances = false WHERE id = 0"
-```
-
-Leave it alone under `dev up --single`, where the one database has to host its own dungeons.
-
-The CLI still *owns* the topology rather than inheriting it: the variables above are set to the
-fixture's own values for the child gateway, so a contributor with the production recipe exported in
-their shell gets the fixture, not a four-database gateway pointed at production database names. And
-`dev status` / `doctor` report **every** fixture database, not just the default — a partial publish
-presents as an unrelated mid-session hang (`docs/danger-zones.md` §3), which is a brutal first
-experience to debug.
-
-> ⚠ **A schema change now means republishing every fixture database, not one.** `./lyracore publish`
-> covers the set; the same rule the production realm has always had (`docs/danger-zones.md` §1.2)
-> now applies locally, because the local realm is now genuinely sharded. Republishing only
-> `lyracore` after a migration leaves the other three on the old schema.
-
-**`dev up --single` is the escape hatch.** It publishes and runs `lyracore` alone, with
-`LYRACORE_SHARD_MAP`, `LYRACORE_SHARD_MAP_FILE` and `LYRACORE_REALM_CORE`
-unset — per `gateway/src/config.rs`, an unconfigured shard map collapses every lookup to
-`LYRACORE_DATABASE`, so the result is byte-identical to a single-database build. Reach for it when
-you are debugging something that is not about sharding, when RAM is tight (four databases cost more
-than one), or to establish whether a bug is a sharding bug at all.
-
 ## `character gm` — grant or revoke GM commands
 
 ```bash
@@ -1595,15 +1430,11 @@ than one), or to establish whether a bug is a sharding bug at all.
 ./lyracore character gm NAME false   # level 0 — revokes it
 ```
 
-Calls the operator-gated `set_gm_level` reducer, authenticated with the same coordinator credential
-`dev up` resolved (§"The coordinator credential" above) — never `spacetime call`, because that
+Calls the operator-gated `set_gm_level` reducer, authenticated with the Operator credential that
+`dev up` keeps — never `spacetime call`, because that
 shells out as the `spacetime` CLI's own identity, which is not necessarily the one that claimed the
-operator. If the checkout has no coordinator credential yet, it refuses and names `dev up`, the same
+operator. If the checkout has no Operator credential yet, it refuses and names `dev up`, the same
 remedy `account create` gives for the same problem.
-
-Characters live on **world shards**, never realm-core, so it walks the shards in topology order
-(just `lyracore` under `--single`) and calls each in turn, stopping at the first one that has a
-player by that name. A miss on every shard is reported once, aggregated, rather than once per shard.
 
 ## `sql` — read and edit the local Realm's database
 
@@ -1690,18 +1521,15 @@ Three things that fail independently:
   time too, not just "a PID exists");
 - **the endpoint** — the recorded process holds the port where it was bound, which in `--lan` mode is the LAN address, not
   loopback;
-- **the databases** — **every** fixture database is actually published on the node
-  (`spacetime describe`: schema only, no rows, no writes) — all four in the default topology, just
-  `lyracore` under `--single`. A stack whose PIDs and ports are both perfect is still broken if
+- **the database** — `lyracore` is actually published on the node (`spacetime describe`: schema only,
+  no rows, no writes). A stack whose PIDs and ports are both perfect is still broken if
   nothing was ever published to the node it is pointed at, and that is the one state the other two
-  checks cannot see. Checking only the default would miss the *partial* publish, which is worse:
-  it presents as an unrelated mid-session hang rather than a loud failure
-  (`docs/danger-zones.md` §3). A Native Host answers only its Operator, so there the check uses
+  checks cannot see. The Host answers only its Operator, so the check uses
   `.lyracore/native-cli.toml` and not your own `spacetime login`.
 
 `doctor` checks a Source Checkout. An Official Release needs no build tools.
 In a checkout, `doctor` checks the project layout, `rustc` and SpacetimeDB against the checkout's
-versions, Cargo, the WASM target, the three ports, and OpenSSL 3 or newer for a native checkout.
+versions, Cargo, the three ports, and OpenSSL 3 or newer.
 `doctor` checks **minimum** versions. `preflight` requires an **exact** match against the pins.
 
 `doctor` also reports the **client data** path from `config.json` (§"`config`" above): unset, or set
@@ -1718,7 +1546,6 @@ files. That is a file-count limit. The current day's file has no byte limit.
 Starting a new Host moves the previous console log to `.lyracore/logs/spacetime.log.1` and opens a
 fresh `spacetime.log`. The five previous logs stay, and `.5` is the oldest. Console output can still
 grow during a run. Older duplicate files under `.lyracore/native-data/logs/` can still be present.
-Startup replaces `.lyracore/logs/publish.log` when it publishes again.
 
 The Host logs at INFO by default. To collect more detail, stop the Realm, set
 `level = "debug"` in the `[logs]` section of `.lyracore/native-data/config.toml`, and start it
@@ -1820,8 +1647,8 @@ Nothing restarts automatically. To rebuild and republish after an update, run:
 
 ## `dev logs` — bounded output
 
-`lyracore dev logs [spacetime|gateway]` shows the last 100 lines of each selected log,
-capped at 64 KiB per file. `--all` streams the complete files without loading them into memory.
+`lyracore dev logs` shows the last 100 lines of the Native Host log, capped at 64 KiB. `--all` streams
+the complete file without loading it into memory.
 Neither form follows future output.
 
 ## Exit codes

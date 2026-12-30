@@ -1,5 +1,4 @@
 pub mod account;
-pub mod bindings;
 pub mod build;
 pub mod character;
 pub mod client;
@@ -19,7 +18,7 @@ pub mod sql;
 pub mod triage;
 pub mod update;
 
-use crate::project::{ClientBind, Component, ProjectLayout, Topology};
+use crate::project::{ClientBind, ProjectLayout};
 use crate::{Error, Result};
 use account::{AccountChange, PasswordSource};
 use import::{ImportOptions, VmapOptions};
@@ -37,9 +36,6 @@ pub enum Command {
         query: String,
     },
     Editor,
-    Bindings {
-        check: bool,
-    },
     Publish {
         /// Empty names select the runtime defaults; see docs/commands.md.
         databases: Vec<String>,
@@ -48,7 +44,6 @@ pub enum Command {
     },
     DevUp {
         bind: ClientBind,
-        topology: Topology,
     },
     /// `whole` builds the whole Module on every change.
     DevWatch {
@@ -56,7 +51,6 @@ pub enum Command {
     },
     DevStatus,
     DevLogs {
-        component: Option<Component>,
         all: bool,
     },
     DevCheck,
@@ -120,8 +114,6 @@ pub enum Command {
     },
     PackagesDisable {
         name: String,
-        /// `--yes`: the teardown confirmation was answered in advance (scripted runs).
-        yes: bool,
     },
     PackagesRemove {
         name: String,
@@ -209,9 +201,6 @@ impl Command {
             ["logs"] => Ok(Command::Logs { all: false }),
             ["logs", "--all"] => Ok(Command::Logs { all: true }),
             ["logs", ..] => Err(Error::Usage("usage: lyracore logs [--all]".into())),
-            ["bindings"] => Ok(Command::Bindings { check: false }),
-            ["bindings", "--check"] => Ok(Command::Bindings { check: true }),
-            ["bindings", ..] => Err(Error::Usage("usage: lyracore bindings [--check]".into())),
             ["sql", query] if !query.trim().is_empty() => Ok(Command::Sql {
                 query: (*query).to_string(),
             }),
@@ -265,20 +254,12 @@ impl Command {
             ["dev", "smoke", ..] => Err(Error::Usage("`dev smoke` needs ACCOUNT CHARACTER [--password-stdin]".to_string())),
             ["dev", "down"] => Ok(Command::DevDown { forget: false }),
             ["dev", "down", "--forget"] => Ok(Command::DevDown { forget: true }),
-            ["dev", "logs", rest @ ..] => {
-                let mut component = None;
-                let mut all = false;
-                for arg in rest {
-                    match *arg {
-                        "--all" if !all => all = true,
-                        name if component.is_none() => {
-                            component = Some(Component::parse(name).ok_or_else(|| Error::Usage(format!("unknown log component or option '{name}'; use spacetime, gateway, or --all")))?);
-                        }
-                        other => return Err(Error::Usage(format!("unexpected dev logs argument '{other}'"))),
-                    }
-                }
-                Ok(Command::DevLogs { component, all })
-            },
+            // The Host's log is the only one; the issue form of Core names it.
+            ["dev", "logs"] | ["dev", "logs", "spacetime"] => Ok(Command::DevLogs { all: false }),
+            ["dev", "logs", "--all"] | ["dev", "logs", "spacetime", "--all"] => {
+                Ok(Command::DevLogs { all: true })
+            }
+            ["dev", "logs", ..] => Err(Error::Usage("usage: lyracore dev logs [--all]".into())),
             ["dev"] => Err(Error::Usage(
                 "`dev` needs a subcommand: up, watch, status, check, logs, smoke, down".to_string(),
             )),
@@ -369,8 +350,9 @@ impl Command {
                 name: parse_packages_move("enable", rest)?,
             }),
             ["packages", "disable", rest @ ..] => {
-                let (name, yes) = parse_packages_name_and_yes("disable", rest)?;
-                Ok(Command::PackagesDisable { name, yes })
+                // It asks nothing. Scripts can still give `--yes`.
+                let (name, _) = parse_packages_name_and_yes("disable", rest)?;
+                Ok(Command::PackagesDisable { name })
             }
             ["packages", "remove", rest @ ..] => {
                 let (name, yes) = parse_packages_name_and_yes("remove", rest)?;
@@ -499,7 +481,6 @@ impl Command {
             | Command::Update { .. } => Place::Either,
             Command::Doctor
             | Command::Preflight
-            | Command::Bindings { .. }
             | Command::Publish { .. }
             | Command::DevUp { .. }
             | Command::DevWatch { .. }
@@ -555,6 +536,19 @@ impl Command {
                 "`lyracore {name}` runs a Release's project folder. In a Source Checkout, use \
                  `{checkout}`."
             ))),
+            // A checkout that lost its native rules can still have a Realm that runs. And one of 0.1 can
+            // get its own CLI.
+            (_, false)
+                if !matches!(
+                    self,
+                    Command::DevDown { .. }
+                        | Command::DevStatus
+                        | Command::DevLogs { .. }
+                        | Command::Update { .. }
+                ) =>
+            {
+                project.require_native_rules()
+            }
             _ => Ok(()),
         }
     }
@@ -730,9 +724,7 @@ fn parse_packages_update(args: &[&str]) -> Result<Command> {
 ///
 /// Flags and Shard names interleave freely, but a Shard name is validated the moment it is taken:
 /// anything flag-shaped that is not one of this verb's own options is REFUSED rather than passed on
-/// to a subprocess, exactly as `publish` refuses it. An empty list is not a default target list — it
-/// means "none named", which `apply` resolves against the recorded development topology once it can
-/// read one.
+/// to a subprocess, exactly as `publish` refuses it.
 fn parse_packages_apply(args: &[&str]) -> Result<Command> {
     let mut options = packages::apply::ApplyOptions::default();
     let mut rest = args.iter();
@@ -998,11 +990,6 @@ fn parse_import_check(args: &[&str]) -> Result<Command> {
     Ok(Command::ImportCheck { profile_shards })
 }
 
-/// `dev up [--single] [--lan <IP>]`, in either order.
-///
-/// The two options are orthogonal — `--single` chooses how many databases, `--lan` chooses who can
-/// reach the two client-facing ports — so refusing to combine them would only mean a contributor
-/// debugging a sharded realm from a LAN client had to go back to hand-rolling the launch.
 fn parse_start(args: &[&str]) -> Result<Command> {
     let mut bind = ClientBind::Loopback;
     let mut foreground = false;
@@ -1029,14 +1016,11 @@ fn parse_start(args: &[&str]) -> Result<Command> {
 
 fn parse_dev_up(args: &[&str]) -> Result<Command> {
     let mut bind = ClientBind::Loopback;
-    let mut topology = Topology::Sharded;
     let mut rest = args;
     while let Some((head, tail)) = rest.split_first() {
         match *head {
-            "--single" => {
-                topology = Topology::Single;
-                rest = tail;
-            }
+            // The one Shard is all there is; scripts from before still name it.
+            "--single" => rest = tail,
             "--lan" => match tail.split_first() {
                 Some((ip, after)) if !ip.starts_with('-') => {
                     bind = ClientBind::parse_lan(ip)?;
@@ -1052,12 +1036,12 @@ fn parse_dev_up(args: &[&str]) -> Result<Command> {
             },
             other => {
                 return Err(Error::Usage(format!(
-                    "unknown `dev up` option '{other}' — the only ones are --single and --lan <IP>"
+                    "unknown `dev up` option '{other}' — the only one is --lan <IP>"
                 )))
             }
         }
     }
-    Ok(Command::DevUp { bind, topology })
+    Ok(Command::DevUp { bind })
 }
 
 fn parse_import_world(args: &[&str]) -> Result<Command> {
@@ -1256,9 +1240,40 @@ mod tests {
             let error = command(args).check_place(&project, args[0]).unwrap_err();
             assert!(error.to_string().contains(named), "{error}");
         }
-        command(&["build", "--version", "0.1.0"])
-            .check_place(&project, "build")
-            .unwrap();
+    }
+
+    #[test]
+    fn a_checkout_without_native_rules_can_only_stop_its_realm_and_update_its_cli() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        // LyraCore 0.1.1 has a Native Host too. It runs a WASM Module.
+        std::fs::create_dir(tmp.path().join("native-host")).unwrap();
+        std::fs::write(tmp.path().join("native-host/prepare-host.py"), "").unwrap();
+        let project = ProjectLayout::from_root(tmp.path()).unwrap();
+        let every = [
+            &["build", "--version", "0.1.0"][..],
+            &["dev", "up"],
+            &["publish"],
+            &["preflight"],
+            &["packages", "apply"],
+        ];
+        for args in every {
+            let error = command(args).check_place(&project, args[0]).unwrap_err();
+            assert_eq!(error.exit_code(), crate::error::EXIT_USAGE, "{args:?}");
+            assert!(error.to_string().contains("has no native rules"), "{error}");
+        }
+        for args in [
+            &["dev", "down"][..],
+            &["dev", "status"],
+            &["dev", "logs"],
+            &["update"],
+        ] {
+            command(args).check_place(&project, args[0]).unwrap();
+        }
+        ProjectLayout::native_rules_for_test(tmp.path());
+        for args in every {
+            command(args).check_place(&project, args[0]).unwrap();
+        }
     }
 
     #[test]
@@ -1347,7 +1362,6 @@ mod tests {
             parse("dev up").unwrap(),
             Command::DevUp {
                 bind: ClientBind::Loopback,
-                topology: Topology::Sharded,
             }
         );
         assert_eq!(
@@ -1368,13 +1382,7 @@ mod tests {
                 source: PasswordSource::Tty,
             }
         );
-        assert_eq!(
-            parse("dev logs").unwrap(),
-            Command::DevLogs {
-                component: None,
-                all: false
-            }
-        );
+        assert_eq!(parse("dev logs").unwrap(), Command::DevLogs { all: false });
         assert_eq!(
             parse("dev down").unwrap(),
             Command::DevDown { forget: false }
@@ -1423,15 +1431,12 @@ mod tests {
     }
 
     #[test]
-    fn logs_can_name_a_component() {
+    fn dev_logs_takes_the_name_of_the_one_log() {
         assert_eq!(
-            parse("dev logs gateway").unwrap(),
-            Command::DevLogs {
-                component: Some(Component::Gateway),
-                all: false
-            }
+            parse("dev logs spacetime").unwrap(),
+            parse("dev logs").unwrap()
         );
-        assert!(parse("dev logs realm-core").is_err());
+        assert!(parse("dev logs gateway").is_err());
     }
 
     #[test]
@@ -1484,7 +1489,6 @@ mod tests {
             parse("dev up --lan 192.168.1.50").unwrap(),
             Command::DevUp {
                 bind: ClientBind::parse_lan("192.168.1.50").unwrap(),
-                topology: Topology::Sharded,
             }
         );
         for line in [
@@ -1492,7 +1496,7 @@ mod tests {
             "dev up --lan 203.0.113.7", // outside private ranges
             "dev up --lan 0.0.0.0",     // every interface
             "dev up --public",          // not a flag this CLI has
-            "dev up --sharded",         // sharded is the default, not a flag
+            "dev up --sharded",
             "dev up --lan 10.0.0.1 extra",
             "dev up --lan --single", // an option is not an address
         ] {
@@ -1506,40 +1510,12 @@ mod tests {
     }
 
     #[test]
-    fn single_selects_the_one_database_fixture_and_composes_with_lan() {
-        assert_eq!(
-            parse("dev up --single").unwrap(),
-            Command::DevUp {
-                bind: ClientBind::Loopback,
-                topology: Topology::Single,
-            }
-        );
-        // Orthogonal options: how many databases, and who can reach the client-facing ports.
-        for line in [
-            "dev up --single --lan 10.0.0.7",
-            "dev up --lan 10.0.0.7 --single",
-        ] {
-            assert_eq!(
-                parse(line).unwrap(),
-                Command::DevUp {
-                    bind: ClientBind::parse_lan("10.0.0.7").unwrap(),
-                    topology: Topology::Single,
-                },
-                "`{line}`"
-            );
-        }
-    }
-
-    #[test]
-    fn the_help_text_documents_the_topology_flag() {
-        assert!(USAGE_ALL.contains("--single"), "{USAGE_ALL}");
+    fn a_script_that_still_names_the_single_shard_works() {
+        assert_eq!(parse("dev up --single").unwrap(), parse("dev up").unwrap());
     }
 
     #[test]
     fn publish_with_no_names_parses_to_an_empty_list_and_takes_names_verbatim() {
-        // Bare `publish` is resolved against the recorded topology inside `publish::run`, which
-        // is the earliest point a `ProjectLayout` exists to read it from — parsing itself only
-        // reflects what was typed.
         assert_eq!(
             parse("publish").unwrap(),
             Command::Publish {
@@ -2354,8 +2330,7 @@ mod tests {
         }
     }
 
-    /// A production topology has its own Shard names; `--database` names them explicitly, once
-    /// per Shard, instead of the recorded fixture topology.
+    /// `--database` names each Shard, once per Shard.
     #[test]
     fn packages_config_takes_explicit_shard_names() {
         use packages::config::{ConfigAction, ConfigOptions};
@@ -2440,16 +2415,15 @@ mod tests {
                 name: "greeter".to_string()
             }
         );
-        for (line, yes) in [
-            ("packages disable greeter", false),
-            ("packages disable greeter --yes", true),
-            ("packages disable --yes greeter", true),
+        for line in [
+            "packages disable greeter",
+            "packages disable greeter --yes",
+            "packages disable --yes greeter",
         ] {
             assert_eq!(
                 parse(line).unwrap(),
                 Command::PackagesDisable {
                     name: "greeter".to_string(),
-                    yes
                 },
                 "{line}"
             );

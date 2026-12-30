@@ -1,11 +1,11 @@
 //! `lyracore packages config NAME [KEY [VALUE]] [--new]` — read and write one installed Package's
 //! Package Config across the Realm.
 //!
-//! `game_package_config` is per-Shard durable state. Every database of the fixture topology holds
+//! `game_package_config` is per-Shard durable state. Every Shard holds
 //! its own copy of a Package's `(key, value)` rows, and nothing in the module coordinates them: a
 //! Package seeds its own defaults on each Shard, and an Operator who edits Shard by Shard is how a
 //! Realm ends up answering two different values for one key with nothing saying so. The fan-out is
-//! this verb's job. A set writes EVERY Shard of the recorded topology; a read visits every Shard and
+//! this verb's job. A set writes EVERY named Shard; a read visits every Shard and
 //! reports a disagreement instead of collapsing it onto whichever Shard answered first.
 //!
 //! Reads go through `spacetime sql`, because the table is `public` and no reducer is needed to see
@@ -53,8 +53,7 @@ pub enum ConfigAction {
 pub struct ConfigOptions {
     pub package: String,
     pub action: ConfigAction,
-    /// Shards named on the command line. Empty means the recorded fixture topology, which is
-    /// the wrong answer on a production host whose Shards have their own names.
+    /// Shards named on the command line. Empty means the one Shard of the local Realm.
     pub databases: Vec<String>,
 }
 
@@ -65,7 +64,7 @@ struct Write<'a> {
     allow_new: bool,
 }
 
-/// What every Shard holds for one Package, in topology order.
+/// What every Shard holds for one Package, in the order named.
 ///
 /// A Shard with no row for a key keeps that absence rather than dropping out of the picture: "this
 /// Shard never seeded it" is the same class of disagreement as "this Shard holds something else",
@@ -83,7 +82,7 @@ impl RealmConfig {
             .collect()
     }
 
-    /// What each Shard answers for `key`, in topology order. `None` is a Shard with no such row.
+    /// What each Shard answers for `key`, in the order named. `None` is a Shard with no such row.
     fn values(&self, key: &str) -> Vec<(&str, Option<&str>)> {
         self.shards
             .iter()
@@ -112,7 +111,7 @@ pub fn run(
     let package = PackageName::parse(&options.package)?;
     refuse_uninstalled(project, &package)?;
     let shards = if options.databases.is_empty() {
-        packages::recorded_databases(project)?
+        vec![ProjectLayout::DATABASE.to_owned()]
     } else {
         options.databases.clone()
     };
@@ -138,7 +137,7 @@ pub fn run(
                 value,
                 allow_new: *allow_new,
             };
-            set(project, runner, http, &shards, &package, &write)
+            set(project, http, &shards, &package, &write)
         }
     }
 }
@@ -321,16 +320,15 @@ fn disagreement(realm: &RealmConfig, key: &str) -> String {
     report
 }
 
-/// Write one key to every Shard of the recorded topology.
+/// Write one key to every named Shard.
 fn set(
     project: &ProjectLayout,
-    runner: &dyn ProcessRunner,
     http: &dyn HttpClient,
     shards: &[String],
     package: &PackageName,
     write: &Write,
 ) -> Result<()> {
-    let credential = crate::token::operator(project, runner)?;
+    let credential = crate::token::operator(project)?;
     // Serialized rather than concatenated: the value is arbitrary Operator text, and hand-escaping
     // it would be one more place to forget a quote or a newline.
     let arguments =
@@ -400,12 +398,10 @@ mod tests {
     use super::*;
     use crate::http::fake::FakeHttp;
     use crate::proc::fake::FakeStack;
-    use crate::project::Topology;
-    use crate::state::{ProcessRecord, RuntimeState};
     use tempfile::TempDir;
 
-    /// A checkout with an installed Package, a recorded topology, and a persisted credential — the
-    /// three things this verb reads before it does anything.
+    /// A checkout with an installed Package and a persisted credential — the
+    /// two things this verb reads before it does anything.
     struct Checkout {
         tmp: TempDir,
         project: ProjectLayout,
@@ -416,15 +412,7 @@ mod tests {
             let tmp = TempDir::new().unwrap();
             std::fs::write(tmp.path().join("Cargo.toml"), "[workspace]\n").unwrap();
             let project = ProjectLayout::from_root(tmp.path()).unwrap();
-            crate::token::resolve_or_mint(
-                &FakeStack::new()
-                    .fail_on("login show", "not logged in")
-                    .runner(),
-                &FakeHttp::new(),
-                &project.token_file(),
-                "http://127.0.0.1:3000",
-            )
-            .unwrap();
+            crate::token::keep_for_test(&project);
             Self { tmp, project }
         }
 
@@ -447,22 +435,14 @@ mod tests {
             std::fs::write(dir.join("src/mod.rs"), "").unwrap();
             self
         }
+    }
 
-        /// A stack that was brought up in this topology. The gateway record is what makes the
-        /// recorded topology count: with nothing recorded, the default sharded fixture is the
-        /// answer, which is the behaviour `publish` and `packages apply` already have.
-        fn with_topology(&self, topology: Topology) -> &Self {
-            RuntimeState {
-                gateway: Some(ProcessRecord {
-                    pid: 4001,
-                    identity: "gateway".to_string(),
-                }),
-                topology: topology.as_str().to_string(),
-                ..Default::default()
-            }
-            .save(&self.project.state_file())
-            .unwrap();
-            self
+    const THREE: [&str; 3] = ["lyracore", "lyracore-kalimdor", "lyracore-instances"];
+
+    fn on_three(options: ConfigOptions) -> ConfigOptions {
+        ConfigOptions {
+            databases: THREE.map(str::to_owned).to_vec(),
+            ..options
         }
     }
 
@@ -518,7 +498,7 @@ mod tests {
         stack
             .rendered()
             .into_iter()
-            .filter(|r| r.contains("spacetime sql"))
+            .filter(|r| r.contains(" sql "))
             .collect()
     }
 
@@ -579,9 +559,7 @@ mod tests {
     #[test]
     fn a_disabled_package_is_still_installed_enough_to_read() {
         let checkout = Checkout::new();
-        checkout
-            .with_disabled_package("bellringer")
-            .with_topology(Topology::Single);
+        checkout.with_disabled_package("bellringer");
         let stack = FakeStack::new().with_stdout(
             "lyracore SELECT * FROM game_package_config",
             " id | package_name | key | value \n 1 | bellringer | max_bells | 5 \n",
@@ -601,13 +579,11 @@ mod tests {
     // ---- reading ----
 
     #[test]
-    fn a_list_reads_every_shard_of_the_recorded_topology() {
+    fn a_list_reads_every_named_shard() {
         let checkout = Checkout::new();
-        checkout
-            .with_package("greeter")
-            .with_topology(Topology::Sharded);
+        checkout.with_package("greeter");
         let mut stack = FakeStack::new();
-        for database in Topology::Sharded.databases() {
+        for database in THREE {
             stack = shard(stack, database, &[("greeting", "Hello")]);
         }
 
@@ -615,13 +591,13 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &FakeHttp::new(),
-            &list_options("greeter"),
+            &on_three(list_options("greeter")),
         )
         .unwrap();
 
         let asked = queries(&stack);
-        assert_eq!(asked.len(), Topology::Sharded.databases().len());
-        for (rendered, database) in asked.iter().zip(Topology::Sharded.databases()) {
+        assert_eq!(asked.len(), THREE.len());
+        for (rendered, database) in asked.iter().zip(THREE) {
             assert!(rendered.contains(database), "{rendered}");
             assert!(
                 rendered.contains("package_name = 'greeter'"),
@@ -632,45 +608,12 @@ mod tests {
         }
     }
 
-    /// Named Shards replace the recorded topology outright: a production host records nothing
-    /// and its Shards are not the fixture's.
-    #[test]
-    fn named_shards_replace_the_recorded_topology() {
-        let checkout = Checkout::new();
-        checkout
-            .with_package("greeter")
-            .with_topology(Topology::Sharded);
-        let named = ["lyracore", "lyracore-world-1"];
-        let mut stack = FakeStack::new();
-        for database in named {
-            stack = shard(stack, database, &[("greeting", "Hello")]);
-        }
-        let mut options = list_options("greeter");
-        options.databases = named.iter().map(|s| s.to_string()).collect();
-
-        run(
-            &checkout.project,
-            &stack.runner(),
-            &FakeHttp::new(),
-            &options,
-        )
-        .unwrap();
-
-        let asked = queries(&stack);
-        assert_eq!(asked.len(), named.len());
-        for (rendered, database) in asked.iter().zip(named) {
-            assert!(rendered.contains(database), "{rendered}");
-        }
-    }
-
     /// `spacetime sql` prints string cells in quotes. The key the Operator types has none, so the
     /// quotes must come off before a GET can find it.
     #[test]
     fn a_get_finds_a_key_the_node_printed_in_quotes() {
         let checkout = Checkout::new();
-        checkout
-            .with_package("greeter")
-            .with_topology(Topology::Single);
+        checkout.with_package("greeter");
         let quoted = [("\"greeting\"", "\"Hello\"")];
         let stack = shard(FakeStack::new(), "lyracore", &quoted);
 
@@ -735,11 +678,9 @@ mod tests {
     #[test]
     fn a_get_reads_every_shard_before_it_answers() {
         let checkout = Checkout::new();
-        checkout
-            .with_package("greeter")
-            .with_topology(Topology::Sharded);
+        checkout.with_package("greeter");
         let mut stack = FakeStack::new();
-        for database in Topology::Sharded.databases() {
+        for database in THREE {
             stack = shard(stack, database, &[("greeting", "Hello")]);
         }
 
@@ -747,11 +688,11 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &FakeHttp::new(),
-            &get_options("greeter", "greeting"),
+            &on_three(get_options("greeter", "greeting")),
         )
         .unwrap();
 
-        assert_eq!(queries(&stack).len(), Topology::Sharded.databases().len());
+        assert_eq!(queries(&stack).len(), THREE.len());
     }
 
     #[test]
@@ -830,9 +771,7 @@ mod tests {
     #[test]
     fn an_unreachable_shard_fails_the_read_rather_than_reporting_an_empty_shard() {
         let checkout = Checkout::new();
-        checkout
-            .with_package("greeter")
-            .with_topology(Topology::Sharded);
+        checkout.with_package("greeter");
         let stack = shard(FakeStack::new(), "lyracore", &[("greeting", "Hello")])
             .fail_on("lyracore-kalimdor SELECT", "connection refused");
 
@@ -840,7 +779,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &FakeHttp::new(),
-            &list_options("greeter"),
+            &on_three(list_options("greeter")),
         )
         .unwrap_err();
 
@@ -888,24 +827,21 @@ mod tests {
     // ---- writing ----
 
     #[test]
-    fn a_set_reaches_every_shard_of_the_recorded_topology() {
+    fn a_set_reaches_every_named_shard() {
         let checkout = Checkout::new();
-        checkout
-            .with_package("greeter")
-            .with_topology(Topology::Sharded);
+        checkout.with_package("greeter");
         let http = FakeHttp::new();
 
         run(
             &checkout.project,
             &FakeStack::new().runner(),
             &http,
-            &set_options("greeter", "greeting", "Hello", false),
+            &on_three(set_options("greeter", "greeting", "Hello", false)),
         )
         .unwrap();
 
         let urls: Vec<String> = http.requests().into_iter().map(|r| r.url).collect();
-        let expected: Vec<String> = Topology::Sharded
-            .databases()
+        let expected: Vec<String> = THREE
             .into_iter()
             .map(|database| reducer_url(&checkout.project, database, "set_package_config"))
             .collect();
@@ -915,9 +851,7 @@ mod tests {
     #[test]
     fn the_reducer_arguments_carry_the_package_key_value_and_allow_new_in_order() {
         let checkout = Checkout::new();
-        checkout
-            .with_package("greeter")
-            .with_topology(Topology::Single);
+        checkout.with_package("greeter");
 
         let http = FakeHttp::new();
         run(
@@ -949,9 +883,7 @@ mod tests {
     #[test]
     fn a_value_with_quotes_and_newlines_is_json_escaped_rather_than_concatenated() {
         let checkout = Checkout::new();
-        checkout
-            .with_package("greeter")
-            .with_topology(Topology::Single);
+        checkout.with_package("greeter");
         let http = FakeHttp::new();
 
         run(
@@ -973,9 +905,7 @@ mod tests {
     #[test]
     fn the_modules_unknown_key_refusal_is_forwarded_with_its_key_list_intact() {
         let checkout = Checkout::new();
-        checkout
-            .with_package("greeter")
-            .with_topology(Topology::Sharded);
+        checkout.with_package("greeter");
         let http = FakeHttp::failing(
             "package 'greeter' has no config key 'greetng'; known keys: bells, greeting. Pass \
              allow_new to set it anyway",
@@ -985,7 +915,7 @@ mod tests {
             &checkout.project,
             &FakeStack::new().runner(),
             &http,
-            &set_options("greeter", "greetng", "Hello", false),
+            &on_three(set_options("greeter", "greetng", "Hello", false)),
         )
         .unwrap_err();
 
@@ -1002,17 +932,15 @@ mod tests {
     #[test]
     fn a_failure_between_two_shards_stops_the_write_and_places_every_shard() {
         let checkout = Checkout::new();
-        checkout
-            .with_package("greeter")
-            .with_topology(Topology::Sharded);
-        let needle = format!("/database/{}/call/", ProjectLayout::KALIMDOR_SHARD);
+        checkout.with_package("greeter");
+        let needle = format!("/database/{}/call/", "lyracore-kalimdor");
         let http = FakeHttp::refusing(&needle, "connection refused");
 
         let error = run(
             &checkout.project,
             &FakeStack::new().runner(),
             &http,
-            &set_options("greeter", "greeting", "Hello", false),
+            &on_three(set_options("greeter", "greeting", "Hello", false)),
         )
         .unwrap_err();
 
@@ -1024,7 +952,7 @@ mod tests {
         );
         assert!(message.contains("written: lyracore\n"), "{message}");
         assert!(
-            message.contains("untouched: lyracore-instances lyracore-realm"),
+            message.contains("untouched: lyracore-instances"),
             "{message}"
         );
         assert_eq!(http.requests().len(), 2, "the write stops at the failure");
@@ -1033,9 +961,7 @@ mod tests {
     #[test]
     fn an_unclaimed_operator_is_distinguished_from_an_unreachable_node() {
         let checkout = Checkout::new();
-        checkout
-            .with_package("greeter")
-            .with_topology(Topology::Single);
+        checkout.with_package("greeter");
         let http = FakeHttp::failing("operator not claimed");
 
         let error = run(
@@ -1052,9 +978,7 @@ mod tests {
     #[test]
     fn the_token_reaches_the_request_as_a_bearer_and_never_as_an_argument() {
         let checkout = Checkout::new();
-        checkout
-            .with_package("greeter")
-            .with_topology(Topology::Single);
+        checkout.with_package("greeter");
         let http = FakeHttp::new();
 
         run(
@@ -1078,7 +1002,7 @@ mod tests {
         let project = ProjectLayout::from_root(tmp.path()).unwrap();
         std::fs::create_dir_all(tmp.path().join("packages/greeter/src")).unwrap();
         std::fs::write(tmp.path().join("packages/greeter/src/mod.rs"), "").unwrap();
-        let stack = FakeStack::new().fail_on("login show", "You are not logged in");
+        let stack = FakeStack::new();
         let http = FakeHttp::new();
 
         let error = run(

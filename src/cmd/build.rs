@@ -2,65 +2,14 @@
 //! docs/commands.md#releases.
 use crate::cmd::dev::native::prepare_host_command;
 use crate::cmd::doctor;
-use crate::cmd::preflight::module_command;
 use crate::proc::{CommandSpec, ProcessRunner};
 use crate::project::ProjectLayout;
 use crate::release::{is_git_commit, Manifest, Release, LAUNCHER_SCRIPT, MODULE_FEATURES};
+use crate::rules;
 use crate::{Error, Result};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-
-#[cfg(all(test, unix))]
-mod schema_diagnostics;
-
-const SCHEMA_EXTRACT_SOURCE: &str = "crates/cli/src/schema_extract.rs";
-const SCHEMA_READ_LIMIT: &str = "        let keep = n.min(limit - kept.len());\n        kept.extend_from_slice(&chunk[..keep]);\n        truncated |= keep < n;";
-const SCHEMA_FAILURE: &str = "\"Local module schema inspection failed{}\",\n                        inspector_diagnostics(&diagnostics)";
-
-/// Keep the bundled CLI's existing extractor supervision and give its error the child status.
-fn patch_schema_diagnostics(checkout: &Path) -> Result<()> {
-    let path = checkout.join(SCHEMA_EXTRACT_SOURCE);
-    let source = std::fs::read_to_string(&path)?;
-    let diagnostics = include_str!("build/schema_diagnostics.rs");
-    let module = format!("\nmod lyracore_diagnostics {{\n{diagnostics}\n}}\n");
-    if source.ends_with(&module) {
-        return Ok(());
-    }
-
-    let old_diagnostics = source.find("/// The inspector's stderr as an error message suffix");
-    let inspect = source.find("/// Inspect exactly the artifact bytes");
-    let (Some(old_diagnostics), Some(inspect)) = (old_diagnostics, inspect) else {
-        return Err(schema_patch_error(&path));
-    };
-    if old_diagnostics >= inspect
-        || source[..old_diagnostics].matches(SCHEMA_READ_LIMIT).count() != 1
-        || source[inspect..].matches(SCHEMA_FAILURE).count() != 1
-    {
-        return Err(schema_patch_error(&path));
-    }
-    let patched = source[..old_diagnostics]
-        .replace("Reads to EOF, keeping at most", "Reads to EOF, retaining the last")
-        .replace(
-            SCHEMA_READ_LIMIT,
-            "        truncated |= lyracore_diagnostics::retain_tail(&mut kept, &chunk[..n], limit);",
-        )
-        + &source[inspect..].replace(
-            SCHEMA_FAILURE,
-            "\"{}\", lyracore_diagnostics::failure(status, &diagnostics.0, diagnostics.1)",
-        )
-        + &module;
-    std::fs::write(path, patched)?;
-    Ok(())
-}
-
-fn schema_patch_error(path: &Path) -> Error {
-    Error::Process(format!(
-        "cannot patch schema helper diagnostics in {}. The bundled SpacetimeDB source changed.",
-        path.display()
-    ))
-}
 
 const HOST_LOG_SOURCE: &str = "crates/core/src/startup.rs";
 const HOST_STOP_SOURCE: &str = "crates/standalone/src/native_stop.rs";
@@ -223,8 +172,9 @@ pub fn run(
         None => format!("custom-{}", &core_commit[..core_commit.len().min(8)]),
     };
     validate_version(&version)?;
-    let manifest = Manifest {
+    let mut manifest = Manifest {
         version,
+        rules_sha256: None,
         core_commit,
         os,
         arch,
@@ -267,26 +217,14 @@ pub fn run(
     }
 
     println!("== Module ({})", MODULE_FEATURES.join(", "));
-    runner.run_streaming(
-        &module_command(project, "cargo")
-            .arg("build")
-            .arg("--locked")
-            .arg("--release")
-            .arg("--target")
-            .arg("wasm32-unknown-unknown")
-            .arg("-p")
-            .arg(ProjectLayout::MODULE_PACKAGE)
-            .arg(format!("--features={}", MODULE_FEATURES.join(","))),
-    )?;
-    let target = target_dir(project, runner)?;
-    let wasm = stage.join("share/module.wasm");
-    copy(
-        &target.join("wasm32-unknown-unknown/release/lyracore_module.wasm"),
-        &wasm,
-    )?;
+    let library = stage.join("share").join(rules::file_name());
+    copy(&rules::build(project, runner)?, &library)?;
+    manifest.rules_sha256 = Some(rules::file_digest(&library)?);
 
     println!("== importer and Package checker");
-    runner.run_streaming(
+    let programs = ["lyracore-importer", "lyracore-delta-check"];
+    let built = rules::cargo_build(
+        runner,
         &CommandSpec::new("cargo")
             .arg("build")
             .arg("--locked")
@@ -299,18 +237,20 @@ pub fn run(
             .arg("lyracore-package-delta")
             .arg("--bin")
             .arg("lyracore-delta-check")
+            .arg(rules::NAME_FILES)
             .cwd(&project.root),
+        &programs,
     )?;
-    for binary in ["lyracore-importer", "lyracore-delta-check"] {
-        copy(&target.join("release").join(binary), &tools.join(binary))?;
+    for (file, program) in built.iter().zip(programs) {
+        copy(file, &tools.join(program))?;
     }
 
     println!("== Native Host and SpacetimeDB CLI");
     let checkout = project.host_checkout();
     runner.run_streaming(&prepare_host_command(project, &checkout, false))?;
-    patch_schema_diagnostics(&checkout)?;
     patch_release_host_logs(&checkout)?;
-    runner.run_streaming(
+    let built = rules::cargo_build(
+        runner,
         &CommandSpec::new("cargo")
             .env_remove("CARGO_TARGET_DIR")
             .arg(format!("+{channel}"))
@@ -321,6 +261,7 @@ pub fn run(
             .arg("spacetimedb-cli")
             .arg("-p")
             .arg("spacetimedb-standalone")
+            .arg(rules::NAME_FILES)
             // Use the Native Host profile and default job limit from prepare-host.py.
             .env(
                 "CARGO_BUILD_JOBS",
@@ -328,16 +269,11 @@ pub fn run(
             )
             .env("CARGO_PROFILE_RELEASE_DEBUG", "0")
             .cwd(&checkout),
+        &["spacetimedb-standalone", "spacetimedb-cli"],
     )?;
-    let host_target = checkout.join("target/release");
-    copy(
-        &host_target.join("spacetimedb-standalone"),
-        &tools.join("spacetimedb-standalone"),
-    )?;
-    copy(
-        &host_target.join("spacetimedb-cli"),
-        &tools.join("spacetime"),
-    )?;
+    for (file, program) in built.iter().zip(["spacetimedb-standalone", "spacetime"]) {
+        copy(file, &tools.join(program))?;
+    }
     copy(
         &checkout.join("LICENSE.txt"),
         &stage.join("licenses/SpacetimeDB-LICENSE.txt"),
@@ -393,22 +329,20 @@ pub fn run(
             .arg("--frozen-lockfile")
             .cwd(&datascripts),
     )?;
-    runner.run_streaming(
-        &CommandSpec::new(tools.join("spacetime").to_string_lossy())
-            .arg("generate")
-            .arg("--lang")
-            .arg("typescript")
-            .arg("--bin-path")
-            .arg(wasm.to_string_lossy())
-            .arg("--out-dir")
-            .arg(
-                datascripts
-                    .join(ProjectLayout::DATASCRIPT_TYPES_DIR)
-                    .to_string_lossy(),
-            )
-            .arg("--no-config")
-            .arg("-y")
-            .cwd(&datascripts),
+    // The commands run in the checkout, and `--out` can be relative to the caller's folder.
+    let absolute = std::path::absolute(&stage)?;
+    rules::generate(
+        project,
+        runner,
+        &absolute
+            .join(Release::TOOLS_DIR)
+            .join("spacetime")
+            .to_string_lossy(),
+        "typescript",
+        &[],
+        &absolute
+            .join("share/datascripts")
+            .join(ProjectLayout::DATASCRIPT_TYPES_DIR),
     )?;
 
     for file in [
@@ -500,7 +434,7 @@ pub fn run(
     }
     std::fs::write(
         out.join(format!("{name}.tar.gz.sha256")),
-        format!("{}  {name}.tar.gz\n", sha256(&tarball)?),
+        format!("{}  {name}.tar.gz\n", rules::file_digest(&tarball)?),
     )?;
     println!("Built {}", tarball.display());
     Ok(tarball)
@@ -593,26 +527,9 @@ fn bun_download(project: &ProjectLayout, platform: &str) -> Result<BunDownloads>
     Ok(downloads)
 }
 
-fn target_dir(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<PathBuf> {
-    let metadata = runner.run_and_wait(
-        &CommandSpec::new("cargo")
-            .arg("metadata")
-            .arg("--format-version")
-            .arg("1")
-            .arg("--no-deps")
-            .arg("--locked")
-            .cwd(&project.root),
-    )?;
-    let value: serde_json::Value = serde_json::from_str(&metadata)?;
-    value["target_directory"]
-        .as_str()
-        .map(PathBuf::from)
-        .ok_or_else(|| Error::Process("`cargo metadata` named no target directory".into()))
-}
-
 /// Download `url` to `path` unless a file with the pinned digest is already there.
 fn fetch(runner: &dyn ProcessRunner, url: &str, path: &Path, digest: &str) -> Result<()> {
-    if path.is_file() && sha256(path)? == digest {
+    if path.is_file() && rules::file_digest(path)? == digest {
         return Ok(());
     }
     let partial = path.with_extension("partial");
@@ -628,7 +545,7 @@ fn fetch(runner: &dyn ProcessRunner, url: &str, path: &Path, digest: &str) -> Re
             .arg(partial.to_string_lossy())
             .arg(url),
     )?;
-    let found = sha256(&partial)
+    let found = rules::file_digest(&partial)
         .map_err(|error| Error::Process(format!("downloading {url} left no file ({error})")))?;
     if found != digest {
         let _ = std::fs::remove_file(&partial);
@@ -638,14 +555,6 @@ fn fetch(runner: &dyn ProcessRunner, url: &str, path: &Path, digest: &str) -> Re
     }
     std::fs::rename(&partial, path)?;
     Ok(())
-}
-
-fn sha256(path: &Path) -> Result<String> {
-    let bytes = std::fs::read(path)?;
-    Ok(Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
 }
 
 fn copy(from: &Path, to: &Path) -> Result<()> {
@@ -763,6 +672,7 @@ fn licence_notice(licenses: &Path, bun_version: &str, has_editor: bool) -> Resul
 mod tests {
     use super::*;
     use crate::proc::fake::{Call, FakeStack, FAKE_RUST_VERSION};
+    use sha2::{Digest, Sha256};
     use tempfile::TempDir;
 
     const DISCLAIMER: &str = "\n\nLyraCore is not affiliated with, endorsed by or sponsored by Blizzard Entertainment, Inc. World of Warcraft is a trademark of Blizzard Entertainment, Inc. LyraCore ships no game client and no game files: you need your own 1.12.1 client.\n";
@@ -786,7 +696,7 @@ mod tests {
             &root.join("native-host/rust-toolchain.toml"),
             &format!("[toolchain]\nchannel = \"{FAKE_RUST_VERSION}\"\n"),
         );
-        write(&root.join("native-host/prepare-host.py"), "");
+        ProjectLayout::native_rules_for_test(root);
         write(
             &root.join("datascripts/package.json"),
             r#"{"engines":{"bun":"1.4.3"}}"#,
@@ -834,10 +744,6 @@ mod tests {
         for file in ["LICENSE-MIT", "LICENSE-APACHE"] {
             write(&root.join(file), file);
         }
-        write(
-            &root.join("target/wasm32-unknown-unknown/release/lyracore_module.wasm"),
-            "wasm",
-        );
         for binary in ["lyracore-importer", "lyracore-delta-check"] {
             write(&root.join("target/release").join(binary), binary);
         }
@@ -852,14 +758,6 @@ mod tests {
         );
         write(&host.join(HOST_STOP_SOURCE), HOST_STOP_LINE);
 
-        write(
-            &host.join(SCHEMA_EXTRACT_SOURCE),
-            &format!(
-                "// Reads to EOF, keeping at most\nasync fn read_bounded(\n{SCHEMA_READ_LIMIT}\n\
-                 /// The inspector's stderr as an error message suffix\n\
-                 /// Inspect exactly the artifact bytes\n{SCHEMA_FAILURE}\n"
-            ),
-        );
         for version in ["0.1.0-alpha.1", "custom-01234567"] {
             write(
                 &root.join(format!(
@@ -930,13 +828,6 @@ mod tests {
         let tarball = build(&project, &stack).unwrap();
 
         let checkout = project.host_checkout();
-        let source = checkout.join(SCHEMA_EXTRACT_SOURCE);
-        let patched = std::fs::read_to_string(&source).unwrap();
-        assert!(patched.contains("lyracore_diagnostics::failure(status"));
-        assert!(!patched.contains("inspector_diagnostics(&diagnostics)"));
-        patch_schema_diagnostics(&checkout).unwrap();
-        assert_eq!(std::fs::read_to_string(source).unwrap(), patched);
-
         let source = checkout.join(HOST_LOG_SOURCE);
         let host_log = std::fs::read_to_string(&source).unwrap();
         assert!(host_log.contains(".rotation(rolling::Rotation::DAILY)"));
@@ -967,7 +858,6 @@ mod tests {
             "libexec/lyracore-delta-check",
             "libexec/bun",
             "share/docs/package-api.md",
-            "share/module.wasm",
             "share/importer/pull-vmangos.py",
             "share/importer/vmangos.lock",
             "share/importer/import-manifest.sh",
@@ -983,6 +873,8 @@ mod tests {
         ] {
             assert!(release.dir.join(file).is_file(), "{file} is missing");
         }
+        assert_eq!(std::fs::read_to_string(release.rules()).unwrap(), "rules");
+        assert_eq!(release.check_rules().unwrap(), hex(b"rules"));
         for (_, file) in EDITOR_FILES {
             assert!(!release.dir.join(file).exists(), "{file} was included");
         }
@@ -1123,19 +1015,20 @@ mod tests {
             .iter()
             .find(|call| call.contains("-p lyracore-module"))
             .expect("the Module is built");
-        assert!(module.ends_with("--features=debug_reducers"), "{module}");
+        assert!(
+            module.contains("-p lyracore-module --features=debug_reducers --message-format"),
+            "{module}"
+        );
         assert!(
             rendered.iter().all(|call| !call.contains("fixture")),
             "{rendered:?}"
         );
-        let publish_typings = rendered
+        // The machine that builds a Release needs no `spacetime` of its own.
+        let typings = rendered
             .iter()
             .find(|call| call.contains("generate --lang typescript"))
             .unwrap();
-        assert!(publish_typings.contains("--bin-path"), "{publish_typings}");
-        assert!(rendered
-            .iter()
-            .all(|call| !call.contains("spacetime publish")));
+        assert!(typings.starts_with('/'), "{typings}");
     }
 
     #[test]

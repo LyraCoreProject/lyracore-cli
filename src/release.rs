@@ -21,6 +21,9 @@ pub struct Manifest {
     /// The Official Package Collection revision verified for this Release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub official_packages_commit: Option<String>,
+    /// The SHA-256 of the rules library. A Release before 0.2 has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_sha256: Option<String>,
     /// The Packages whose Rust is compiled into the Module. Empty for an Official Release.
     pub packages: Vec<String>,
 }
@@ -209,8 +212,24 @@ impl Release {
         self.tools_dir().join("lyracore-delta-check")
     }
 
-    pub fn module_wasm(&self) -> PathBuf {
-        self.dir.join("share/module.wasm")
+    /// The Module as a native library.
+    pub fn rules(&self) -> PathBuf {
+        self.dir.join("share").join(crate::rules::file_name())
+    }
+
+    /// Reads the rules, and refuses any that `lyracore build` did not put here. Returns their SHA-256.
+    pub fn check_rules(&self) -> Result<String> {
+        let rules = self.rules();
+        let problem = match crate::rules::file_digest(&rules) {
+            Ok(found) if Some(&found) == self.manifest.rules_sha256.as_ref() => return Ok(found),
+            Ok(_) => format!("{} is not the file that it was built with", rules.display()),
+            Err(error) => format!("cannot read {}: {error}", rules.display()),
+        };
+        Err(Error::ProjectLayout(format!(
+            "LyraCore {} is damaged: {problem}. Delete {} and install this version again.",
+            self.manifest.version,
+            self.dir.display()
+        )))
     }
 
     pub fn importer_scripts_dir(&self) -> PathBuf {
@@ -305,9 +324,16 @@ pub(crate) mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// The rules of a test Release hold only its version.
+    fn rules_sha256(version: &str) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        Some(format!("{:x}", Sha256::digest(version)))
+    }
+
     pub(crate) fn manifest() -> Manifest {
         Manifest {
             version: "0.1.0-alpha.1".into(),
+            rules_sha256: rules_sha256("0.1.0-alpha.1"),
             core_commit: "0123456789abcdef0123456789abcdef01234567".into(),
             os: std::env::consts::OS.into(),
             arch: std::env::consts::ARCH.into(),
@@ -319,13 +345,46 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn release(dir: &Path, manifest: &Manifest) -> Release {
-        std::fs::create_dir_all(dir.join(Release::TOOLS_DIR)).unwrap();
+        for folder in [Release::TOOLS_DIR, "share"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        std::fs::write(
+            dir.join("share").join(crate::rules::file_name()),
+            &manifest.version,
+        )
+        .unwrap();
+        let manifest = Manifest {
+            rules_sha256: rules_sha256(&manifest.version),
+            ..manifest.clone()
+        };
         std::fs::write(
             dir.join(Release::MANIFEST),
-            serde_json::to_string_pretty(manifest).unwrap(),
+            serde_json::to_string_pretty(&manifest).unwrap(),
         )
         .unwrap();
         Release::load(dir).unwrap()
+    }
+
+    #[test]
+    fn a_release_knows_the_rules_that_it_was_built_with() {
+        let tmp = TempDir::new().unwrap();
+        let mut release = release(tmp.path(), &manifest());
+        assert_eq!(
+            Some(release.check_rules().unwrap()),
+            release.manifest.rules_sha256
+        );
+        let refused = |release: &Release, why: &str| {
+            let error = release.check_rules().unwrap_err().to_string();
+            assert!(error.contains(why), "{error}");
+            assert!(error.contains("install this version again"), "{error}");
+        };
+        std::fs::write(release.rules(), "other rules").unwrap();
+        refused(&release, "is not the file that it was built with");
+        std::fs::remove_file(release.rules()).unwrap();
+        refused(&release, "cannot read");
+        std::fs::write(release.rules(), &release.manifest.version).unwrap();
+        release.manifest.rules_sha256 = None;
+        refused(&release, "is not the file that it was built with");
     }
 
     #[test]

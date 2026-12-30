@@ -580,7 +580,12 @@ mod tests {
         assert!(RealProcessInspector.this_user_listens("127.0.0.1", address.port()));
         assert!(!user_holds_listener(user + 1, address).unwrap());
         drop(listener);
-        assert!(!RealProcessInspector.this_user_listens("127.0.0.1", address.port()));
+        // A process that another test starts holds the socket until it runs its program.
+        let closed = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            !RealProcessInspector.this_user_listens("127.0.0.1", address.port())
+        });
+        assert!(closed);
     }
 
     #[cfg(target_os = "linux")]

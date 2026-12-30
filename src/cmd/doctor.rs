@@ -1,7 +1,7 @@
 //! `lyracore doctor` — are the prerequisites for `dev up` present?
 //!
-//! Exits nonzero only for *launch-blocking* failures. A busy port or a missing WASM target is a
-//! warning: informative, but not a reason to fail a script that only wanted the report.
+//! Exits nonzero only for *launch-blocking* failures. A busy port is a warning:
+//! informative, but not a reason to fail a script that only wanted the report.
 
 use crate::cmd::import;
 use crate::cmd::preflight::pinned_spacetimedb;
@@ -120,19 +120,15 @@ pub fn run(layout: &Result<ProjectLayout>) -> Vec<Check> {
         ),
         check_spacetime(layout.as_ref().ok()),
         check_bun(layout.as_ref().ok()),
-        check_wasm_target(),
-        check_wasm_opt(),
         check_ports(),
         check_client_data(layout.as_ref().ok()),
     ];
     if runs_in_wsl() {
         checks.insert(1, check_checkout_drive(layout.as_ref().ok()));
     }
-    if let Some(project) = layout.as_ref().ok().filter(|p| p.has_native_host()) {
+    if let Ok(project) = layout {
         checks.extend(check_native_tools(project, &RealProcessRunner));
-    }
-    if let Some(check) = check_native_openssl(layout.as_ref().ok(), &RealProcessRunner) {
-        checks.push(check);
+        checks.push(check_native_openssl(&RealProcessRunner));
     }
     checks
 }
@@ -268,17 +264,11 @@ pub(crate) fn ensure_host_toolchain(
     }
 }
 
-fn check_native_openssl(
-    project: Option<&ProjectLayout>,
-    runner: &dyn ProcessRunner,
-) -> Option<Check> {
-    if !project.is_some_and(ProjectLayout::has_native_host) {
-        return None;
-    }
-    Some(match require_openssl(runner) {
+fn check_native_openssl(runner: &dyn ProcessRunner) -> Check {
+    match require_openssl(runner) {
         Ok(banner) => Check::pass("OpenSSL", banner),
         Err(error) => Check::fail("OpenSSL", error.to_string()),
-    })
+    }
 }
 
 /// Read the checkout's declared minimum Rust version out of its workspace manifest.
@@ -500,38 +490,6 @@ fn parse_bare_version(text: &str) -> Option<Version> {
     parts.next().is_none().then_some(version)
 }
 
-fn check_wasm_target() -> Check {
-    match version_output("rustup", &["target", "list", "--installed"]) {
-        Some(text) if text.contains("wasm32-unknown-unknown") => {
-            Check::pass("WASM target", "wasm32-unknown-unknown installed")
-        }
-        // A warning, not a failure: `publish-module.sh` builds the module and will report the
-        // missing target itself, and a rustup-less toolchain may still have it.
-        Some(_) => Check::warn(
-            "WASM target",
-            "wasm32-unknown-unknown is missing — run `rustup target add wasm32-unknown-unknown`",
-        ),
-        None => Check::warn(
-            "WASM target",
-            "could not query rustup; ensure wasm32-unknown-unknown is installed",
-        ),
-    }
-}
-
-/// Does `wasm-opt` optimise the published module? Never launch-blocking: `spacetime publish`
-/// runs fine without it — it just falls back to an unoptimised module, silently, on every publish.
-fn check_wasm_opt() -> Check {
-    match version_output("wasm-opt", &["--version"]) {
-        Some(text) => Check::pass("wasm-opt", text.trim().to_string()),
-        None => Check::warn(
-            "wasm-opt",
-            "not found — `spacetime publish` will still work, but ships an unoptimised module; \
-             install with `apt-get install -y binaryen` (Debian/Ubuntu) or `brew install binaryen` \
-             (macOS)",
-        ),
-    }
-}
-
 fn check_ports() -> Check {
     let busy: Vec<u16> = [
         ProjectLayout::STDB_PORT,
@@ -643,12 +601,8 @@ mod tests {
     }
 
     #[test]
-    fn native_openssl_requirement_matches_startup_without_writing_keys() {
+    fn openssl_needs_the_version_that_the_start_needs() {
         use crate::proc::fake::FakeStack;
-        let tmp = TempDir::new().unwrap();
-        let project = workspace(&tmp);
-        std::fs::create_dir(tmp.path().join("native-host")).unwrap();
-        std::fs::write(tmp.path().join("native-host/prepare-host.py"), "").unwrap();
         for banner in [
             "OpenSSL 3.0.0 7 Sep 2021",
             "OpenSSL 3.6.5",
@@ -658,8 +612,8 @@ mod tests {
         ] {
             let stack = FakeStack::new().with_stdout("openssl version", banner);
             assert!(matches!(
-                check_native_openssl(Some(&project), &stack.runner()),
-                Some(Check::Pass { .. })
+                check_native_openssl(&stack.runner()),
+                Check::Pass { .. }
             ));
         }
         for banner in [
@@ -669,25 +623,20 @@ mod tests {
             "unknown",
         ] {
             let stack = FakeStack::new().with_stdout("openssl version", banner);
-            let Some(Check::Fail { guidance, .. }) =
-                check_native_openssl(Some(&project), &stack.runner())
-            else {
+            let Check::Fail { guidance, .. } = check_native_openssl(&stack.runner()) else {
                 panic!("{banner} must block native startup");
             };
             assert!(guidance.contains(banner));
             assert!(guidance.contains("docs/requirements.md"));
         }
         let stack = FakeStack::new().fail_on("openssl version", "not found");
-        assert!(check_native_openssl(Some(&project), &stack.runner())
-            .unwrap()
-            .is_blocking());
-        assert!(!project.state_dir.join("native-jwt").exists());
+        assert!(check_native_openssl(&stack.runner()).is_blocking());
     }
 
     fn native_workspace(tmp: &TempDir, toolchain: Option<&str>) -> ProjectLayout {
         let project = workspace(tmp);
         std::fs::create_dir(tmp.path().join("native-host")).unwrap();
-        std::fs::write(tmp.path().join("native-host/prepare-host.py"), "").unwrap();
+        ProjectLayout::native_rules_for_test(tmp.path());
         if let Some(toolchain) = toolchain {
             std::fs::write(
                 tmp.path().join("native-host/rust-toolchain.toml"),
@@ -790,16 +739,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_doctor_does_not_require_the_native_signing_tool() {
-        let tmp = TempDir::new().unwrap();
-        let project = workspace(&tmp);
-        let stack = crate::proc::fake::FakeStack::new().fail_on("openssl", "not found");
-        assert!(check_native_openssl(Some(&project), &stack.runner()).is_none());
-        assert!(check_native_openssl(None, &stack.runner()).is_none());
-        assert!(stack.calls().is_empty());
-    }
-
-    #[test]
     fn the_required_spacetimedb_version_is_enforced_in_the_right_direction() {
         assert!(Version(2, 14, 0) >= REQUIRED_SPACETIME);
         assert!(Version(2, 14, 1) >= REQUIRED_SPACETIME);
@@ -879,37 +818,6 @@ mod tests {
     fn a_broken_layout_is_the_blocking_failure() {
         let broken = Err(crate::Error::ProjectLayout("not a checkout".to_string()));
         assert!(check_layout(&broken).is_blocking());
-    }
-
-    // ---- the wasm-opt check ----
-
-    #[test]
-    fn wasm_opt_missing_warns_and_never_blocks() {
-        // The real check shells out to a binary named `wasm-opt`, which does not exist under
-        // that name in this test environment either way — but the point being asserted is the
-        // Check *variant*, not the environment, so drive it through the same shape check_wasm_opt
-        // produces on a miss.
-        let check = Check::warn(
-            "wasm-opt",
-            "not found — `spacetime publish` will still work, but ships an unoptimised module; \
-             install with `apt-get install -y binaryen` (Debian/Ubuntu) or `brew install binaryen` \
-             (macOS)",
-        );
-        assert!(!check.is_blocking());
-        match check {
-            Check::Warn { guidance, .. } => {
-                assert!(guidance.contains("binaryen"), "{guidance}");
-                assert!(guidance.contains("spacetime publish"), "{guidance}");
-            }
-            other => panic!("expected Warn, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn wasm_opt_check_itself_is_never_blocking_on_this_machine() {
-        // Exercises the real function (whichever branch this CI host takes): present or absent,
-        // a missing wasm-opt must never fail `doctor`.
-        assert!(!check_wasm_opt().is_blocking());
     }
 
     // ---- the Bun check ----
