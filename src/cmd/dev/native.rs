@@ -469,7 +469,7 @@ impl DevManager {
                 crate::project::create_private_dir(&data_dir)?;
             }
             let rules = self.project.rules_dir();
-            crate::project::create_private_dir(&rules)?;
+            crate::rules::take_over_dev_rules(&self.project)?;
             let mut command = CommandSpec::new(host_bin.to_string_lossy())
                 .own_process_group()
                 .arg("start")
@@ -1162,6 +1162,35 @@ mod tests {
         assert_eq!(stack.terminated(), [pid]);
         for port in [3000, 3724, 8085] {
             assert!(!stack.inspector().serving("127.0.0.1", port));
+        }
+    }
+
+    #[test]
+    fn a_start_takes_over_the_rules_of_an_older_dev_watch() {
+        let tmp = TempDir::new().unwrap();
+        let mut dev = DevManager::new(project(&tmp)).unwrap();
+        let (rules, old) = (
+            dev.project.rules_dir(),
+            dev.project.state_dir.join("dev-native-rules"),
+        );
+        let library = tmp.path().join("library");
+        let [first, second, damaged] = ["first", "second", "damaged"].map(|bytes| {
+            fs::write(&library, bytes).unwrap();
+            crate::rules::stage(&dev.project, &library, "development", None).unwrap()
+        });
+        fs::rename(&rules, &old).unwrap();
+        fs::remove_file(old.join(&damaged).join("receipt.json")).unwrap();
+        // A publish of the newer CLI put these rules there, and the Host of the older one missed them.
+        fs::write(&library, "second").unwrap();
+        crate::rules::stage(&dev.project, &library, "source", None).unwrap();
+
+        up(&mut dev, &FakeStack::new()).unwrap();
+
+        assert!(!old.exists());
+        assert!(!rules.join(damaged).exists());
+        for digest in [first, second] {
+            let receipt = fs::read_to_string(rules.join(digest).join("receipt.json")).unwrap();
+            assert!(receipt.contains("development"), "{receipt}");
         }
     }
 

@@ -230,6 +230,32 @@ fn place(
     Ok(())
 }
 
+/// Moves the good rules of an older `dev watch` to the others, while no Host runs. A Shard whose rules
+/// are missing stays closed.
+pub(crate) fn take_over_dev_rules(project: &ProjectLayout) -> Result<()> {
+    let (old, rules) = (
+        project.state_dir.join("dev-native-rules"),
+        project.rules_dir(),
+    );
+    crate::project::create_private_dir(&rules)?;
+    if !old.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&old)? {
+        let entry = entry?;
+        let place = rules.join(entry.file_name());
+        if is_placed(&entry.path(), &entry.file_name().to_string_lossy()) {
+            // The Host used the old folder until now, so a database holds the receipt from there.
+            if place.exists() {
+                fs::remove_dir_all(&place)?;
+            }
+            fs::rename(entry.path(), place)?;
+        }
+    }
+    fs::remove_dir_all(old)?;
+    Ok(())
+}
+
 /// What a publish changes in the tables of a database, if it closes the connections of clients.
 struct ClosesConnections {
     changes: String,
