@@ -32,9 +32,27 @@ pub struct LiveProbe {
     pub id: u32,
 }
 
+thread_local!(static WATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+
+fn build() -> u32 {
+    1
+}
+
+fn watch(ctx: &spacetimedb::ReducerContext) {
+    use spacetimedb::{Table, native};
+    if WATCHES.replace(native::watchers()) != native::watchers() {
+        ctx.db.watch_live().on_write(|_, row| {
+            if let Some(row) = row {
+                eprintln!("watcher heard {} in build {}", row.id, build());
+            }
+        });
+    }
+}
+
 #[spacetimedb::reducer]
 pub fn debug_watch_probe(ctx: &spacetimedb::ReducerContext, id: u32) -> Result<(), String> {
     use spacetimedb::Table;
+    watch(ctx);
     ctx.db.watch_live().insert(LiveProbe { id });
     ctx.db.watch_probe().insert(WatchProbe { id, value: 0, text: String::new() });
     ctx.db.watch_probe().id().update(WatchProbe {
@@ -176,8 +194,17 @@ def run(cli, root, whole, count):
         except (OSError, AssertionError):
             return False
 
-    def probe(stream, number, value, message):
-        request(host, "call/debug_watch_probe", json.dumps([number]))
+    # The live table of the fixture has a watcher. Every row must be heard once, and by this build.
+    log = root / ".lyracore/logs/spacetime.log"
+
+    def heard(number, build, call):
+        start = log.stat().st_size
+        call()
+        lines = [line for line in log.read_bytes()[start:].decode().splitlines() if "watcher heard" in line]
+        assert lines == [f"watcher heard {number} in build {build}"], lines
+
+    def probe(stream, number, value, message, build=1):
+        heard(number, build, lambda: request(host, "call/debug_watch_probe", json.dumps([number])))
         update = json.loads(read_text(stream))["TransactionUpdateLight"]["update"]
         [table] = update["tables"]
         [row] = [json.loads(row) for change in table["updates"] for row in change["inserts"]]
@@ -281,14 +308,30 @@ def run(cli, root, whole, count):
                 probe(stream, key, 1000000, "test")
                 print("stale revision refused, reducer refusal and panic rolled back", flush=True)
 
+                # A patch of what the watcher calls, and of the watcher itself. Then the old code again.
+                for edit, build in [
+                    (PROBE.replace("    1\n}", "    2\n}"), 2),
+                    (PROBE.replace("row.id, build()", "row.id, build() + 2"), 3),
+                    (PROBE, 1),
+                ]:
+                    fixture.write_text(edit)
+                    wait(lambda: status() != state, 600)
+                    state = (state[0], state[1], state[2] + 1)
+                    assert status() == state, "the edit of the watcher must patch"
+                    for _ in range(2):
+                        key += 1
+                        probe(stream, key + 1, 1000000, "test", build)
+                print("each write heard once, by the newest code", flush=True)
+
                 # A new constant builds whole. The rows, the live rows and the connection stay.
                 start = time.monotonic()
-                fixture.write_text(PROBE.replace('" test "', "TEXT") + '\nconst TEXT: &str = "whole";\n')
+                whole_edit = PROBE.replace('" test "', "TEXT").replace("    1\n}", "    4\n}")
+                fixture.write_text(whole_edit + '\nconst TEXT: &str = "whole";\n')
                 wait(lambda: status() != state, 1800)
                 print(f"save to whole reload {time.monotonic() - start:.3f}s", flush=True)
                 state = (state[0], state[1] + 1, 0)
                 assert status() == state, status()
-                probe(stream, key + 2, 1000000, "whole")
+                probe(stream, key + 2, 1000000, "whole", 4)
                 for table in ("watch_probe", "watch_live"):
                     rows = json.loads(request(host, "sql", f"SELECT id FROM {table}"))[0]["rows"]
                     assert len(rows) == key + 3, (table, rows)
@@ -297,7 +340,7 @@ def run(cli, root, whole, count):
                 wait(lambda: status() != state, 600)
                 state = (state[0], state[1], 1)
                 assert status() == state, status()
-                probe(stream, key + 3, 7, "whole")
+                probe(stream, key + 3, 7, "whole", 4)
                 print(f"save to a patch on the new build {time.monotonic() - start:.3f}s", flush=True)
     assert status() == state, "Ctrl+C must leave the Shard running"
 
