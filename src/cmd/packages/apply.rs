@@ -9,6 +9,7 @@ use crate::cmd::packages::{check, inventory};
 use crate::cmd::packages::{recorded_databases, shard_list};
 use crate::cmd::publish::validate_database;
 use crate::cmd::{preflight, publish};
+use crate::http::HttpClient;
 use crate::proc::{CommandSpec, ProcessInspector, ProcessRunner};
 use crate::project::ProjectLayout;
 use crate::{Error, Result};
@@ -358,6 +359,7 @@ pub fn run(
     project: &ProjectLayout,
     runner: &dyn ProcessRunner,
     inspector: &dyn ProcessInspector,
+    http: &dyn HttpClient,
     prompt: &dyn Prompt,
     options: &ApplyOptions,
 ) -> Result<()> {
@@ -629,8 +631,8 @@ pub fn run(
         println!();
         println!("==> applying {}", target.database);
         if publish_shards.contains(&target.database) {
-            publish::publish_and_repair(project, runner, inspector, &target.database).map_err(
-                |error| {
+            publish::publish_and_repair(project, runner, inspector, http, &target.database)
+                .map_err(|error| {
                     let remaining: Vec<_> = pending_targets[index + 1..]
                         .iter()
                         .map(|target| target.database.clone())
@@ -644,8 +646,7 @@ pub fn run(
                         shard_list(&remaining),
                         resume_command(&shards, options)
                     ))
-                },
-            )?;
+                })?;
             published.push(target.database.clone());
         }
 
@@ -885,6 +886,7 @@ fn question(
 mod tests {
     use super::*;
     use crate::cmd::import::tests::ScriptedPrompt;
+    use crate::http::fake::FakeHttp;
     use crate::proc::fake::{Call, FakeStack};
     use tempfile::TempDir;
 
@@ -1133,7 +1135,7 @@ mod tests {
         std::fs::create_dir_all(project.root.join("native-host")).unwrap();
         std::fs::write(project.root.join("native-host/prepare-host.py"), "").unwrap();
         std::fs::create_dir_all(&project.state_dir).unwrap();
-        std::fs::write(project.native_cli_config(), "spacetimedb_token = 'fixture'").unwrap();
+        crate::token::keep_for_test(project);
         crate::state::RuntimeState {
             native_runtime: true,
             spacetime: Some(crate::state::ProcessRecord {
@@ -1154,6 +1156,7 @@ mod tests {
             project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
             &checkout.options(&[]),
         )
@@ -1161,7 +1164,7 @@ mod tests {
         let commands = stack.rendered();
         let publisher = format!("--config-path {}", project.native_cli_config().display());
         for command in commands.iter().filter(|command| {
-            [" call ", " sql ", " publish "]
+            [" call ", " sql "]
                 .iter()
                 .any(|verb| command.contains(verb))
         }) {
@@ -1186,6 +1189,7 @@ mod tests {
             project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
             &checkout.options(&[]),
         )
@@ -1207,13 +1211,13 @@ mod tests {
         let stack = FakeStack::new().with_port(3000);
         for with_config in [false, true] {
             if with_config {
-                std::fs::write(project.native_cli_config(), "spacetimedb_token = 'fixture'")
-                    .unwrap();
+                crate::token::keep_for_test(project);
             }
             let error = run(
                 project,
                 &stack.runner(),
                 &stack.inspector(),
+                &FakeHttp::new(),
                 &ScriptedPrompt::new(&[]),
                 &checkout.options(&[]),
             )
@@ -1243,6 +1247,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&["yes"]),
             &checkout.options(&["lyracore", "lyracore-kalimdor", "lyracore-instances"]),
         )
@@ -1280,6 +1285,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&["yes"]),
             &checkout.options(&["lyracore", "lyracore-kalimdor", "lyracore-instances"]),
         )
@@ -1329,6 +1335,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&["yes"]),
             &checkout.options(&["lyracore", "lyracore-kalimdor"]),
         )
@@ -1361,6 +1368,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&["yes"]),
             &checkout.options(&["lyracore"]),
         )
@@ -1387,6 +1395,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&["yes"]),
             &options,
         )
@@ -1416,6 +1425,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&["yes"]),
             &checkout.options(&["lyracore-kalimdor"]),
         )
@@ -1451,6 +1461,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&["yes"]),
             &checkout.options(&["lyracore-kalimdor"]),
         )
@@ -1491,6 +1502,7 @@ mod tests {
                 &checkout.project,
                 &stack.runner(),
                 &stack.inspector(),
+                &FakeHttp::new(),
                 &ScriptedPrompt::new(&[]),
                 &options,
             )
@@ -1523,6 +1535,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
             &checkout.options(&["lyracore"]),
         )
@@ -1549,6 +1562,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
             &options,
         )
@@ -1580,6 +1594,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
             &options,
         )
@@ -1608,6 +1623,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &prompt,
             &ApplyOptions {
                 yes: false,
@@ -1642,6 +1658,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
             &ApplyOptions {
                 yes: false,
@@ -1664,6 +1681,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&["yes"]),
             &checkout.options(&["lyracore"]),
         )
@@ -1692,6 +1710,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&["yes"]),
             &checkout.options(&["lyracore", "lyracore-kalimdor"]),
         )
@@ -1715,6 +1734,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&["no"]),
             &ApplyOptions {
                 yes: false,
@@ -1737,6 +1757,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&["yes"]),
             &checkout.options(&["lyracore"]),
         )
@@ -1779,6 +1800,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&["yes"]),
             &checkout.options(&["lyracore", "lyracore-kalimdor"]),
         )
@@ -1807,6 +1829,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&["yes"]),
             &checkout.options(&["lyracore"]),
         )
@@ -1846,6 +1869,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&["yes"]),
             &checkout.options(&["lyracore", "lyracore-kalimdor"]),
         )
@@ -1876,6 +1900,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&["yes"]),
             &options,
         )
@@ -1901,6 +1926,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &prompt,
             &ApplyOptions {
                 yes: false,
@@ -1936,6 +1962,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
             &ApplyOptions {
                 yes: false,
@@ -1964,6 +1991,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&["yes"]),
             &checkout.options(&["lyracore", "lyracore-kalimdor", "lyracore-instances"]),
         )
@@ -2006,6 +2034,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&["yes"]),
             &checkout.options(&["lyracore"]),
         )
@@ -2030,6 +2059,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&["yes"]),
             &checkout.options(&["lyracore"]),
         )
@@ -2066,6 +2096,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
             &options,
         )
@@ -2095,6 +2126,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
             &checkout.options_without_client_data(&["lyracore"]),
         )
@@ -2128,6 +2160,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
             &ApplyOptions {
                 yes: false,
@@ -2159,6 +2192,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
             &checkout.options(&["lyracore"]),
         )
@@ -2191,6 +2225,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&["yes"]),
             &checkout.options(&["lyracore"]),
         )
@@ -2315,6 +2350,7 @@ mod tests {
                 stack: stack.clone(),
             },
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
             &checkout.options_without_client_data(&["one"]),
         )
@@ -2359,6 +2395,7 @@ mod tests {
                 stack: stack.clone(),
             },
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
             &checkout.options_without_client_data(&["one"]),
         )
@@ -2383,6 +2420,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
             &checkout.options_without_client_data(&["one"]),
         )
@@ -2408,6 +2446,7 @@ mod tests {
                 stack: stack.clone(),
             },
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
             &checkout.options(&["one"]),
         )
@@ -2428,6 +2467,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
             &checkout.options_without_client_data(&["one"]),
         )
@@ -2450,6 +2490,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
             &checkout.options_without_client_data(&["one", "two"]),
         )
@@ -2477,6 +2518,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
             &checkout.options_without_client_data(&["one"]),
         )
@@ -2508,6 +2550,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
             &checkout.options_without_client_data(&["one"]),
         )
@@ -2531,6 +2574,7 @@ mod tests {
                 &checkout.project,
                 &stack.runner(),
                 &stack.inspector(),
+                &FakeHttp::new(),
                 &ScriptedPrompt::new(&["no"]),
                 &options,
             );
@@ -2554,6 +2598,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
             &checkout.options_without_client_data(&["one", "two", "three"]),
         )
@@ -2584,6 +2629,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
             &checkout.options_without_client_data(&["one", "two"]),
         )
@@ -2610,6 +2656,7 @@ mod tests {
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
             &checkout.options_without_client_data(&["one", "two"]),
         )
@@ -2648,6 +2695,7 @@ mod tests {
                 stack: stack.clone(),
             },
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
             &checkout.options(&["one"]),
         )
@@ -2679,6 +2727,7 @@ mod tests {
                 stack: stack.clone(),
             },
             &stack.inspector(),
+            &FakeHttp::new(),
             &ScriptedPrompt::new(&[]),
             &checkout.options(&["one"]),
         )

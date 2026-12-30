@@ -15,6 +15,7 @@ pub mod proc;
 pub mod project;
 pub mod release;
 pub mod rls;
+pub mod rules;
 pub mod state;
 pub mod token;
 

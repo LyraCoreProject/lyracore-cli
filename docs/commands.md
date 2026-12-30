@@ -76,7 +76,7 @@ A Custom Release build can omit the flag and needs no Go toolchain.
 | `libexec/lyracore-importer`, `libexec/lyracore-delta-check` | Core's importer and Package checker |
 | `libexec/bun` | Bun |
 | `libexec/meld` | The World Editor when supplied with `--editor` |
-| `share/module.wasm` | The Module |
+| `share/rules.so` (`share/rules.dylib` on macOS) | The Module: the game rules as a library that the Host loads |
 | `share/importer/` | `pull-vmangos.py`, its `vmangos.lock`, the import floors, `import-class-spells.sh` and `vmangos-source.sh` |
 | `share/datascripts/` | The Datascript toolchain with its dependencies and Module typings |
 | `licenses/` | LyraCore, SpacetimeDB (Business Source License 1.1), Bun and, when included, Meld |
@@ -266,8 +266,8 @@ the service manager then starts the Realm again. In a systemd service of `Type=n
 reports that the service is ready when the Realm is ready. It refuses a Realm that already runs.
 Ctrl+C ends only this command and leaves the Host running; use `stop`.
 
-`start` runs the Release's Native Host and publishes `share/module.wasm` with the Release's
-`spacetime`; it builds and preflights nothing. Then it claims the operator, runs
+`start` runs the Release's Native Host, copies the rules to `.lyracore/rules/<SHA-256>/` and publishes
+that SHA-256; it builds and preflights nothing. Then it claims the operator, runs
 `debug_repair_after_publish`, sets the Realm address and checks that the world listener answers
 with an authentication challenge, as `dev up` does. It uses the Operator's token that the Host
 writes at its first start, and never your own `spacetime login`. It prints one line saying the
@@ -527,7 +527,7 @@ is saved and can replace a stale path.
 ```
 
 A Package is a drop-in folder under `packages/<name>/`. `module/build.rs` discovers it and compiles
-its `src/` into the module wasm; `--pack-client` picks up its `client/` half. Installing one adds
+its `src/` into the rules library; `--pack-client` picks up its `client/` half. Installing one adds
 code that runs inside the module with full access to every table in the database, so `add` is built
 around saying so.
 
@@ -766,9 +766,9 @@ typings or Datascript typecheck. With Datascripts, the steps are:
 0. `bun --version` must match the exact `engines.bun` pin in `datascripts/package.json`.
    A mismatch is a hard failure: the next steps run `bun install` and the locked `tsc`
    against the Bun on `PATH`.
-1. `spacetime generate --lang typescript` extracts the schema **through the module wasm** and writes
-   it to `datascripts/generated/`. Offline: it builds the module and reads it, and touches no
-   database.
+1. Core's `native_schema` example prints the schema of **the module itself**, and
+   `spacetime generate --lang typescript` writes the typings from it to `datascripts/generated/`.
+   Offline: it builds the module and reads it, and touches no database.
 2. `bun install --frozen-lockfile` installs exactly what `datascripts/bun.lock` records. Frozen, so
    a build never silently resolves a newer dependency than the next author will get.
 3. `tsc --noEmit` typechecks Core's Datascript project and each enabled Package's local Datascripts.
@@ -815,7 +815,7 @@ Typechecking **before emission** carries the same reasoning one step further: a 
 fails to typecheck should not run at all, so step 3 gates step 5 the way step 1 gates step 3.
 
 The typings cover **core and installed Package tables alike**, and by construction rather than by a
-second mechanism: `module/build.rs` compiles every enabled Package into the same module wasm, so a
+second mechanism: `module/build.rs` compiles every enabled Package into the same module, so a
 table a Package registers is in the schema `spacetime generate` reads. Install a Package that
 declares a table, re-run `packages build`, and its row type is in `datascripts/generated/types.ts`.
 
@@ -831,7 +831,7 @@ datascripts/
   runtime-scripts/ the Runtime Script Toolchain — a Bun workspace, so one `bun install` covers both
 ```
 
-`generated/` is git-ignored on purpose. It is a ~400-file, 2 MB projection of the module wasm that
+`generated/` is git-ignored on purpose. It is a ~400-file, 2 MB projection of the module that
 `packages build` reproduces on every run. Committing it would put a large mechanical diff in every
 schema change and create a second source of truth that can disagree with the Module. The Module is
 the schema's authority.
@@ -1019,7 +1019,7 @@ authoritative parser and tracer, so a malformed or conflicting prebuilt artifact
 invocation `packages build`'s typegen step uses, so a Module schema change makes a committed
 artifact stale even on a clean checkout that never ran `packages build` itself. The typings are an
 input of a Package Delta alone, so a checkout shipping only Runtime Scripts skips that step and
-builds no module wasm. Nothing else is regenerated: this command never runs Bun and never re-emits
+builds no module. Nothing else is regenerated: this command never runs Bun and never re-emits
 anything, so it needs neither Bun nor a Base Snapshot to do its job.
 
 A missing Base Snapshot is reported and does not fail the check: the snapshot is the Operator's own
@@ -1187,8 +1187,8 @@ sql, so it is safe against a live stack:
    against. A missing or drifted CLI is a hard failure but does **not** skip checks 2–3.
 1. the module builds with `--features=debug_reducers` — the feature a publish bakes in and the
    default test config never compiles.
-2. real offline wasm schema extraction (`spacetime generate` into a scratch directory that deletes
-   itself). `PREFLIGHT_SKIP_SCHEMA=1` still skips it where `spacetimedb-standalone` is unavailable.
+2. real offline schema extraction: the module prints its schema, and `spacetime generate` writes
+   bindings from it into a scratch directory that deletes itself.
 3. every `#[client_visibility_filter]` names real tables and columns. Ported to Rust from an
    internal Python script, so **`python3` is no longer a prerequisite**; the port was verified
    differentially against the Python over the real module (same verdict and same message on every
@@ -1222,6 +1222,11 @@ upgrade checks. To target a separate native node on the same machine, use:
 ```bash
 ./lyracore publish --server http://127.0.0.1:13000
 ```
+
+A native publish builds the rules as a library, copies it to `.lyracore/rules/<SHA-256>/`, asks the
+Host for the changes to the tables, and then sends the SHA-256. The Host refuses a change that would
+lose rows, and nothing is published. The node loads the library from its `LYRACORE_RULES_DIR`. `start`
+and `dev up` set it. For a separate node, set it to the absolute path of `.lyracore/rules`.
 
 `--server` requires a native checkout and its private publisher configuration. The URL must use
 HTTP, a numeric loopback address and a nonzero port. It cannot include credentials or a path.
@@ -1348,8 +1353,8 @@ Cargo settings. Files directly in the `tests`, `benches` or `examples` folder of
 of the rules, so saving one builds nothing. Build errors leave the running rules intact. Save again
 after fixing them.
 
-The CLI stages immutable libraries under `.lyracore/dev-native-rules`. Keep this directory
-with the development database. The Host opens the last whole install again on restart.
+The CLI stages immutable libraries under `.lyracore/rules`, as `start` and `publish` do. Keep this
+directory with the database. The Host opens the last whole install again on restart.
 Requests carry digests only. If the Host does not answer an install, the watcher sends the same
 request ID again, and the Host carries it out once. A status request waits 5 seconds and is then
 sent again on a new connection. The watcher names every step that takes longer than 3 seconds.
@@ -1701,7 +1706,7 @@ Three things that fail independently:
 
 `doctor` checks a Source Checkout. An Official Release needs no build tools.
 In a checkout, `doctor` checks the project layout, `rustc` and SpacetimeDB against the checkout's
-versions, Cargo, the WASM target, the three ports, and OpenSSL 3 or newer for a native checkout.
+versions, Cargo, the three ports, and OpenSSL 3 or newer for a native checkout.
 `doctor` checks **minimum** versions. `preflight` requires an **exact** match against the pins.
 
 `doctor` also reports the **client data** path from `config.json` (§"`config`" above): unset, or set
@@ -1718,7 +1723,6 @@ files. That is a file-count limit. The current day's file has no byte limit.
 Starting a new Host moves the previous console log to `.lyracore/logs/spacetime.log.1` and opens a
 fresh `spacetime.log`. The five previous logs stay, and `.5` is the oldest. Console output can still
 grow during a run. Older duplicate files under `.lyracore/native-data/logs/` can still be present.
-Startup replaces `.lyracore/logs/publish.log` when it publishes again.
 
 The Host logs at INFO by default. To collect more detail, stop the Realm, set
 `level = "debug"` in the `[logs]` section of `.lyracore/native-data/config.toml`, and start it

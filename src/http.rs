@@ -238,6 +238,12 @@ pub mod fake {
             self.requests.lock().unwrap().clone()
         }
 
+        /// The URLs of the publishes that this node was asked for.
+        pub fn published(&self) -> Vec<String> {
+            let puts = self.requests().into_iter().filter(|r| r.method == "PUT");
+            puts.map(|request| request.url).collect()
+        }
+
         /// Just the mint requests, which is what "did this run mint a NEW identity?" asks.
         pub fn mints(&self) -> Vec<Request> {
             self.requests()
@@ -284,6 +290,8 @@ pub mod fake {
             }
             Ok(if url.ends_with("/v1/identity") {
                 format!(r#"{{"identity":"{MINTED_IDENTITY}","token":"{MINTED_TOKEN}"}}"#)
+            } else if url.contains("/pre_publish?") {
+                r#"{"AutoMigrate":{"break_clients":false,"token":"plan"}}"#.into()
             } else {
                 String::new()
             })

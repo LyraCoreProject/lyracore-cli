@@ -376,7 +376,7 @@ impl DevManager {
 
         self.ensure_spacetime(runner, inspector, &spacetime)?;
         self.build_gateway(runner)?;
-        self.publish(runner)?;
+        self.publish(runner, http)?;
         // ONE credential for the rest of this run, resolved here rather than inside each step
         // that needs it: `claim_operator` and the gateway MUST be the same identity, or the
         // module's `require_operator` refuses every provision the gateway makes.
@@ -532,12 +532,13 @@ impl DevManager {
     /// state the gateway reports as an unrelated mid-session hang rather than a loud "no such
     /// table", so "which ones are current?" is the question the operator is about to ask, and the
     /// run that knows the answer is this one.
-    fn publish(&self, runner: &dyn ProcessRunner) -> Result<()> {
+    fn publish(&self, runner: &dyn ProcessRunner, http: &dyn HttpClient) -> Result<()> {
         if self.project.release().is_none() {
             println!("· preflight (offline: build, schema, visibility filters)...");
             preflight::run(&self.project, runner)?;
         }
 
+        let module = publish::Module::prepare(&self.project, runner)?;
         let databases = self.topology.databases();
         let mut published: Vec<&str> = Vec::new();
         for database in &databases {
@@ -546,15 +547,8 @@ impl DevManager {
                 published.len() + 1,
                 databases.len()
             );
-            let command = publish::publish_command(&self.project, database)?;
-            let result = if self.project.release().is_some() {
-                self.publish_with_log(runner, &command)
-            } else {
-                runner
-                    .run_streaming(&command)
-                    .map_err(|error| error.to_string())
-            };
-            if let Err(e) = result {
+            let server = self.project.stdb_uri();
+            if let Err(e) = module.publish(&self.project, runner, http, &server, database) {
                 return Err(Error::Process(format!(
                     "{e}\n  publishing {database} failed. Published so far: {}. Still to do: {}.\n  \
                      Every database runs the SAME module, so a partial publish is a schema skew — \
@@ -567,45 +561,6 @@ impl DevManager {
             published.push(database);
         }
         Ok(())
-    }
-
-    fn publish_with_log(
-        &self,
-        runner: &dyn ProcessRunner,
-        command: &CommandSpec,
-    ) -> std::result::Result<(), String> {
-        use std::io::Write;
-
-        let path = self.project.logs_dir.join("publish.log");
-        let mut options = std::fs::OpenOptions::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut log = options
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&path)
-            .map_err(|error| format!("Could not open {} ({error}).", path.display()))?;
-        let mut log_result = Ok(());
-        runner
-            .run_streaming_observing_stderr(command, &mut |line| {
-                if log_result.is_ok() {
-                    log_result = writeln!(log, "{line}");
-                }
-            })
-            .map_err(|error| {
-                let detail = match log_result {
-                    Ok(()) => format!("See {} for the publish diagnostics.", path.display()),
-                    Err(error) => format!(
-                        "Could not finish writing {} ({error}). Read the diagnostic output above.",
-                        path.display()
-                    ),
-                };
-                format!("{error}\n{detail}")
-            })
     }
 
     /// Claim the operator AS the identity the gateway is about to use, on EVERY database.

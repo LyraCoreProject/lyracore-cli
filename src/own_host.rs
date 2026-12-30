@@ -165,7 +165,6 @@ mod tests {
         let find = || ProjectLayout::from_root(tmp.path());
 
         let with_token = [
-            publish::publish_command(&project, "lyracore").unwrap(),
             import::sql_command(&project, "lyracore", "SELECT 1"),
             import::call_command(&project, "lyracore", "reducer"),
             import::importer_command(&project, "lyracore"),

@@ -8,7 +8,7 @@
 //! meant editing these constants and the environment names in `cmd/dev.rs` — no command, flag, exit
 //! code, or output format changed.
 
-use crate::proc::CommandSpec;
+use crate::proc::{CommandSpec, ProcessRunner};
 use crate::release::Release;
 use crate::{Error, Result};
 use std::net::Ipv4Addr;
@@ -396,7 +396,7 @@ impl ProjectLayout {
     pub const STANDALONE_UNIT: &'static str = "deploy/systemd/spacetimedb-standalone.service";
 
     /// The ENABLED Package inventory: the drop-in folders `module/build.rs` discovers and compiles
-    /// into the module wasm, and the `client/` halves `importer --pack-client` packs. A Package is
+    /// into the Module, and the `client/` halves `importer --pack-client` packs. A Package is
     /// enabled by being here and by nothing else — there is no manifest, so this directory listing
     /// IS the enabled set.
     pub const PACKAGES_DIR: &'static str = "packages";
@@ -409,7 +409,7 @@ impl ProjectLayout {
     /// `bun.lock` and `tsconfig.json`, plus the Datascripts written against the Module schema. It
     /// is AUTHOR-side only — nothing an Operator runs to apply a prebuilt Package touches it.
     pub const DATASCRIPTS_DIR: &'static str = "datascripts";
-    /// Where `packages build` writes the TypeScript typings extracted from the Module wasm.
+    /// Where `packages build` writes the TypeScript typings generated from the Module's schema.
     ///
     /// `spacetime generate` owns this directory and removes stale files carrying its generated
     /// header, so nothing hand-authored may live here. Datascripts import from it; they sit in
@@ -629,6 +629,30 @@ impl ProjectLayout {
     }
 
     /// The patched SpacetimeDB checkout the Native Host builds from.
+    /// The rules that the Host can load, each in a folder that its digest names. Start and publish
+    /// need the digest that the database stores, so no command deletes them.
+    pub fn rules_dir(&self) -> PathBuf {
+        self.state_dir.join("rules")
+    }
+
+    /// Where Cargo puts what it builds for this checkout.
+    pub(crate) fn target_dir(&self, runner: &dyn ProcessRunner) -> Result<PathBuf> {
+        let metadata = runner.run_and_wait(
+            &CommandSpec::new("cargo")
+                .arg("metadata")
+                .arg("--format-version")
+                .arg("1")
+                .arg("--no-deps")
+                .arg("--locked")
+                .cwd(&self.root),
+        )?;
+        let value: serde_json::Value = serde_json::from_str(&metadata)?;
+        value["target_directory"]
+            .as_str()
+            .map(PathBuf::from)
+            .ok_or_else(|| Error::Process("`cargo metadata` named no target directory".into()))
+    }
+
     pub fn host_checkout(&self) -> PathBuf {
         self.state_dir.join("native-host/SpacetimeDB")
     }

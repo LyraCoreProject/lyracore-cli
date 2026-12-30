@@ -10,7 +10,7 @@
 //!    command is about to run `bun install` and the locked `tsc` for real, against whatever `bun`
 //!    is on PATH. Verifying first means a stale or missing Bun fails with the exact reinstall
 //!    command instead of a confusing `bun install` or `tsc` error two steps later.
-//! 1. `spacetime generate --lang typescript` extracts the Module schema THROUGH the wasm and writes
+//! 1. `spacetime generate --lang typescript` extracts the schema that the Module declares and writes
 //!    it to `datascripts/generated/`. Offline: it builds the module and reads it, and touches no
 //!    database.
 //! 2. `bun install --frozen-lockfile` installs exactly what `datascripts/bun.lock` records. Frozen,
@@ -66,7 +66,7 @@
 //! Validation runs LAST, after every Package has emitted, because a Claim Conflict can only be seen
 //! once every artifact exists.
 //!
-//! WHY THE TYPINGS ARE NOT COMMITTED: they are a 400-file, 2 MB projection of the Module wasm. A
+//! WHY THE TYPINGS ARE NOT COMMITTED: they are a 400-file, 2 MB projection of the Module's schema. A
 //! committed copy would put a large mechanical diff in every schema change and, worse, would be a
 //! second source of truth that can disagree with the Module. `generated/` is git-ignored and this
 //! command reproduces it. The Base Snapshot rides the same git-ignore rule for a different reason:
@@ -80,19 +80,20 @@ use std::path::{Path, PathBuf};
 
 use crate::cmd::doctor::{self, BunVersionCheck};
 use crate::cmd::packages::{artifact, identity, script};
-use crate::cmd::preflight;
 use crate::proc::{CommandSpec, ProcessRunner};
 use crate::project::ProjectLayout;
+use crate::rules;
 use crate::{Error, Result};
 
 /// Extract the Module schema as TypeScript.
 ///
 /// The same deploy feature set `preflight` and `publish` build under, so the typings describe the
 /// module that actually ships rather than a plain-build variant of it. Installed Packages need no
-/// mention: `module/build.rs` compiles every enabled Package into the same wasm, so their tables
+/// mention: `module/build.rs` compiles every enabled Package into the same Module, so their tables
 /// are in the schema this reads.
-pub fn typegen_command(project: &ProjectLayout) -> CommandSpec {
-    preflight::schema_command_for_language(project, &project.datascript_types_dir(), "typescript")
+pub(crate) fn generate_typings(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<()> {
+    let out_dir = project.datascript_types_dir();
+    rules::generate(project, runner, "spacetime", "typescript", &[], &out_dir)
 }
 
 /// Install exactly what the lockfile records, and fail rather than update it.
@@ -362,7 +363,7 @@ pub(crate) fn validate_generated_artifacts(
 /// Run the authoritative core parser and tracer over prebuilt Script Artifacts.
 ///
 /// This compiles only the pure Package Delta checker crate. It does not run Bun or build the
-/// Module wasm.
+/// Module.
 pub(crate) fn validate_script_artifacts(
     project: &ProjectLayout,
     runner: &dyn ProcessRunner,
@@ -418,16 +419,13 @@ fn prepare_toolchain(
                 "regenerating Module schema typings -> {}",
                 project.datascript_types_dir().display()
             );
-            runner
-                .run_streaming(&typegen_command(project))
-                .map_err(|e| {
-                    Error::Process(format!(
-                        "could not extract the Module schema as TypeScript. This builds the \
-                         module wasm and reads it — the same step `lyracore preflight` runs — so \
-                         a module that does not compile fails here first. Nothing was \
-                         typechecked.\n  ({e})"
-                    ))
-                })?;
+            generate_typings(project, runner).map_err(|e| {
+                Error::Process(format!(
+                    "could not extract the Module schema as TypeScript. This builds the Module and \
+                     asks it for its schema — the same step `lyracore preflight` runs — so a module \
+                     that does not compile fails here first. Nothing was typechecked.\n  ({e})"
+                ))
+            })?;
         }
         println!("installing the pinned Datascript dependencies (bun.lock)");
         runner
@@ -686,16 +684,17 @@ mod tests {
         run(&project, &stack.runner()).unwrap();
 
         let calls = stack.rendered();
-        assert_eq!(calls.len(), 6, "{calls:?}");
+        assert_eq!(calls.len(), 7, "{calls:?}");
         assert!(calls[0].starts_with("bun --version"), "{calls:?}");
-        assert!(calls[1].contains("spacetime generate"), "{calls:?}");
-        assert!(calls[1].contains("--lang typescript"), "{calls:?}");
+        assert!(calls[1].contains("--example native_schema"), "{calls:?}");
+        assert!(calls[2].contains("spacetime generate"), "{calls:?}");
+        assert!(calls[2].contains("--lang typescript"), "{calls:?}");
         assert!(
-            calls[2].contains("bun install --frozen-lockfile"),
+            calls[3].contains("bun install --frozen-lockfile"),
             "{calls:?}"
         );
         assert_eq!(
-            calls[3], "bun ./node_modules/typescript/bin/tsc --noEmit",
+            calls[4], "bun ./node_modules/typescript/bin/tsc --noEmit",
             "{calls:?}"
         );
     }
@@ -706,14 +705,12 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
 
-        let rendered = typegen_command(&project).render();
+        let stack = FakeStack::new();
+        generate_typings(&project, &stack.runner()).unwrap();
+        let rendered = stack.rendered().join("\n");
 
         assert!(rendered.contains("datascripts/generated"), "{rendered}");
         assert!(rendered.contains("--no-config"), "{rendered}");
-        assert_eq!(
-            typegen_command(&project).cwd_value(),
-            Some(project.root.as_path())
-        );
         // The deploy feature set, so the typings describe the module that actually publishes.
         assert!(
             rendered.contains(ProjectLayout::DEPLOY_FEATURES),
@@ -1028,24 +1025,25 @@ mod tests {
         run(&project, &stack.runner()).unwrap();
 
         let calls = stack.rendered();
-        assert_eq!(calls.len(), 6, "{calls:?}");
+        assert_eq!(calls.len(), 7, "{calls:?}");
         assert!(calls[0].starts_with("bun --version"), "{calls:?}");
-        assert!(calls[1].contains("spacetime generate"), "{calls:?}");
+        assert!(calls[1].contains("--example native_schema"), "{calls:?}");
+        assert!(calls[2].contains("spacetime generate"), "{calls:?}");
         assert!(
-            calls[2].contains("bun install --frozen-lockfile"),
+            calls[3].contains("bun install --frozen-lockfile"),
             "{calls:?}"
         );
         assert!(
-            calls[3].starts_with("bun ./node_modules/typescript/bin/tsc"),
+            calls[4].starts_with("bun ./node_modules/typescript/bin/tsc"),
             "{calls:?}"
         );
-        assert!(calls[4].starts_with("bun run"), "{calls:?}");
-        assert!(calls[4].contains("fire_nova/spells.ts"), "{calls:?}");
-        assert!(calls[5].contains("cargo run"), "{calls:?}");
-        assert!(calls[5].contains("lyracore-package-delta"), "{calls:?}");
-        assert!(calls[5].contains("lyracore-delta-check"), "{calls:?}");
+        assert!(calls[5].starts_with("bun run"), "{calls:?}");
+        assert!(calls[5].contains("fire_nova/spells.ts"), "{calls:?}");
+        assert!(calls[6].contains("cargo run"), "{calls:?}");
+        assert!(calls[6].contains("lyracore-package-delta"), "{calls:?}");
+        assert!(calls[6].contains("lyracore-delta-check"), "{calls:?}");
         assert!(
-            calls[5].contains("fire_nova/data/.generated/spell.json"),
+            calls[6].contains("fire_nova/data/.generated/spell.json"),
             "{calls:?}"
         );
     }

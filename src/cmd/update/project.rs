@@ -491,7 +491,7 @@ impl Update<'_> {
                 yes: true,
                 ..ApplyOptions::default()
             };
-            packages::apply::run(self.project, runner, inspector, prompt, &options)?;
+            packages::apply::run(self.project, runner, inspector, http, prompt, &options)?;
         }
         import::run_check(self.project, runner, http, &[])
     }
@@ -949,8 +949,7 @@ mod tests {
     use crate::cmd::import::TtyPrompt;
     use crate::http::fake::FakeHttp;
     use crate::own_host::OwnHost;
-    use crate::proc::fake::{Call, FakeProcessRunner, FakeStack};
-    use crate::proc::LoggedChild;
+    use crate::proc::fake::{Call, FakeStack};
     use crate::release::tests::{install_launcher, manifest, release};
     use crate::release::Manifest;
     use std::cell::RefCell;
@@ -1018,6 +1017,8 @@ mod tests {
         then: Publish,
         stack: FakeStack,
         state_file: PathBuf,
+        data: PathBuf,
+        lock: RefCell<Option<fs::File>>,
     }
 
     impl HttpClient for Node {
@@ -1038,57 +1039,21 @@ mod tests {
             self.inner.post_json(url, bearer, body)
         }
 
-        fn publish_module(&self, url: &str, bearer: &str, wasm: &[u8]) -> Result<()> {
-            self.inner.publish_module(url, bearer, wasm)
-        }
-    }
-
-    struct Publisher {
-        inner: FakeProcessRunner,
-        data: PathBuf,
-        then: Publish,
-        lock: RefCell<Option<fs::File>>,
-    }
-
-    impl ProcessRunner for Publisher {
-        fn run_and_wait(&self, cmd: &CommandSpec) -> Result<String> {
-            self.inner.run_and_wait(cmd)
-        }
-
-        fn run_capturing_stderr(&self, cmd: &CommandSpec) -> Result<String> {
-            self.inner.run_capturing_stderr(cmd)
-        }
-
-        fn run_with_secret_stdin(&self, cmd: &CommandSpec, secret: &[u8]) -> Result<String> {
-            self.inner.run_with_secret_stdin(cmd, secret)
-        }
-
-        fn run_streaming(&self, cmd: &CommandSpec) -> Result<()> {
-            if cmd.render().contains(" publish ") {
-                fs::write(&self.data, "new data").unwrap();
-                if self.then == Publish::FailsAndLocksTheData {
-                    *self.lock.borrow_mut() =
-                        Some(lock(&self.data.with_file_name("spacetime.pid")));
-                }
-                match self.then {
-                    Publish::Works
-                    | Publish::WorksButTheCheckKills
-                    | Publish::WorksButTheHostCrashes => {}
-                    Publish::Fails | Publish::FailsAndLocksTheData => {
-                        return Err(Error::Process("cannot remove a table".into()))
-                    }
-                    Publish::KillsTheUpdate => panic!("the update dies here"),
-                }
+        fn publish_module(&self, url: &str, bearer: &str, module: &[u8]) -> Result<()> {
+            fs::write(&self.data, "new data").unwrap();
+            if self.then == Publish::FailsAndLocksTheData {
+                *self.lock.borrow_mut() = Some(lock(&self.data.with_file_name("spacetime.pid")));
             }
-            self.inner.run_streaming(cmd)
-        }
-
-        fn spawn_logged(&self, cmd: &CommandSpec, log: &Path) -> Result<LoggedChild> {
-            self.inner.spawn_logged(cmd, log)
-        }
-
-        fn terminate(&self, pid: u32) -> Result<()> {
-            self.inner.terminate(pid)
+            match self.then {
+                Publish::Works
+                | Publish::WorksButTheCheckKills
+                | Publish::WorksButTheHostCrashes => {}
+                Publish::Fails | Publish::FailsAndLocksTheData => {
+                    return Err(Error::Process("cannot remove a table".into()))
+                }
+                Publish::KillsTheUpdate => panic!("the update dies here"),
+            }
+            self.inner.publish_module(url, bearer, module)
         }
     }
 
@@ -1177,17 +1142,13 @@ mod tests {
             then: Publish,
             check: bool,
         ) -> Result<()> {
-            let runner = Publisher {
-                inner: self.stack.runner(),
-                data: self.data(),
-                then,
-                lock: RefCell::new(None),
-            };
             let http = Node {
                 inner: self.http.clone(),
                 then,
                 stack: self.stack.clone(),
                 state_file: self.state_dir().join("state.json"),
+                data: self.data(),
+                lock: RefCell::new(None),
             };
             let inspector = self.stack.inspector();
             let project = || Ok(self.project(version));
@@ -1196,7 +1157,7 @@ mod tests {
                 &self.release(version),
                 &Tools {
                     runner: &OwnHost {
-                        inner: &runner,
+                        inner: &self.stack.runner(),
                         inspector: &inspector,
                         project: &project,
                         any_port: false,
@@ -1394,7 +1355,6 @@ mod tests {
             "cannot remove a table",
             "back at LyraCore 0.1.0",
             "runs again with LyraCore 0.1.0",
-            "publish.log",
         ] {
             assert!(error.contains(expected), "{error}");
         }

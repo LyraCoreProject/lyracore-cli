@@ -185,6 +185,19 @@ fn read_store(path: &Path) -> Option<String> {
     (token.len() >= MIN_TOKEN_LEN).then_some(token)
 }
 
+/// Keeps a token as a first start does.
+#[cfg(test)]
+pub(crate) fn keep_for_test(project: &crate::project::ProjectLayout) -> String {
+    let token = "fixture-".repeat(8);
+    let credential = Credential {
+        token: token.clone(),
+        source: Source::Persisted,
+    };
+    std::fs::create_dir_all(&project.state_dir).unwrap();
+    retain_native_owner(project, credential).unwrap();
+    token
+}
+
 pub(crate) fn retain_native_owner(
     project: &crate::project::ProjectLayout,
     credential: Credential,

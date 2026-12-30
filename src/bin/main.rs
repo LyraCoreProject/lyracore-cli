@@ -276,6 +276,7 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
             &ProjectLayout::discover()?,
             &runner,
             &inspector,
+            &http,
             &databases,
             skip_preflight,
             server.as_deref(),
@@ -407,6 +408,7 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
             &ProjectLayout::discover()?,
             &runner,
             &inspector,
+            &http,
             &cmd::import::TtyPrompt::packages_apply(),
             &options,
         )

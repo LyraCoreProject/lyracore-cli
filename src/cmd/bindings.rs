@@ -1,6 +1,6 @@
 //! Prepare the Gateway's private Rust bindings without contacting a Realm.
 
-use super::preflight::{pinned_rust, pinned_spacetimedb, schema_command};
+use super::preflight::{pinned_rust, pinned_spacetimedb};
 use crate::cmd::doctor::parse_version;
 use crate::proc::{CommandSpec, ProcessRunner};
 use crate::project::ProjectLayout;
@@ -84,7 +84,7 @@ fn inputs(project: &ProjectLayout) -> Result<Inputs> {
     .map(|path| project.root.join(path))
     .collect();
     let mut files = BTreeMap::new();
-    // Package content outside src/ does not enter the Module wasm. Watch the directory itself
+    // Package content outside src/ does not enter the Module. Watch the directory itself
     // for installations and removals, and each source tree for edits through Package symlinks.
     for path in watches.clone() {
         if path.ends_with("packages") {
@@ -174,7 +174,14 @@ pub fn ensure(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<Pre
         .prefix("bindings-")
         .tempdir_in(&cache)?;
     eprintln!("lyracore: generating Gateway bindings...");
-    runner.run_and_wait(&schema_command(project, staging.path()).arg("--include-private"))?;
+    crate::rules::generate(
+        project,
+        runner,
+        "spacetime",
+        "rust",
+        &["--include-private"],
+        staging.path(),
+    )?;
     if !staging.path().join("mod.rs").is_file() {
         return Err(stale("generator did not write mod.rs"));
     }
@@ -236,19 +243,12 @@ mod tests {
             .find(|call| call.starts_with("spacetime generate"))
             .unwrap();
         assert!(generate.contains("--include-private"));
-        assert!(generate.contains("--features=debug_reducers"));
         assert!(generate.contains("--no-config"));
-        let generation = schema_command(&project, tmp.path());
-        let publish = crate::cmd::publish::publish_command(&project, "fixture").unwrap();
-        for variable in [
-            "RUSTFLAGS",
-            "CARGO_ENCODED_RUSTFLAGS",
-            "CARGO_BUILD_RUSTFLAGS",
-            "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS",
-        ] {
-            assert!(generation.removes_env(variable));
-            assert!(publish.removes_env(variable));
-        }
+        let schema = calls
+            .iter()
+            .find(|call| call.contains("--example native_schema"))
+            .unwrap();
+        assert!(schema.contains("--features=debug_reducers"));
 
         let no_tools = FakeStack::new()
             .fail_on("spacetime", "unavailable")

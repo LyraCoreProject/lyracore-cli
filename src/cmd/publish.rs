@@ -2,6 +2,7 @@
 
 use crate::cmd::import;
 use crate::cmd::preflight;
+use crate::http::HttpClient;
 use crate::proc::{CommandSpec, ProcessInspector, ProcessRunner};
 use crate::project::{Component, ProjectLayout, Topology};
 use crate::state::RuntimeState;
@@ -117,42 +118,54 @@ fn database_list(databases: &[String]) -> String {
     }
 }
 
+/// The publish of a checkout without a Native Host. The others go through [`crate::rules::publish`].
 pub fn publish_command(project: &ProjectLayout, database: &str) -> Result<CommandSpec> {
-    let server = if project.has_native_host() {
-        project.stdb_uri()
-    } else {
-        ProjectLayout::STDB_SERVER.into()
-    };
-    publish_command_to(project, database, &server)
+    validate_database(VERB, database)?;
+    Ok(preflight::module_command(project, "spacetime")
+        .arg("publish")
+        .arg("-s")
+        .arg(ProjectLayout::STDB_SERVER)
+        .arg("-p")
+        .arg(project.module_dir().to_string_lossy())
+        .arg(format!(
+            "--build-options={}",
+            ProjectLayout::DEPLOY_FEATURES
+        ))
+        .arg("--yes")
+        .arg(database))
 }
 
-fn publish_command_to(
-    project: &ProjectLayout,
-    database: &str,
-    server: &str,
-) -> Result<CommandSpec> {
-    validate_database(VERB, database)?;
-    let mut command = preflight::module_command(project, "spacetime");
-    if project.has_native_host() {
-        require_native_configuration(project, server)?;
-        command = command
-            .arg("--config-path")
-            .arg(project.native_cli_config().to_string_lossy());
+/// What a publish sends to each database.
+pub(crate) enum Module {
+    /// The digest of the staged library.
+    Rules(String),
+    /// The SpacetimeDB CLI builds the Module by itself.
+    Legacy,
+}
+
+impl Module {
+    pub(crate) fn prepare(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<Self> {
+        if !project.has_native_host() {
+            return Ok(Self::Legacy);
+        }
+        // Before a build that takes minutes.
+        crate::token::native_owner(project)?;
+        crate::rules::prepare(project, runner).map(Self::Rules)
     }
-    command = command.arg("publish").arg("-s").arg(server);
-    command = match project.release() {
-        Some(release) => command
-            .arg("--bin-path")
-            .arg(release.module_wasm().to_string_lossy()),
-        None => command
-            .arg("-p")
-            .arg(project.module_dir().to_string_lossy().to_string())
-            .arg(format!(
-                "--build-options={}",
-                ProjectLayout::DEPLOY_FEATURES
-            )),
-    };
-    Ok(command.arg("--yes").arg(database))
+
+    pub(crate) fn publish(
+        &self,
+        project: &ProjectLayout,
+        runner: &dyn ProcessRunner,
+        http: &dyn HttpClient,
+        server: &str,
+        database: &str,
+    ) -> Result<()> {
+        match self {
+            Self::Rules(digest) => crate::rules::publish(project, http, server, database, digest),
+            Self::Legacy => runner.run_streaming(&publish_command(project, database)?),
+        }
+    }
 }
 
 fn require_native_configuration(project: &ProjectLayout, server: &str) -> Result<()> {
@@ -359,6 +372,7 @@ pub fn run(
     project: &ProjectLayout,
     runner: &dyn ProcessRunner,
     inspector: &dyn ProcessInspector,
+    http: &dyn HttpClient,
     databases: &[String],
     skip_preflight: bool,
     server: Option<&str>,
@@ -380,14 +394,6 @@ pub fn run(
         validate_database(VERB, database)?;
     }
 
-    let commands = databases
-        .iter()
-        .map(|database| match server {
-            Some(server) => publish_command_to(project, database, server),
-            None => publish_command(project, database),
-        })
-        .collect::<Result<Vec<_>>>()?;
-
     let target = server
         .map(str::to_owned)
         .unwrap_or_else(|| project.stdb_uri());
@@ -403,10 +409,11 @@ pub fn run(
         require_loot_roll_upgrade_ready(project, runner, &databases)?;
     }
 
-    for (index, (database, command)) in databases.iter().zip(&commands).enumerate() {
+    let module = Module::prepare(project, runner)?;
+    for (index, database) in databases.iter().enumerate() {
         println!();
         println!("==> publishing to {database}");
-        if let Err(error) = runner.run_streaming(command) {
+        if let Err(error) = module.publish(project, runner, http, &target, database) {
             return Err(Error::Process(format!(
                 "{error}\n  publish stopped at: {database}\n  completed: {}\n  not attempted: {}",
                 database_list(&databases[..index]),
@@ -440,15 +447,17 @@ pub(crate) fn publish_and_repair(
     project: &ProjectLayout,
     runner: &dyn ProcessRunner,
     inspector: &dyn ProcessInspector,
+    http: &dyn HttpClient,
     database: &str,
 ) -> Result<()> {
-    require_native_host(project, inspector, &project.stdb_uri())?;
-    runner
-        .run_streaming(&publish_command(project, database)?)
+    let server = project.stdb_uri();
+    require_native_host(project, inspector, &server)?;
+    Module::prepare(project, runner)?
+        .publish(project, runner, http, &server, database)
         .map_err(|error| {
             Error::Process(format!("Module publish failed at '{database}': {error}"))
         })?;
-    repair_after_publish(project, runner, database, &project.stdb_uri())
+    repair_after_publish(project, runner, database, &server)
 }
 
 /// A republish does not re-arm the schedules or re-seed the fixtures, so every publish needs this.
@@ -476,6 +485,7 @@ fn repair_after_publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::fake::FakeHttp;
     use crate::proc::fake::FakeStack;
     use tempfile::TempDir;
 
@@ -489,7 +499,7 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("native-host")).unwrap();
         std::fs::write(tmp.path().join("native-host/prepare-host.py"), "").unwrap();
         std::fs::create_dir_all(&project.state_dir).unwrap();
-        std::fs::write(project.native_cli_config(), "spacetimedb_token = 'fixture'").unwrap();
+        crate::token::keep_for_test(&project);
         RuntimeState {
             native_runtime: true,
             spacetime: Some(crate::state::ProcessRecord {
@@ -504,9 +514,15 @@ mod tests {
             .with_process(42, "native host")
             .with_port(3000)
             .fail_on("debug_repair_after_publish", "operator only");
-        let error = publish_and_repair(&project, &stack.runner(), &stack.inspector(), "lyracore")
-            .unwrap_err()
-            .to_string();
+        let error = publish_and_repair(
+            &project,
+            &stack.runner(),
+            &stack.inspector(),
+            &FakeHttp::new(),
+            "lyracore",
+        )
+        .unwrap_err()
+        .to_string();
         let command = error.split_once("Repair schedules with: ").unwrap().1;
         let output = std::process::Command::new("sh")
             .arg("-c")
@@ -538,32 +554,36 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("native-host")).unwrap();
         std::fs::write(tmp.path().join("native-host/prepare-host.py"), "").unwrap();
         std::fs::create_dir_all(&project.state_dir).unwrap();
-        std::fs::write(project.native_cli_config(), "spacetimedb_token = 'fixture'").unwrap();
+        let token = crate::token::keep_for_test(&project);
         let stack = FakeStack::new();
+        let http = FakeHttp::new();
         run(
             &project,
             &stack.runner(),
             &stack.inspector(),
+            &http,
             &[],
             true,
             Some("http://127.0.0.1:13000"),
         )
         .unwrap();
-        let commands = stack.rendered();
-        assert_eq!(commands.len(), 2, "{commands:?}");
-        assert!(
-            commands[0].contains("publish -s http://127.0.0.1:13000"),
-            "{commands:?}"
+        assert_eq!(
+            http.published(),
+            ["http://127.0.0.1:13000/v1/database/lyracore?host_type=Native"]
         );
+        assert!(http
+            .requests()
+            .iter()
+            .all(|request| request.bearer.as_ref() == Some(&token)));
+        let repair = stack.rendered().pop().unwrap();
         assert!(
-            commands[1].contains("call --server http://127.0.0.1:13000 lyracore debug_repair"),
-            "the repair must reach the same node: {commands:?}"
+            repair.contains("call --server http://127.0.0.1:13000 lyracore debug_repair"),
+            "the repair must reach the same node: {repair}"
         );
-        assert!(commands[0].contains(&format!(
+        assert!(repair.contains(&format!(
             "--config-path {}",
             project.native_cli_config().display()
         )));
-        assert!(commands[0].ends_with("--yes lyracore"));
     }
 
     #[test]
@@ -592,6 +612,7 @@ mod tests {
                 &project,
                 &stack.runner(),
                 &stack.inspector(),
+                &FakeHttp::new(),
                 &[],
                 false,
                 target,
@@ -604,8 +625,7 @@ mod tests {
                 "{error}"
             );
         }
-        assert!(publish_command(&project, "lyracore").is_err());
-        std::fs::write(project.native_cli_config(), "spacetimedb_token = 'fixture'").unwrap();
+        crate::token::keep_for_test(&project);
         for target in [
             None,
             Some("http://127.0.0.1:3000"),
@@ -615,6 +635,7 @@ mod tests {
                 &project,
                 &stack.runner(),
                 &stack.inspector(),
+                &FakeHttp::new(),
                 &[],
                 false,
                 target,
@@ -625,12 +646,12 @@ mod tests {
                 "{error}"
             );
         }
-        assert!(publish_command(&project, "lyracore").is_err());
         assert!(stack.rendered().is_empty());
         run(
             &project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &[],
             true,
             Some("http://127.0.0.1:13000"),
@@ -640,21 +661,21 @@ mod tests {
         state.spacetime.as_mut().unwrap().identity = "native host".into();
         let stack = stack.with_process(42, "native host").with_port(3000);
         state.save(&project.state_file()).unwrap();
+        let http = FakeHttp::new();
         run(
             &project,
             &stack.runner(),
             &stack.inspector(),
+            &http,
             &[],
             true,
             None,
         )
         .unwrap();
-        let commands = stack.rendered();
-        assert_eq!(commands.len(), 4);
-        assert!(commands[2].contains("publish -s http://127.0.0.1:3000"));
-        assert!(commands
-            .iter()
-            .all(|command| command.contains("--config-path")));
+        assert_eq!(
+            http.published(),
+            ["http://127.0.0.1:3000/v1/database/lyracore?host_type=Native"]
+        );
     }
 
     #[test]
@@ -664,7 +685,7 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("native-host")).unwrap();
         std::fs::write(tmp.path().join("native-host/prepare-host.py"), "").unwrap();
         std::fs::create_dir_all(&project.state_dir).unwrap();
-        std::fs::write(project.native_cli_config(), "spacetimedb_token = 'fixture'").unwrap();
+        crate::token::keep_for_test(&project);
         let stack = FakeStack::new()
             .with_port(3000)
             .with_process(99, "other native host");
@@ -691,6 +712,7 @@ mod tests {
                     &project,
                     &stack.runner(),
                     &stack.inspector(),
+                    &FakeHttp::new(),
                     &[],
                     false,
                     server,
@@ -711,6 +733,7 @@ mod tests {
             &project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &[],
             true,
             Some("http://127.0.0.1:13000")
@@ -722,6 +745,7 @@ mod tests {
             &project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &[],
             true,
             Some("http://127.0.0.1:13000")
@@ -931,6 +955,7 @@ mod tests {
             &project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &wanted,
             true,
             None,
@@ -968,6 +993,7 @@ mod tests {
             &project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &names(&["lyracore", "--delete-data"]),
             true,
             None,
@@ -993,6 +1019,7 @@ mod tests {
                 &project,
                 &stack.runner(),
                 &stack.inspector(),
+                &FakeHttp::new(),
                 &names(&["lyracore", "realm-core"]),
                 true,
                 None,
@@ -1029,6 +1056,7 @@ mod tests {
                 &project,
                 &stack.runner(),
                 &stack.inspector(),
+                &FakeHttp::new(),
                 &names(&["lyracore"]),
                 true,
                 None,
@@ -1067,6 +1095,7 @@ mod tests {
             &project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &names(&["lyracore"]),
             true,
             None,
@@ -1096,6 +1125,7 @@ mod tests {
             &project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &names(&["lyracore"]),
             true,
             None,
@@ -1120,6 +1150,7 @@ mod tests {
             &project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &names(&["lyracore"]),
             true,
             None,
@@ -1157,6 +1188,7 @@ mod tests {
             &project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &names(&["lyracore", "realm-core"]),
             true,
             None,
@@ -1200,6 +1232,7 @@ mod tests {
             &project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &names(&["lyracore"]),
             true,
             None,
@@ -1230,6 +1263,7 @@ mod tests {
             &project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &names(&["lyracore"]),
             true,
             None,
@@ -1255,6 +1289,7 @@ mod tests {
             &project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &names(&["lyracore"]),
             true,
             None
@@ -1292,6 +1327,7 @@ mod tests {
             &project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &[],
             true,
             None,
@@ -1327,6 +1363,7 @@ mod tests {
             &project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &[],
             true,
             None,
@@ -1357,6 +1394,7 @@ mod tests {
             &project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &[],
             true,
             None,
@@ -1392,6 +1430,7 @@ mod tests {
             &project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &[],
             true,
             None,
@@ -1417,6 +1456,7 @@ mod tests {
             &project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &names(&["realm-core"]),
             true,
             None,
@@ -1441,6 +1481,7 @@ mod tests {
             &healthy(&tmp),
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &wanted,
             true,
             None,
@@ -1473,6 +1514,7 @@ mod tests {
             &healthy(&tmp),
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &wanted,
             true,
             None,
@@ -1505,6 +1547,7 @@ mod tests {
             &project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &names(&["lyracore"]),
             false,
             None,
@@ -1547,6 +1590,7 @@ mod tests {
             &project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &names(&["lyracore"]),
             false,
             None,
@@ -1575,6 +1619,7 @@ mod tests {
             &healthy(&tmp),
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &names(&["lyracore", "lyracore-2"]),
             true,
             None,
@@ -1601,6 +1646,7 @@ mod tests {
             &healthy(&tmp),
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &names(&["lyracore", "lyracore-2"]),
             true,
             None,
@@ -1619,6 +1665,7 @@ mod tests {
             &healthy(&tmp),
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &names(&["lyracore"]),
             false,
             None,
@@ -1647,6 +1694,7 @@ mod tests {
             &project,
             &stack.runner(),
             &stack.inspector(),
+            &FakeHttp::new(),
             &names(&["lyracore"]),
             true,
             None,

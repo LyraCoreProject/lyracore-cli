@@ -427,6 +427,16 @@ fn materialize_generated_bindings(cmd: &CommandSpec, extra: &HashMap<String, Str
     );
 }
 
+/// `cargo` leaves a library where a publish picks it up.
+fn materialize_rules(cmd: &CommandSpec) -> Result<()> {
+    use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
+    let target = cmd.cwd_value().unwrap().join("target/release");
+    std::fs::create_dir_all(&target)?;
+    let library = target.join(format!("{DLL_PREFIX}lyracore_module{DLL_SUFFIX}"));
+    std::fs::write(library, "rules")?;
+    Ok(())
+}
+
 /// Materialize a cloned or fetched working copy. The `.git` is part of it: stripping
 /// that directory is the step that turns a clone into an installable Package tree, and a fake that
 /// never created one could not prove it happens.
@@ -459,7 +469,7 @@ impl ProcessRunner for FakeProcessRunner {
     fn run_and_wait(&self, cmd: &CommandSpec) -> Result<String> {
         let render = cmd.render();
         self.record(Call::Wait(cmd.clone()), &render)?;
-        if render.contains("spacetime generate") {
+        if render.contains("spacetime generate --lang rust") {
             materialize_generated_bindings(cmd, &self.0.lock().unwrap().generated_bindings);
         }
         let git_destination = if render.starts_with("git clone") {
@@ -485,7 +495,12 @@ impl ProcessRunner for FakeProcessRunner {
                 })
                 .map(|(_, stdout)| stdout.clone())
         };
-        Ok(canned.unwrap_or_else(|| canned_stdout(&render)))
+        Ok(canned.unwrap_or_else(|| match cmd.cwd_value() {
+            Some(root) if render.starts_with("cargo metadata") => {
+                serde_json::json!({ "target_directory": root.join("target") }).to_string()
+            }
+            _ => canned_stdout(&render),
+        }))
     }
 
     fn run_capturing_stderr(&self, cmd: &CommandSpec) -> Result<String> {
@@ -495,7 +510,12 @@ impl ProcessRunner for FakeProcessRunner {
     }
 
     fn run_streaming(&self, cmd: &CommandSpec) -> Result<()> {
-        self.record(Call::Stream(cmd.clone()), &cmd.render())
+        let render = cmd.render();
+        self.record(Call::Stream(cmd.clone()), &render)?;
+        if render.starts_with("cargo build --locked --release --lib") {
+            materialize_rules(cmd)?;
+        }
+        Ok(())
     }
 
     fn run_with_secret_stdin(&self, cmd: &CommandSpec, secret: &[u8]) -> Result<String> {

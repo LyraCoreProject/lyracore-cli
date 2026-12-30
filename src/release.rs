@@ -209,8 +209,9 @@ impl Release {
         self.tools_dir().join("lyracore-delta-check")
     }
 
-    pub fn module_wasm(&self) -> PathBuf {
-        self.dir.join("share/module.wasm")
+    /// The Module as a native library.
+    pub fn rules(&self) -> PathBuf {
+        self.dir.join("share").join(crate::rules::file_name())
     }
 
     pub fn importer_scripts_dir(&self) -> PathBuf {
@@ -319,7 +320,14 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn release(dir: &Path, manifest: &Manifest) -> Release {
-        std::fs::create_dir_all(dir.join(Release::TOOLS_DIR)).unwrap();
+        for folder in [Release::TOOLS_DIR, "share"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        std::fs::write(
+            dir.join("share").join(crate::rules::file_name()),
+            &manifest.version,
+        )
+        .unwrap();
         std::fs::write(
             dir.join(Release::MANIFEST),
             serde_json::to_string_pretty(manifest).unwrap(),

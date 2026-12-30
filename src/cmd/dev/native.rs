@@ -458,6 +458,8 @@ impl DevManager {
             if cfg!(unix) || self.project.release().is_some() {
                 crate::project::create_private_dir(&data_dir)?;
             }
+            let rules = self.project.rules_dir();
+            crate::project::create_private_dir(&rules)?;
             let mut command = CommandSpec::new(host_bin.to_string_lossy())
                 .own_process_group()
                 .arg("start")
@@ -468,6 +470,7 @@ impl DevManager {
                 .arg("--jwt-key-dir")
                 .arg(jwt_keys.to_string_lossy())
                 .arg("--non-interactive")
+                .env("LYRACORE_RULES_DIR", rules.to_string_lossy())
                 .env("LYRACORE_NATIVE_DATABASE", ProjectLayout::DATABASE)
                 .env(
                     "LYRACORE_NATIVE_WORLD_ADDR",
@@ -484,15 +487,10 @@ impl DevManager {
                     self.project.token_file().to_string_lossy(),
                 )
                 .cwd(&self.project.root);
-            if mode == NativeMode::HotReload {
-                let rules = super::watch::rules_dir(&self.project);
-                crate::project::create_private_dir(&rules)?;
-                command = command
-                    .env("LYRACORE_NATIVE_DEV", "1")
-                    .env("LYRACORE_RULES_DIR", rules.to_string_lossy());
-            } else {
-                command = command.env_remove("LYRACORE_NATIVE_DEV");
-            }
+            command = match mode {
+                NativeMode::HotReload => command.env("LYRACORE_NATIVE_DEV", "1"),
+                NativeMode::Normal => command.env_remove("LYRACORE_NATIVE_DEV"),
+            };
             let log = self.project.log_file(Component::Spacetime);
             if self.project.release().is_some() {
                 prepare_release_host_logs(&data_dir, &log)?;
@@ -540,7 +538,7 @@ impl DevManager {
         if mode == NativeMode::HotReload {
             return Ok(Some(credential));
         }
-        self.publish(runner)?;
+        self.publish(runner, http)?;
         self.initialize_native(runner, inspector, http, &credential)?;
         Ok(None)
     }
@@ -1131,10 +1129,11 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mut dev = DevManager::new(project(&tmp)).unwrap();
         let stack = FakeStack::new();
+        let http = FakeHttp::new();
         dev.up(
             &stack.runner(),
             &stack.inspector(),
-            &FakeHttp::new(),
+            &http,
             ClientBind::Loopback,
             Topology::Sharded,
         )
@@ -1152,6 +1151,10 @@ mod tests {
         assert_eq!(spawned[0].env_value("LYRACORE_NATIVE_DEV"), None);
         assert_eq!(spawned[0].env_value(RELEASE_LOG_DIR), None);
         assert!(spawned[0].removes_env("LYRACORE_NATIVE_DEV"));
+        assert_eq!(
+            spawned[0].env_value("LYRACORE_RULES_DIR"),
+            Some(&*dev.project.rules_dir().to_string_lossy())
+        );
         assert_eq!(
             spawned[0].env_value("LYRACORE_NATIVE_DATABASE"),
             Some("lyracore")
@@ -1172,13 +1175,10 @@ mod tests {
             .rendered()
             .iter()
             .any(|cmd| cmd.contains("lyracore-gateway")));
-        let published: Vec<_> = stack
-            .rendered()
-            .into_iter()
-            .filter(|cmd| cmd.contains(" publish "))
-            .collect();
-        assert_eq!(published.len(), 1);
-        assert!(!published[0].contains("kalimdor") && !published[0].contains("realm"));
+        assert_eq!(
+            http.published(),
+            ["http://127.0.0.1:3000/v1/database/lyracore?host_type=Native"]
+        );
         assert!(dev.state.gateway.is_none());
         assert!(dev.state.native_runtime);
         assert_eq!(dev.state.topology(), Topology::Single);
@@ -1220,25 +1220,13 @@ mod tests {
         let requests = http.requests();
         assert!(requests
             .iter()
-            .filter(|request| request.url.contains("/call/"))
+            .filter(|request| request.url.contains("/v1/database/lyracore"))
             .all(|request| request.bearer.as_deref() == Some(MINTED_TOKEN)));
-        let calls = stack.calls();
-        let publish = calls
-            .iter()
-            .find_map(|call| match call {
-                Call::Stream(spec) if spec.args().iter().any(|arg| arg == "publish") => Some(spec),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(publish.args()[0], "--config-path");
+        assert_eq!(http.published().len(), 1);
         assert_eq!(
-            std::fs::read_to_string(&publish.args()[1]).unwrap(),
+            std::fs::read_to_string(dev.project.native_cli_config()).unwrap(),
             format!("spacetimedb_token = \"{MINTED_TOKEN}\"\n")
         );
-        assert!(publish
-            .args()
-            .iter()
-            .any(|arg| arg == "http://127.0.0.1:3000"));
         assert!(stack
             .rendered()
             .iter()
@@ -1286,10 +1274,7 @@ mod tests {
             .requests()
             .iter()
             .all(|r| r.url.starts_with("http://127.0.0.1:13001/")));
-        assert!(stack
-            .rendered()
-            .iter()
-            .any(|c| c.contains("publish -s http://127.0.0.1:13001")));
+        assert_eq!(http.published().len(), 1);
         let rendered = stack.rendered();
         for absent in ["python3", "cargo", "prepare-host", "generate", "login show"] {
             assert!(
@@ -1297,17 +1282,6 @@ mod tests {
                 "a Release ran `{absent}`: {rendered:?}"
             );
         }
-        let publish = rendered
-            .iter()
-            .find(|call| call.contains(" publish "))
-            .unwrap();
-        assert!(
-            publish.contains(&format!(
-                "--bin-path {} --yes lyracore",
-                release.module_wasm().display()
-            )),
-            "{publish}"
-        );
         assert_eq!(http.mints().len(), 1);
         assert!(http
             .requests()
@@ -1459,12 +1433,12 @@ mod tests {
     fn failed_release_start_stops_the_host_it_launched() {
         let tmp = TempDir::new().unwrap();
         let mut dev = DevManager::new(release_project(&tmp)).unwrap();
-        let stack = FakeStack::new().fail_on(" publish ", "publish failed");
+        let stack = FakeStack::new();
         let error = dev
             .up(
                 &stack.runner(),
                 &stack.inspector(),
-                &FakeHttp::new(),
+                &FakeHttp::refusing("?host_type=Native", "publish failed"),
                 ClientBind::Loopback,
                 Topology::Single,
             )
@@ -1472,8 +1446,6 @@ mod tests {
             .to_string();
 
         assert!(error.contains("publish failed"), "{error}");
-        let log = dev.project.logs_dir.join("publish.log");
-        assert!(error.contains(log.to_str().unwrap()), "{error}");
         assert_eq!(stack.terminated().len(), 1);
         assert!(RuntimeState::load(&dev.project.state_file())
             .unwrap()
@@ -1496,13 +1468,12 @@ mod tests {
         dev.state.native_runtime = true;
         let stack = FakeStack::new()
             .with_process(host.pid, &host.identity)
-            .with_port(ProjectLayout::STDB_PORT)
-            .fail_on(" publish ", "publish failed");
+            .with_port(ProjectLayout::STDB_PORT);
         let error = dev
             .up(
                 &stack.runner(),
                 &stack.inspector(),
-                &FakeHttp::new(),
+                &FakeHttp::refusing("?host_type=Native", "publish failed"),
                 ClientBind::Loopback,
                 Topology::Single,
             )
@@ -1588,12 +1559,12 @@ mod tests {
         let project = project(&tmp);
         let state_file = project.state_file();
         let mut dev = DevManager::new(project).unwrap();
-        let stack = FakeStack::new().fail_on(" publish ", "publish failed");
+        let stack = FakeStack::new();
         assert!(dev
             .up(
                 &stack.runner(),
                 &stack.inspector(),
-                &FakeHttp::new(),
+                &FakeHttp::refusing("?host_type=Native", "publish failed"),
                 ClientBind::Loopback,
                 Topology::Single
             )
@@ -1876,10 +1847,7 @@ mod tests {
         }
 
         fn published(&self) -> bool {
-            self.stack
-                .rendered()
-                .iter()
-                .any(|call| call.contains(" publish "))
+            !self.http.published().is_empty()
         }
     }
 

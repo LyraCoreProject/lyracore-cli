@@ -6,51 +6,6 @@ use sha2::{Digest, Sha256};
 /// How long the watcher keeps asking a Host that gives no answer.
 const PATIENCE: Duration = Duration::from_secs(180);
 
-pub(super) fn stage(
-    project: &ProjectLayout,
-    path: &Path,
-    platform: &str,
-    build: &serde_json::Value,
-) -> Result<String> {
-    let root = rules_dir(project);
-    crate::project::create_private_dir(&root)?;
-    #[cfg(unix)]
-    crate::project::restrict_state_dir(&root)?;
-    let dir = tempfile::Builder::new()
-        .prefix(".stage-")
-        .tempdir_in(&root)?;
-    #[cfg(unix)]
-    crate::project::restrict_state_dir(dir.path())?;
-    fs::write(
-        dir.path().join("build.json"),
-        serde_json::to_vec_pretty(build)?,
-    )?;
-    let target = dir
-        .path()
-        .join("rules")
-        .with_extension(std::env::consts::DLL_EXTENSION);
-    // A filesystem that can share blocks between files does so here.
-    fs::copy(path, &target)?;
-    let library = File::open(&target)?;
-    let mut hash = Sha256::new();
-    std::io::copy(
-        &mut std::io::BufReader::with_capacity(1 << 20, &library),
-        &mut hash,
-    )?;
-    let mut permissions = library.metadata()?.permissions();
-    permissions.set_readonly(true);
-    library.set_permissions(permissions)?;
-    let digest = format!("{:x}", hash.finalize());
-    let receipt = json!({"sha256": digest, "abi": 1, "version": "dev", "platform": platform});
-    fs::write(dir.path().join("receipt.json"), receipt.to_string())?;
-    let destination = root.join(&digest);
-    if !destination.exists() {
-        library.sync_all()?;
-        fs::rename(dir.path(), &destination)?;
-    }
-    Ok(digest)
-}
-
 #[derive(Deserialize, PartialEq, Debug)]
 pub(super) struct Host {
     protocol: u32,

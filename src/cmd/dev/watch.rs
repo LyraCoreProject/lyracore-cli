@@ -5,6 +5,7 @@ mod patch;
 mod source;
 use super::*;
 use crate::cmd::doctor::parse_version;
+use crate::rules;
 use install::{Client, Host};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
@@ -191,10 +192,6 @@ pub(super) fn target_dir(project: &ProjectLayout) -> PathBuf {
     project.state_dir.join("dev-reload-target")
 }
 
-pub(super) fn rules_dir(project: &ProjectLayout) -> PathBuf {
-    project.state_dir.join("dev-native-rules")
-}
-
 fn library(project: &ProjectLayout) -> PathBuf {
     target_dir(project).join("dev-reload").join(format!(
         "{}lyracore_module.{}",
@@ -317,7 +314,7 @@ impl Reload {
                     patch::Edit::Replace(path) => {
                         metadata["base"] = host.program.as_str().into();
                         let artifact = step("writing the patch to disk", || {
-                            install::stage(project, &path, &self.platform, &metadata)
+                            rules::stage(project, &path, "dev", Some(&metadata))
                         })?;
                         return Ok(Candidate {
                             kind: "replace",
@@ -355,7 +352,7 @@ impl Reload {
         result
             .map_err(|error| Error::Process(format!("Build failed. No rules changed.\n{error}")))?;
         let artifact = step("writing the rules to disk", || {
-            install::stage(project, &library(project), &self.platform, &metadata)
+            rules::stage(project, &library(project), "dev", Some(&metadata))
         })?;
         if let Some(base) = &mut base {
             base.rules = Some(step("reading the names in the rules", || {
@@ -863,7 +860,8 @@ mod tests {
         serde_json::json!({
             "packages": [{"id": "module", "name": ProjectLayout::MODULE_PACKAGE,
                 "manifest_path": project.module_manifest(), "source": null}],
-            "resolve": {"nodes": [{"id": "module", "deps": []}]}
+            "resolve": {"nodes": [{"id": "module", "deps": []}]},
+            "target_directory": project.root.join("target")
         })
     }
 
