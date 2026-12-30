@@ -1360,7 +1360,8 @@ or make the change additive. Watch never clears your database.
 ### Patched functions
 
 The watcher builds the whole Module once. On a body edit it compiles the changed functions
-against that exact build. It can patch reducers, methods, private functions, table reads and
+against that exact build. This works on Linux x86-64 and on macOS with Apple Silicon. Elsewhere every
+edit builds whole. It can patch reducers, methods, private functions, table reads and
 writes, and functions that call other Module code. The development copy checks a redirect
 at the start of each eligible function. A replacement takes its original Rust arguments and
 returns its original result. The Host switches the full set of redirects between calls.
