@@ -96,7 +96,7 @@ pub fn disable(project: &ProjectLayout, realm: &Realm, name: &str, yes: bool) ->
         )));
     }
 
-    let review = TrustReview::scan(&project.root, &package.dir)?;
+    let review = TrustReview::scan(&project.datascripts_dir(), &package.dir)?;
     let compiled = project.release().map_or_else(
         || package.dir.join("src/mod.rs").is_file(),
         |release| release.compiles_in(name.as_str()),
@@ -228,7 +228,7 @@ pub fn remove(project: &ProjectLayout, prompt: &dyn Prompt, name: &str, yes: boo
     print!("{}", super::provenance_report(package.stamp.as_ref()));
     println!(
         "  content   {}",
-        TrustReview::scan(&project.root, &package.dir)?.kinds_summary()
+        TrustReview::scan(&project.datascripts_dir(), &package.dir)?.kinds_summary()
     );
     println!();
     print!("{}", recovery_note(&package.name, package.stamp.as_ref()));
@@ -716,8 +716,11 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         installed(&tmp, &project, "greeter");
-        let review =
-            TrustReview::scan(&project.root, &project.packages_dir().join("greeter")).unwrap();
+        let review = TrustReview::scan(
+            &project.datascripts_dir(),
+            &project.packages_dir().join("greeter"),
+        )
+        .unwrap();
         assert_eq!(review.tables, ["pkg_greeter_log"], "fixture check");
 
         let warning = table_warning(&PackageName::parse("greeter").unwrap(), &review.tables);

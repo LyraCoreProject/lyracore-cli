@@ -409,6 +409,7 @@ impl DevManager {
             self.warn_lan();
             return Ok(None);
         }
+        crate::token::require_kept(&self.project)?;
         self.bind = bind;
         self.topology = Topology::Single;
         self.state.client_host = self.bind.host();
@@ -1202,6 +1203,39 @@ mod tests {
             )
             .is_err());
         assert!(stack.calls().is_empty());
+    }
+
+    #[test]
+    fn a_start_without_the_token_file_keeps_the_saved_operator() {
+        let saved = "the-token-that-owns-this-realm";
+        let tmp = TempDir::new().unwrap();
+        let mut dev = DevManager::new(project(&tmp)).unwrap();
+        let stack = FakeStack::new();
+        fs::create_dir_all(&dev.project.state_dir).unwrap();
+        fs::write(dev.project.token_file(), saved).unwrap();
+        guarded_up(&mut dev, &stack, &FakeHttp::new()).unwrap();
+        dev.down(&stack.runner(), &stack.inspector(), false)
+            .unwrap();
+        fs::remove_file(dev.project.token_file()).unwrap();
+        fs::create_dir_all(dev.project.state_dir.join("native-data/replicas/1")).unwrap();
+        let calls = stack.calls().len();
+
+        let mut again = DevManager::new(dev.project).unwrap();
+        let http = FakeHttp::new();
+        let error = guarded_up(&mut again, &stack, &http)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("no Operator token"), "{error}");
+        assert_eq!(stack.calls().len(), calls);
+        assert!(http.requests().is_empty());
+        // The command in the message writes the same token again.
+        let (_, command) = error.rsplit_once("again:\n").unwrap();
+        let mut shell = std::process::Command::new("sh");
+        assert!(shell.args(["-c", command]).status().unwrap().success());
+        let kept = crate::token::native_owner(&again.project).unwrap();
+        assert_eq!(kept.token(), saved);
+        guarded_up(&mut again, &stack, &http).unwrap();
     }
 
     #[test]

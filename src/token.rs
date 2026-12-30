@@ -201,13 +201,74 @@ pub(crate) fn retain_native_owner(
     })
 }
 
+fn publisher_holds_token(project: &crate::project::ProjectLayout) -> bool {
+    std::fs::read_to_string(project.native_cli_config())
+        .is_ok_and(|text| text.contains("spacetimedb_token"))
+}
+
+/// Whether that configuration, which is TOML, has a token that a shell command can read. Every token of
+/// a Host is one. An empty value or a string with an escape is not.
+fn publisher_token_is_readable(project: &crate::project::ProjectLayout) -> bool {
+    let config = std::fs::read_to_string(project.native_cli_config()).unwrap_or_default();
+    let token = config.lines().find_map(|line| {
+        let value = line.trim_start().strip_prefix("spacetimedb_token")?;
+        let value = value.trim_start().strip_prefix('=')?.trim_start();
+        let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        value[1..].split_once(quote).map(|(token, _)| token)
+    });
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+    token.is_some_and(|token| token.len() >= MIN_TOKEN_LEN && token.chars().all(plain))
+}
+
+/// Refuses what would start a Realm that has a database, but no token file. The Host would make a new
+/// Operator, who does not own the Realm. The other copies of the token only decide what this advises.
+pub(crate) fn require_kept(project: &crate::project::ProjectLayout) -> Result<()> {
+    use crate::cmd::packages::shell_quote;
+    let file = project.token_file();
+    if read_store(&file).is_some() || !project.has_database()? {
+        return Ok(());
+    }
+    let (token, config) = (shell_quote(&file), project.native_cli_config());
+    let backup = ["update", "previous"]
+        .map(|copy| {
+            let copy = project.state_dir.join("backups").join(copy);
+            copy.join("native-owner-token")
+        })
+        .into_iter()
+        .find(|copy| read_store(copy).is_some());
+    let advice = if publisher_token_is_readable(project) {
+        // It writes nothing if it finds no token.
+        format!(
+            "write the file again:\n      (umask 077; token=$(sed -n \"s/^[[:space:]]*spacetimedb_token\
+             [[:space:]]*=[[:space:]]*[\\\"']\\([[:alnum:]_.-]*\\)[\\\"'].*/\\1/p\" {}); \
+             [ -n \"$token\" ] && echo \"$token\" > {token})",
+            shell_quote(&config)
+        )
+    } else if let Some(backup) = backup {
+        format!(
+            "take the file from the backup again:\n      cp -p {} {token}",
+            shell_quote(&backup)
+        )
+    } else {
+        format!(
+            "restore the file from a copy of your own. If {} exists, it can hold the token too.",
+            config.display()
+        )
+    };
+    Err(Error::Usage(format!(
+        "{} holds no Operator token, and this Realm has a database. A start now would make a new Operator, \
+         who does not own the Realm. Before you start it, {advice}",
+        file.display(),
+    )))
+}
+
 /// Refuses when the configuration that `spacetime` gets holds no token. `spacetime` would then write a
 /// file without one and report only that something is forbidden.
 pub(crate) fn require_publisher(project: &crate::project::ProjectLayout) -> Result<()> {
-    let config = project.native_cli_config();
-    if std::fs::read_to_string(&config).is_ok_and(|text| text.contains("spacetimedb_token")) {
+    if publisher_holds_token(project) {
         return Ok(());
     }
+    let config = project.native_cli_config();
     // A start without the token makes a new Operator, who does not own an existing Realm.
     let remedy = if read_store(&project.token_file()).is_some() {
         format!(
@@ -314,6 +375,48 @@ mod tests {
     /// A machine with no SpacetimeDB login at all — the fresh-host case #297 is about.
     fn logged_out() -> FakeStack {
         FakeStack::new().fail_on("login show", "You are not logged in")
+    }
+
+    #[test]
+    fn the_command_for_a_lost_token_file_writes_the_token_or_nothing() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        let project = crate::project::ProjectLayout::from_root(tmp.path()).unwrap();
+        std::fs::create_dir_all(&project.state_dir).unwrap();
+        // Without a database, the first start makes the token.
+        std::fs::write(project.native_cli_config(), "spacetimedb_token = \"\"").unwrap();
+        require_kept(&project).unwrap();
+        std::fs::create_dir_all(project.state_dir.join("native-data/replicas/1")).unwrap();
+        let refusal = || require_kept(&project).unwrap_err().to_string();
+        let run = |message: &str| {
+            let (_, command) = message.rsplit_once("again:\n").unwrap();
+            let mut shell = std::process::Command::new("sh");
+            shell.args(["-c", command]).status().unwrap().success()
+        };
+
+        for config in [
+            format!("spacetimedb_token = \"{FAKE_TOKEN}\"\n"),
+            format!("spacetimedb_token=\"{FAKE_TOKEN}\""),
+            format!("# mine\n\tspacetimedb_token\t= '{FAKE_TOKEN}' # \"kept\"\n"),
+        ] {
+            std::fs::write(project.native_cli_config(), &config).unwrap();
+            assert!(run(&refusal()), "{config}");
+            let written = std::fs::read_to_string(project.token_file()).unwrap();
+            assert_eq!(written, format!("{FAKE_TOKEN}\n"), "{config}");
+            std::fs::remove_file(project.token_file()).unwrap();
+        }
+
+        let message = refusal();
+        for config in [
+            "spacetimedb_token = \"\"",
+            "spacetimedb_token = \"\"\"\na-token-on-its-own-line\"\"\"",
+        ] {
+            std::fs::write(project.native_cli_config(), config).unwrap();
+            assert!(!refusal().contains("again"), "{config}");
+            // The file changed after the message.
+            assert!(!run(&message), "{config}");
+            assert!(!project.token_file().exists(), "{config}");
+        }
     }
 
     #[test]
