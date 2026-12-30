@@ -206,18 +206,28 @@ fn publisher_holds_token(project: &crate::project::ProjectLayout) -> bool {
         .is_ok_and(|text| text.contains("spacetimedb_token"))
 }
 
-/// Whether that configuration, which is TOML, has a token that a shell command can read. Every token of
-/// a Host is one. An empty value or a string with an escape is not.
-fn publisher_token_is_readable(project: &crate::project::ProjectLayout) -> bool {
-    let config = std::fs::read_to_string(project.native_cli_config()).unwrap_or_default();
-    let token = config.lines().find_map(|line| {
-        let value = line.trim_start().strip_prefix("spacetimedb_token")?;
-        let value = value.trim_start().strip_prefix('=')?.trim_start();
-        let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
-        value[1..].split_once(quote).map(|(token, _)| token)
-    });
+/// The token in that configuration, which is TOML, if a shell command can read it too. Every token of a
+/// Host is that plain. An empty value or a string with an escape is not, and a key that comes twice is
+/// no TOML.
+fn token_in(config: &str) -> Option<&str> {
+    // A line of a longer string can look like the key.
+    if config.contains("\"\"\"") || config.contains("'''") {
+        return None;
+    }
+    let mut keys = config
+        .lines()
+        .map(str::trim_start)
+        .take_while(|line| !line.starts_with('['))
+        .filter(|line| !line.starts_with('#') && line.contains("spacetimedb_token"));
+    let (Some(line), None) = (keys.next(), keys.next()) else {
+        return None;
+    };
+    let value = line.strip_prefix("spacetimedb_token")?.trim_start();
+    let value = value.strip_prefix('=')?.trim_start();
+    let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let (token, _) = value[1..].split_once(quote)?;
     let plain = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
-    token.is_some_and(|token| token.len() >= MIN_TOKEN_LEN && token.chars().all(plain))
+    (token.len() >= MIN_TOKEN_LEN && token.chars().all(plain)).then_some(token)
 }
 
 /// Refuses what would start a Realm that has a database, but no token file. The Host would make a new
@@ -229,25 +239,37 @@ pub(crate) fn require_kept(project: &crate::project::ProjectLayout) -> Result<()
         return Ok(());
     }
     let (token, config) = (shell_quote(&file), project.native_cli_config());
-    let backup = ["update", "previous"]
-        .map(|copy| {
-            let copy = project.state_dir.join("backups").join(copy);
-            copy.join("native-owner-token")
-        })
-        .into_iter()
-        .find(|copy| read_store(copy).is_some());
-    let advice = if publisher_token_is_readable(project) {
-        // It writes nothing if it finds no token.
+    let mut copies = Vec::new();
+    if let Some(token) = token_in(&std::fs::read_to_string(&config).unwrap_or_default()) {
+        copies.push((config.clone(), token.to_owned()));
+    }
+    for copy in ["backups/update", "backups/previous"] {
+        let copy = project.state_dir.join(copy).join("native-owner-token");
+        if let Some(token) = read_store(&copy) {
+            copies.push((copy, token));
+        }
+    }
+    let advice = if copies.iter().any(|(_, token)| *token != copies[0].1) {
+        let names = copies.iter().map(|(copy, _)| copy.display().to_string());
         format!(
-            "write the file again:\n      (umask 077; token=$(sed -n \"s/^[[:space:]]*spacetimedb_token\
-             [[:space:]]*=[[:space:]]*[\\\"']\\([[:alnum:]_.-]*\\)[\\\"'].*/\\1/p\" {}); \
-             [ -n \"$token\" ] && echo \"$token\" > {token})",
+            "find the token of this Realm. These copies hold different ones:\n      {}\nA start or an update \
+             replaces them, so first copy all of them to another folder. Then put the token of one into {}. \
+             If the start fails at its publish, that token was the wrong one.",
+            names.collect::<Vec<_>>().join("\n      "),
+            file.display()
+        )
+    } else if copies.first().is_some_and(|(copy, _)| *copy == config) {
+        // It writes nothing unless it finds exactly one token.
+        format!(
+            "write the file again:\n      (umask 077; set -- $(sed -n \"/^[[:space:]]*\\[/q; \
+             s/^[[:space:]]*spacetimedb_token[[:space:]]*=[[:space:]]*[\\\"']\\([[:alnum:]_.-]*\\)[\\\"'].*/\\1/p\" {}); \
+             [ $# = 1 ] && echo \"$1\" > {token})",
             shell_quote(&config)
         )
-    } else if let Some(backup) = backup {
+    } else if let Some((backup, _)) = copies.first() {
         format!(
             "take the file from the backup again:\n      cp -p {} {token}",
-            shell_quote(&backup)
+            shell_quote(backup)
         )
     } else {
         format!(
@@ -398,6 +420,7 @@ mod tests {
             format!("spacetimedb_token = \"{FAKE_TOKEN}\"\n"),
             format!("spacetimedb_token=\"{FAKE_TOKEN}\""),
             format!("# mine\n\tspacetimedb_token\t= '{FAKE_TOKEN}' # \"kept\"\n"),
+            format!("spacetimedb_token = '{FAKE_TOKEN}'\n [mine]\nspacetimedb_token = 'another'\n"),
         ] {
             std::fs::write(project.native_cli_config(), &config).unwrap();
             assert!(run(&refusal()), "{config}");
@@ -410,6 +433,7 @@ mod tests {
         for config in [
             "spacetimedb_token = \"\"",
             "spacetimedb_token = \"\"\"\na-token-on-its-own-line\"\"\"",
+            "spacetimedb_token = 'the-first-of-two-tokens'\nspacetimedb_token = 'the-second-of-two'",
         ] {
             std::fs::write(project.native_cli_config(), config).unwrap();
             assert!(!refusal().contains("again"), "{config}");
@@ -417,6 +441,60 @@ mod tests {
             assert!(!run(&message), "{config}");
             assert!(!project.token_file().exists(), "{config}");
         }
+        let config = "note = '''\nspacetimedb_token = \"a-token-in-a-longer-string\"\n'''";
+        std::fs::write(project.native_cli_config(), config).unwrap();
+        assert!(!refusal().contains("again"));
+    }
+
+    #[test]
+    fn copies_with_different_tokens_are_named_and_none_is_recommended() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        let project = crate::project::ProjectLayout::from_root(tmp.path()).unwrap();
+        let backups = project.state_dir.join("backups");
+        for folder in [
+            "native-data/replicas/1",
+            "backups/update",
+            "backups/previous",
+        ] {
+            std::fs::create_dir_all(project.state_dir.join(folder)).unwrap();
+        }
+        let config = project.native_cli_config();
+        let [update, previous] =
+            ["update", "previous"].map(|copy| backups.join(copy).join("native-owner-token"));
+        let other = "the-token-of-another-realm";
+        for (kept, first, second) in [
+            (Some(other), FAKE_TOKEN, FAKE_TOKEN),
+            (Some(FAKE_TOKEN), FAKE_TOKEN, other),
+            (None, FAKE_TOKEN, other),
+        ] {
+            let kept = kept.map_or(String::new(), |kept| {
+                format!("spacetimedb_token = '{kept}'")
+            });
+            std::fs::write(&config, &kept).unwrap();
+            std::fs::write(&update, first).unwrap();
+            std::fs::write(&previous, second).unwrap();
+
+            let message = require_kept(&project).unwrap_err().to_string();
+
+            assert!(!message.contains("again:"), "{message}");
+            assert!(
+                !message.contains(FAKE_TOKEN) && !message.contains(other),
+                "{message}"
+            );
+            for (copy, has_token) in [
+                (&config, !kept.is_empty()),
+                (&update, true),
+                (&previous, true),
+            ] {
+                let copy = copy.display().to_string();
+                assert_eq!(message.contains(&copy), has_token, "{message}");
+            }
+        }
+        // Copies that agree still give the command.
+        std::fs::write(&previous, FAKE_TOKEN).unwrap();
+        let message = require_kept(&project).unwrap_err().to_string();
+        assert!(message.contains("again:"), "{message}");
     }
 
     #[test]
