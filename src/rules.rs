@@ -241,6 +241,8 @@ pub(crate) fn take_over_dev_rules(project: &ProjectLayout) -> Result<()> {
     if !old.is_dir() {
         return Ok(());
     }
+    // One of the two can be a link to the other.
+    let same = fs::canonicalize(&old)? == fs::canonicalize(&rules)?;
     let mut refused = Vec::new();
     for entry in fs::read_dir(&old)? {
         let entry = entry?;
@@ -251,20 +253,25 @@ pub(crate) fn take_over_dev_rules(project: &ProjectLayout) -> Result<()> {
             refused.push(entry.path().display().to_string());
             continue;
         }
+        if same {
+            continue;
+        }
         // The Host used the old folder until now, so a database holds the receipt from there.
         if place.exists() {
             fs::remove_dir_all(&place)?;
         }
         fs::rename(entry.path(), place)?;
     }
-    if refused.is_empty() {
-        fs::remove_dir(old)?;
-    } else {
+    if !refused.is_empty() {
         eprintln!(
             "The Host cannot use these rules of an older `dev watch`, so they stay where they are:\n  {}\n\
              If the Realm starts, it does not need them, and you can delete them.",
             refused.join("\n  ")
         );
+    } else if old.is_symlink() {
+        fs::remove_file(old)?;
+    } else if !same {
+        fs::remove_dir(old)?;
     }
     Ok(())
 }
@@ -459,6 +466,34 @@ mod tests {
             image,
         ] {
             assert_eq!(fs::metadata(path).unwrap().mode() & 0o077, 0);
+        }
+    }
+
+    #[test]
+    fn a_link_in_place_of_the_older_rules_loses_nothing() {
+        // Where the link leads, and whether other users could read the rules.
+        for (separate, mode) in [(false, 0o700), (false, 0o755), (true, 0o700)] {
+            let tmp = TempDir::new().unwrap();
+            let project = checkout(&tmp);
+            let library = tmp.path().join("library");
+            fs::write(&library, "rules").unwrap();
+            let digest = stage(&project, &library, "development", None).unwrap();
+            let (rules, other) = (project.rules_dir(), tmp.path().join("other"));
+            let old = project.state_dir.join("dev-native-rules");
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+            fs::set_permissions(rules.join(&digest), mode).unwrap();
+            if separate {
+                fs::rename(&rules, &other).unwrap();
+                std::os::unix::fs::symlink(&other, &old).unwrap();
+            } else {
+                std::os::unix::fs::symlink(&rules, &old).unwrap();
+            }
+
+            for start in ["first", "second"] {
+                take_over_dev_rules(&project).unwrap_or_else(|error| panic!("{start}: {error}"));
+                assert!(is_placed(&rules.join(&digest), &digest), "{start}");
+                assert!(!old.is_symlink(), "{start}");
+            }
         }
     }
 
