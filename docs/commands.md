@@ -640,12 +640,14 @@ Name collisions fail before anything moves, on the Rust identifier rather than t
 disabled `foo_bar` cannot be enabled next to an enabled `foo-bar`, because both fold onto
 `pkg_foo_bar`.
 
-**`disable` runs Package Teardown for compiled Packages before it moves them.** Disabling takes the Package's tables
-out of the schema, so the next publish removes them. SpacetimeDB refuses to remove a table that
-still holds rows, and `lyracore publish` never passes the destructive wipe flag, so that publish
-stops. Teardown prevents this. When the recorded dev stack is up, `disable` calls
-`teardown_package` on every Shard of the recorded topology, then once more on each Shard. On each
-Shard, teardown does these steps:
+**In a Source Checkout, `disable` refuses a Package with tables once the Realm has data.** The next build
+would have no such table, and the Native Host refuses rules that remove one, also an empty one. So
+every later publish would fail. `disable` empties and moves nothing then. If you never published the
+Package, move its folder to `.lyracore/packages-disabled/` yourself.
+
+**`disable` runs Package Teardown for the other compiled Packages before it moves them.** When the Realm
+runs, `disable` calls `teardown_package` on every Shard, then once more on each Shard. On each Shard,
+teardown does these steps:
 
 - It empties the Package's tables and deletes its Package Config.
 - It stops the Package's hooks and tick passes until a build without the Package runs.
@@ -654,17 +656,16 @@ Shard, teardown does these steps:
 
 `disable` asks before the teardown, and `--yes` answers in advance. If a Shard refuses, nothing
 moves. The usual Refusal is a Package Character that is crossing
-between Shards. Re-run `disable` when the crossing settles. When the stack is down, `disable` moves
-the folder without a teardown and reports the Package's tables. The next publish then stops if
-those tables hold rows; enable the Package, start the stack, and disable it again.
+between Shards. Re-run `disable` when the crossing settles. When the Realm does not run, `disable` moves
+the folder without a teardown.
 
 For a Package without compiled Rust, `disable` moves the folder without calling Package
 Teardown. Data, Package Config, and Runtime Scripts already applied to the Realm remain in place.
 
-The off path for a Package on a running Realm:
+The off path for a Package without tables on a running Realm:
 
 ```bash
-./lyracore packages disable playerbots   # asks, tears down every Shard, then moves the folder
+./lyracore packages disable greeter      # asks, tears down every Shard, then moves the folder
 ./lyracore packages apply                # publish without its Rust and remove its artifacts
 ./lyracore client sync                   # only when the Package ships client content
 ```
@@ -970,7 +971,11 @@ publishes this checkout's Module. It runs preflight and repairs schedules on eac
 before continuing. Legacy checkouts also run the Loot Roll upgrade check. Rust Packages cause a
 publish on every run, including disabled Packages whose code may still be deployed after an offline disable;
 artifact provenance does not track compiled Rust. Disable a Rust Package through
-`packages disable` before removing it so its tables and Characters receive Package Teardown.
+`packages disable` before removing it so its Characters receive Package Teardown.
+
+`apply` builds the Module once for all targets. Before the first write, it asks the Host whether each
+target takes it. If one refuses, nothing changes on any of them. `--check` asks the same questions, so
+with Rust in the Package Inventory it builds the Module too.
 
 Each Shard completes its publish and schedule repair, when needed, before applying artifacts.
 Only then does the command continue to the next Shard:
@@ -1223,8 +1228,9 @@ upgrade checks. To target a separate native node on the same machine, use:
 ```
 
 A native publish builds the rules as a library, copies it to `.lyracore/rules/<SHA-256>/`, asks the
-Host for the changes to the tables, and then sends the SHA-256. The Host refuses a change that would
-lose rows, and nothing is published. The node loads the library from its `LYRACORE_RULES_DIR`. `start`
+Host for the changes to the tables, and then sends the SHA-256. With several databases it asks for all of
+them first, so a refusal leaves every one on its old rules. The Host refuses a change that would lose
+rows. A folder in `.lyracore/rules/` that is whole is used again, and a damaged one is replaced. The node loads the library from its `LYRACORE_RULES_DIR`. `start`
 and `dev up` set it. For a separate node, set it to the absolute path of `.lyracore/rules`.
 
 `--server` requires a native checkout and its private publisher configuration. The URL must use

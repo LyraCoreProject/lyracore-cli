@@ -10,10 +10,12 @@
 //! untouched. A re-enabled Package still says where it came from and what it looked like when it
 //! was installed.
 //!
-//! `disable` runs Package Teardown first when the recorded dev stack is up: `teardown_package` on
-//! every Shard, then once more on each. A publish cannot remove a table that holds rows, and
-//! teardown empties them. Teardown deletes the Package's rows, so `disable` asks first, the way
-//! `remove` does. `enable` destroys nothing and does not ask.
+//! `disable` runs Package Teardown first when the Realm runs: `teardown_package` on every Shard, then
+//! once more on each. Teardown deletes the Package's data, so `disable` asks first, the way `remove`
+//! does. `enable` destroys nothing and does not ask.
+//!
+//! In a Source Checkout, the next build has no table of a disabled Package, and the Host refuses rules
+//! that remove a table. So `disable` refuses a Package with tables there, before it empties them.
 //!
 //! `remove` is the one that deletes, so it is the one with gates. It requires the Package to be
 //! disabled already, because the build must stop compiling a Package before the folder goes. It
@@ -101,6 +103,11 @@ pub fn disable(project: &ProjectLayout, realm: &Realm, name: &str, yes: bool) ->
         || package.dir.join("src/mod.rs").is_file(),
         |release| release.compiles_in(name.as_str()),
     );
+    // A Release keeps the rules that it was built with.
+    let leaves_the_rules = compiled && project.release().is_none();
+    if leaves_the_rules && !review.tables.is_empty() && project.has_data() {
+        return Err(tables_stay(project, &package, &review.tables));
+    }
     if compiled
         && RuntimeState::load(&project.state_file())?
             .record(Component::Spacetime)
@@ -126,11 +133,10 @@ pub fn disable(project: &ProjectLayout, realm: &Realm, name: &str, yes: bool) ->
             yes,
         )?;
         teardown(project, realm, &name, &shards)?;
-    } else if compiled && !review.tables.is_empty() {
-        // No recorded stack to tear down on. The tables are reported before the move, because a
-        // publish that would remove them refuses while they hold rows.
-        println!();
-        print!("{}", table_warning(&name, &review.tables));
+    } else if compiled && project.has_data() {
+        println!(
+            "The Realm does not run, so Package Teardown does not run. The Package's data stays."
+        );
     }
 
     let destination = project.packages_disabled_dir().join(name.as_str());
@@ -198,9 +204,8 @@ fn teardown(
 fn teardown_notice(name: &PackageName, shards: &[String]) -> String {
     format!(
         "Before the move, Package Teardown stops '{}' on {} Shard(s): {}\n  It empties the \
-         Package's tables and deletes its Package Config, so the next `lyracore publish`\n  can \
-         remove the tables. Its Characters go offline and stay as Dormant Characters.\n  \
-         Enabling the Package again starts it with empty tables.\n",
+         Package's tables and deletes its Package Config. Its Characters go offline and stay\n  as \
+         Dormant Characters. Enabling the Package again starts it with empty tables.\n",
         name.as_str(),
         shards.len(),
         shard_list(shards)
@@ -357,26 +362,18 @@ fn check_recorded_and_clean(package: &InstalledPackage) -> Result<()> {
     Ok(())
 }
 
-/// What a Package disabled without a teardown means for the next publish.
-///
-/// Disabling takes the tables out of the Module schema, so the next publish is a schema change that
-/// drops them. `lyracore publish` never passes SpacetimeDB's destructive wipe flag (see
-/// `cmd::publish`), so that publish stops rather than deleting rows. This informs; it does not
-/// block. Refusing to disable a Package because no stack is up would leave the operator no way to
-/// take a Package out of the build at all.
-fn table_warning(name: &PackageName, tables: &[String]) -> String {
-    format!(
-        "'{}' registers {} table(s) in the Module schema:\n      {}\n  No dev stack is \
-         recorded, so Package Teardown does not run. Disabling takes the tables\n  out of the \
-         schema, and a `lyracore publish` that would drop a table still holding rows\n  STOPS \
-         instead of deleting them. If that happens, run `lyracore packages enable {}`,\n  \
-         `lyracore dev up`, then `lyracore packages disable {}` again.\n",
-        name.as_str(),
-        tables.len(),
+/// Why a Package with tables stays in the build of a checkout whose Realm has data.
+fn tables_stay(project: &ProjectLayout, package: &InstalledPackage, tables: &[String]) -> Error {
+    let name = package.name.as_str();
+    Error::Usage(format!(
+        "cannot disable '{name}' yet: it owns the table(s) {}, and the Native Host cannot remove a \
+         table from the data of a Realm. Without the Package, every later publish would fail. \
+         Nothing was emptied or moved.\nIf you never published this Package, move its folder \
+         yourself:\n      mv {} {}",
         tables.join(", "),
-        name.as_str(),
-        name.as_str()
-    )
+        shell_quote(&package.dir),
+        shell_quote(&project.packages_disabled_dir().join(name)),
+    ))
 }
 
 /// What still holds a copy of a Package about to be deleted.
@@ -712,19 +709,38 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn disabling_a_package_with_tables_warns_about_publication_before_it_moves() {
+    fn a_package_with_tables_stays_whole_when_the_realm_has_data() {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         installed(&tmp, &project, "greeter");
-        let review =
-            TrustReview::scan(&project.root, &project.packages_dir().join("greeter")).unwrap();
-        assert_eq!(review.tables, ["pkg_greeter_log"], "fixture check");
-
-        let warning = table_warning(&PackageName::parse("greeter").unwrap(), &review.tables);
-
-        assert!(warning.contains("pkg_greeter_log"), "{warning}");
-        assert!(warning.contains("still holding rows"), "{warning}");
-        // Informs, never blocks: the move itself must still happen.
+        std::fs::create_dir_all(project.data_dir()).unwrap();
+        for running in [false, true] {
+            if running {
+                with_stack(&project);
+            }
+            let stack = FakeStack::new();
+            let http = FakeHttp::new();
+            let realm = Realm {
+                runner: &stack.runner(),
+                inspector: &stack.inspector(),
+                http: &http,
+                prompt: &Answer("yes"),
+            };
+            let error = disable(&project, &realm, "greeter", true)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("pkg_greeter_log"), "{error}");
+            assert!(error.contains("Nothing was emptied or moved"), "{error}");
+            assert!(http.requests().is_empty());
+            assert!(project.packages_dir().join("greeter").is_dir());
+        }
+        // Without tables, a publish can take its rules out.
+        std::fs::write(
+            project.packages_dir().join("greeter/src/mod.rs"),
+            "pub fn install() {}\n",
+        )
+        .unwrap();
+        std::fs::remove_file(project.state_file()).unwrap();
         disable_without_stack(&project, "greeter").unwrap();
         assert!(project.packages_disabled_dir().join("greeter").is_dir());
     }

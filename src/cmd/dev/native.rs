@@ -454,7 +454,7 @@ impl DevManager {
                     )
                 }
             };
-            let data_dir = self.project.state_dir.join("native-data");
+            let data_dir = self.project.data_dir();
             // On non-Unix development checkouts, leave directory creation to the Host.
             if cfg!(unix) || self.project.release().is_some() {
                 crate::project::create_private_dir(&data_dir)?;
@@ -629,7 +629,7 @@ impl DevManager {
         println!(
             "Native Realm is ready on {}. State: {}",
             self.bind.host(),
-            self.project.state_dir.join("native-data").display()
+            self.project.data_dir().display()
         );
         self.warn_lan();
         let imported = import::world_was_imported(&self.project);
@@ -688,7 +688,7 @@ impl DevManager {
             ProjectLayout::DATABASE,
             self.database_health(runner, &host, ProjectLayout::DATABASE, None)
         );
-        let data_dir = self.project.state_dir.join("native-data");
+        let data_dir = self.project.data_dir();
         if let Some(warning) = low_disk_warning(
             self.needed_mib(),
             // The Host measures the volume of `replicas`, which it makes at its first start.

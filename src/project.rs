@@ -635,22 +635,14 @@ impl ProjectLayout {
         self.state_dir.join("rules")
     }
 
-    /// Where Cargo puts what it builds for this checkout.
-    pub(crate) fn target_dir(&self, runner: &dyn ProcessRunner) -> Result<PathBuf> {
-        let metadata = runner.run_and_wait(
-            &CommandSpec::new("cargo")
-                .arg("metadata")
-                .arg("--format-version")
-                .arg("1")
-                .arg("--no-deps")
-                .arg("--locked")
-                .cwd(&self.root),
-        )?;
-        let value: serde_json::Value = serde_json::from_str(&metadata)?;
-        value["target_directory"]
-            .as_str()
-            .map(PathBuf::from)
-            .ok_or_else(|| Error::Process("`cargo metadata` named no target directory".into()))
+    /// The database of the Native Host.
+    pub(crate) fn data_dir(&self) -> PathBuf {
+        self.state_dir.join("native-data")
+    }
+
+    /// Whether a Native Host ever ran here.
+    pub(crate) fn has_data(&self) -> bool {
+        self.data_dir().exists()
     }
 
     pub fn host_checkout(&self) -> PathBuf {
