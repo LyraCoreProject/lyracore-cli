@@ -1015,7 +1015,10 @@ mod tests {
             .iter()
             .find(|call| call.contains("-p lyracore-module"))
             .expect("the Module is built");
-        assert!(module.ends_with("--features=debug_reducers"), "{module}");
+        assert!(
+            module.contains("-p lyracore-module --features=debug_reducers --message-format"),
+            "{module}"
+        );
         assert!(
             rendered.iter().all(|call| !call.contains("fixture")),
             "{rendered:?}"

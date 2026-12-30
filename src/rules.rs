@@ -507,7 +507,7 @@ mod tests {
         let missing = tmp.path().join("share/rules.so");
         let error = stage(&project, &missing, "0.2.0", None).unwrap_err();
         assert!(error.to_string().contains("share/rules.so"), "{error}");
-        assert_eq!(fs::read_dir(project.rules_dir()).unwrap().count(), 0);
+        assert!(!project.rules_dir().exists());
     }
 
     fn planned(plan: &str) -> FakeHttp {

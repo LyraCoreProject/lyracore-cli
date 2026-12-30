@@ -83,8 +83,9 @@ A Custom Release build can omit the flag and needs no Go toolchain.
 
 `release.json` records `version`, `core_commit`, `os`, `arch`, `glibc` (the build machine's, which
 is the oldest the Release runs on; `null` on macOS), `module_features` and `packages`, the Packages
-whose Rust the Module carries. Official Releases also record `official_packages_commit`, the
-collection revision checked against that Release. `bin/lyracore` compares `os`, `arch` and `glibc` with the machine and
+whose Rust the Module carries. `rules_sha256` is the SHA-256 of the library. `start` and `update` compare
+it before they use the library, and refuse a damaged Release. Official Releases also record
+`official_packages_commit`, the collection revision checked against that Release. `bin/lyracore` compares `os`, `arch` and `glibc` with the machine and
 prints a sentence instead of a loader error when they do not match. It does not check `libstdc++`,
 which the Native Host also links; every glibc distribution from the same era ships one.
 
@@ -142,8 +143,8 @@ When 0.1 opens 0.2, `lyracore start` goes on using 0.1.
 
 ##### Move the Realm
 
-1. It checks that the Realm can be moved: that you own the project folder, the release line, the free
-   disk, that the data holds no link and is on the disk of the project folder, and that no systemd
+1. It checks that the Realm can be moved: that you own the project folder, the release line, that the
+   rules of the new Release are whole, the free disk, that the data holds no link and is on the disk of the project folder, and that no systemd
    service runs the Realm. If a service does, it prints the three commands to use instead.
 2. It stops the Realm, which saves every Character.
 3. It copies `native-data`, `native-jwt`, `native-owner-token` and `project.json` from `.lyracore/` to
@@ -271,6 +272,10 @@ that SHA-256; it builds and preflights nothing. Then it claims the operator, run
 with an authentication challenge, as `dev up` does. It uses the Operator's token that the Host
 writes at its first start, and never your own `spacetime login`. It prints one line saying the
 Module runs with `debug_reducers`. Like `dev up`, it needs `openssl` to make the Native Host's signing keys.
+
+If a step fails, `start` and `dev up` stop the Host that they launched. The next one starts from the
+beginning. After an interruption, such as Ctrl+C, that Host still runs, and the next `start` or `dev up`
+goes on with the publish.
 
 `account create`, `account password`, `character gm`, `sql`, `config` and the `import` and `packages` commands work in a
 project folder too. Every other command needs a Source Checkout, and `dev …` names its
