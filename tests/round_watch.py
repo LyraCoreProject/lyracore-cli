@@ -290,7 +290,7 @@ pub(crate) fn held() -> (bool, usize, usize) {
 }
 
 FAULTS = ("stale pass memo", "a creature with a note had", "panicked", "development patch", "already borrowed")
-SETTLE_S = 3.5
+SETTLE_S = 4
 LEG_S = 8
 
 
@@ -344,6 +344,12 @@ def run(cli, root):
                 counts[re.search(r'cause="([^"]*)"', line)[1]] += int(float(line.rsplit(" ", 1)[1]))
         return counts
 
+    def failures(start):
+        """What the database logged since `start`: here an audit names what differs."""
+        lines = request(host, "logs?num_lines=2000").decode(errors="replace").splitlines()
+        records = [json.loads(line) for line in lines if line.startswith("{")]
+        return [str(record.get("message")) for record in records if record.get("ts", 0) >= start * 1e6]
+
     number = 0
 
     def state():
@@ -377,12 +383,10 @@ def run(cli, root):
     def look(start, expect="", allow=()):
         """What the round holds agrees with the rows, and the audit found nothing. A fault that the edit
         plants must show."""
+        began, told = time.time(), forgets()
         before = in_use()
         call("debug_round_plan", number)
-        time.sleep(0.5)
-        planned = forgets()
         time.sleep(SETTLE_S)
-        print("forgets of the rules during the change:", forgets() - planned, flush=True)
         assert any("round change: a failure" in line for line in since(start)), "no failed call"
         # A round that a planted panic ended holds nothing until the next one.
         for _ in range(4):
@@ -390,7 +394,10 @@ def run(cli, root):
             if held_well(held):
                 break
             time.sleep(0.8)
-        lines = since(start)
+        resets = forgets() - told
+        print("resets of the rules:", dict(resets), flush=True)
+        assert (resets["failed_call"] > 0) == ("stale" in expect), "a call of the rules failed"
+        lines = since(start) + failures(began)
         found = [line for line in lines if any(fault in line for fault in FAULTS)]
         print(json.dumps(held), flush=True)
         for line in found[:4]:
