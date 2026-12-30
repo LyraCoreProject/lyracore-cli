@@ -50,7 +50,7 @@ A Release user installs no Rust and no SpacetimeDB CLI.
 
 ### `build`
 
-`lyracore build [--version VERSION] [--out DIR] [--editor DIR]` runs in a Source Checkout and builds for the
+`lyracore build [--version VERSION] [--out DIR] [--editor DIR] [--tuned]` runs in a Source Checkout and builds for the
 machine it runs on: Linux builds Linux, macOS builds macOS, and the architecture follows the host.
 It writes `DIR/lyracore-VERSION-OS-ARCH/`, the same folder as a `.tar.gz`, and the archive's
 SHA-256 beside it. `DIR` defaults to `target/lyracore-release/`; `VERSION` defaults to
@@ -65,6 +65,12 @@ Downloads are cached under `.lyracore/downloads/`.
 `LICENSE` (Meld's `LICENSE-MIT` and `LICENSE-APACHE` combined), and `THIRD_PARTY_NOTICES.md`.
 Relative paths are resolved from the Source Checkout root. A missing file fails the build.
 A Custom Release build can omit the flag and needs no Go toolchain.
+
+`--tuned` measures which rules run often and builds faster ones from that. It adds 4 to 8 minutes on a
+GitHub runner, and it needs `rustup component add llvm-tools`. The CLI builds the Host first and then runs
+`scripts/build-release-rules.py` of the checkout, which plays an invented load to the rules. If that fails, the
+build fails: it never ships plain rules in their place. The Official Release uses this flag. The library and its
+profile stay in `target/release-rules/`.
 
 | Path | Contents |
 | --- | --- |
@@ -323,7 +329,7 @@ lyracore help [--all | COMMAND ...]
 lyracore version
 lyracore triage
 lyracore doctor
-lyracore build [--version VERSION] [--out DIR] [--editor DIR]
+lyracore build [--version VERSION] [--out DIR] [--editor DIR] [--tuned]
 lyracore init FOLDER [--http-port PORT]
 lyracore start [--lan IP] [--foreground]
 lyracore stop [--forget]

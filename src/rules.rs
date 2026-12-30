@@ -82,6 +82,36 @@ pub(crate) fn build(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Resu
     Ok(cargo_build(runner, &build_command(project), &["lyracore_module"])?.remove(0))
 }
 
+/// Where [`build_tuned`] leaves the library and the profile that it used.
+pub(crate) const TUNED_DIR: &str = "target/release-rules";
+
+/// The name that Cargo gives to the library.
+pub(crate) fn cargo_name() -> String {
+    format!("liblyracore_module{}", consts::DLL_SUFFIX)
+}
+
+/// Builds the rules twice: with counters, which `host` runs under a load, and then for what the counters
+/// say. The script of the checkout knows the load. docs/releasing.md of LyraCore explains it.
+pub(crate) fn build_tuned(
+    project: &ProjectLayout,
+    runner: &dyn ProcessRunner,
+    host: &Path,
+) -> Result<PathBuf> {
+    let dir = project.root.join(TUNED_DIR);
+    let library = dir.join(cargo_name());
+    if library.exists() {
+        fs::remove_file(&library)?;
+    }
+    runner.run_streaming(
+        &module_command(project, "python3")
+            .arg("scripts/build-release-rules.py")
+            .arg(dir.to_string_lossy())
+            .arg("--host")
+            .arg(host.to_string_lossy()),
+    )?;
+    Ok(library)
+}
+
 /// Puts the rules of this project where its Host finds them. The digest names them in a publish.
 pub(crate) fn prepare(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<String> {
     // A publish needs this, and a build takes minutes.

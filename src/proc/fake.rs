@@ -516,6 +516,11 @@ impl ProcessRunner for FakeProcessRunner {
             let schema = r#"{"V10":{"sections":[]}}"#;
             std::fs::write(cmd.args().last().unwrap(), schema)?;
         }
+        if render.contains("build-release-rules.py") {
+            let dir = Path::new(&cmd.args()[1]);
+            std::fs::create_dir_all(dir)?;
+            std::fs::write(dir.join(crate::rules::cargo_name()), "tuned rules")?;
+        }
         Ok(())
     }
 

@@ -72,6 +72,8 @@ pub struct BuildOptions {
     pub version: Option<String>,
     pub out: Option<String>,
     pub editor: Option<String>,
+    /// Build the rules with a profile of what runs often, see [`rules::build_tuned`].
+    pub tuned: bool,
 }
 
 /// `datascripts/bun-downloads.json`: the Bun each platform's Release ships, pinned by digest.
@@ -216,10 +218,13 @@ pub fn run(
         );
     }
 
-    println!("== Module ({})", MODULE_FEATURES.join(", "));
-    let library = stage.join("share").join(rules::file_name());
-    copy(&rules::build(project, runner)?, &library)?;
-    manifest.rules_sha256 = Some(rules::file_digest(&library)?);
+    // First, because a mistake in a Package shows early then. Tuned rules need the Host.
+    let plain = if options.tuned {
+        None
+    } else {
+        println!("== Module ({})", MODULE_FEATURES.join(", "));
+        Some(rules::build(project, runner)?)
+    };
 
     println!("== importer and Package checker");
     let programs = ["lyracore-importer", "lyracore-delta-check"];
@@ -274,6 +279,16 @@ pub fn run(
     for (file, program) in built.iter().zip(["spacetimedb-standalone", "spacetime"]) {
         copy(file, &tools.join(program))?;
     }
+    let built_rules = match plain {
+        Some(library) => library,
+        None => {
+            println!("== Module ({}), tuned", MODULE_FEATURES.join(", "));
+            rules::build_tuned(project, runner, &built[0])?
+        }
+    };
+    let library = stage.join("share").join(rules::file_name());
+    copy(&built_rules, &library)?;
+    manifest.rules_sha256 = Some(rules::file_digest(&library)?);
     copy(
         &checkout.join("LICENSE.txt"),
         &stage.join("licenses/SpacetimeDB-LICENSE.txt"),
@@ -1029,6 +1044,65 @@ mod tests {
             .find(|call| call.contains("generate --lang typescript"))
             .unwrap();
         assert!(typings.starts_with('/'), "{typings}");
+    }
+
+    fn build_tuned(project: &ProjectLayout, stack: &FakeStack) -> Result<PathBuf> {
+        run(
+            project,
+            &stack.runner(),
+            &BuildOptions {
+                version: Some("0.1.0-alpha.1".into()),
+                tuned: true,
+                ..BuildOptions::default()
+            },
+        )
+    }
+
+    #[test]
+    fn a_tuned_release_ships_the_rules_that_the_recording_with_its_host_made() {
+        let tmp = TempDir::new().unwrap();
+        let project = checkout(&tmp);
+        let stack = stack(&project);
+        let tarball = build_tuned(&project, &stack).unwrap();
+
+        let name = format!("lyracore-0.1.0-alpha.1-{}", platform());
+        let release = Release::load(&tarball.parent().unwrap().join(&name)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(release.rules()).unwrap(),
+            "tuned rules"
+        );
+        assert_eq!(release.check_rules().unwrap(), hex(b"tuned rules"));
+        let rendered = stack.rendered();
+        let at = |part: &str| rendered.iter().position(|call| call.contains(part));
+        let host = project
+            .host_checkout()
+            .join("target/release/spacetimedb-standalone");
+        let recording = at(&format!("--host {}", host.display())).unwrap();
+        assert!(at("-p spacetimedb-standalone").unwrap() < recording);
+        assert_eq!(at("-p lyracore-module --features"), None, "{rendered:?}");
+    }
+
+    #[test]
+    fn a_failed_recording_ends_the_build_without_a_release() {
+        let tmp = TempDir::new().unwrap();
+        let project = checkout(&tmp);
+        // The library of an earlier build must not stand in for the one that failed.
+        let old = project
+            .root
+            .join(rules::TUNED_DIR)
+            .join(rules::cargo_name());
+        write(&old, "old rules");
+        let failed = stack(&project).fail_on("build-release-rules.py", "the recording failed");
+        let error = build_tuned(&project, &failed).unwrap_err();
+        assert!(
+            error.to_string().contains("the recording failed"),
+            "{error}"
+        );
+        assert!(!failed
+            .rendered()
+            .iter()
+            .any(|call| call.starts_with("tar -czf")));
+        assert!(!old.exists());
     }
 
     #[test]
