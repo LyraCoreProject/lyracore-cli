@@ -349,6 +349,9 @@ def run(cli, root):
     def state():
         nonlocal number
         number += 1
+        # The first call after a reset only registers the watchers of the trap cells.
+        call("debug_round_step")
+        call("debug_round_step")
         start = log.stat().st_size
         call("debug_round_state", number)
         head = f"round state {number} "
@@ -365,7 +368,6 @@ def run(cli, root):
     def in_use():
         """Waits until the round holds what it reads. Then only a watcher tells it of a change."""
         for _ in range(20):
-            call("debug_round_step")
             held = state()
             if held_well(held):
                 return held
@@ -388,7 +390,6 @@ def run(cli, root):
             if held_well(held):
                 break
             time.sleep(0.8)
-            call("debug_round_step")
         lines = since(start)
         found = [line for line in lines if any(fault in line for fault in FAULTS)]
         print(json.dumps(held), flush=True)
