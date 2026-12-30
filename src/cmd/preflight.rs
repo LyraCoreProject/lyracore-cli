@@ -32,35 +32,14 @@ use crate::project::ProjectLayout;
 use crate::{rls, rules};
 use crate::{Error, Result};
 use std::path::{Path, PathBuf};
+use tempfile::TempDir;
 
-/// A scratch directory that removes itself. `spacetime generate`'s output is read by check 3 and
-/// then thrown away: the checkout gets no generated file.
-struct ScratchDir(PathBuf);
-
-impl ScratchDir {
-    fn new() -> Result<Self> {
-        let unique = format!(
-            "lyracore-preflight-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        );
-        let path = std::env::temp_dir().join(unique);
-        std::fs::create_dir_all(&path)?;
-        Ok(Self(path))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+/// `spacetime generate`'s output is read by check 3 and then thrown away with this directory: the
+/// checkout gets no generated file.
+fn scratch_dir() -> Result<TempDir> {
+    Ok(tempfile::Builder::new()
+        .prefix("lyracore-preflight-")
+        .tempdir()?)
 }
 
 fn step(title: &str) {
@@ -535,7 +514,7 @@ pub fn run(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<()> {
     let have_cli = check_versions(project, runner, &mut failures);
     check_deploy_build(project, runner, &mut failures);
 
-    let scratch = ScratchDir::new()?;
+    let scratch = scratch_dir()?;
     let generated = check_schema(project, runner, scratch.path(), have_cli, &mut failures);
     check_rls(project, generated.then(|| scratch.path()), &mut failures);
     check_db_threading(project, &mut failures);
@@ -562,7 +541,8 @@ pub fn run(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<()> {
 mod tests {
     use super::*;
     use crate::proc::fake::{FakeStack, FAKE_RUST_VERSION, FAKE_SPACETIME_VERSION};
-    use tempfile::TempDir;
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     // ---- the version gate ----
 
@@ -714,11 +694,38 @@ mod tests {
     #[test]
     fn a_scratch_directory_removes_itself() {
         let path = {
-            let scratch = ScratchDir::new().unwrap();
+            let scratch = scratch_dir().unwrap();
             std::fs::write(scratch.path().join("x"), "y").unwrap();
             scratch.path().to_path_buf()
         };
         assert!(!path.exists(), "{} survived", path.display());
+    }
+
+    #[test]
+    fn preflights_at_the_same_time_never_share_a_scratch_directory() {
+        const ROUNDS: usize = 1000;
+        let arrived = AtomicUsize::new(0);
+        // Each round starts at the same moment in both threads. A name from the clock then repeats.
+        let make = || {
+            let round = |round: usize| {
+                arrived.fetch_add(1, Ordering::SeqCst);
+                let mut spins = 0;
+                while arrived.load(Ordering::SeqCst) < 2 * round {
+                    spins += 1;
+                    if spins > 10_000 {
+                        std::thread::yield_now();
+                    }
+                }
+                scratch_dir().unwrap()
+            };
+            (1..=ROUNDS).map(round).collect::<Vec<_>>()
+        };
+        let (one, two) = std::thread::scope(|scope| {
+            let one = scope.spawn(make);
+            (make(), one.join().unwrap())
+        });
+        let paths: HashSet<_> = one.iter().chain(&two).map(|dir| dir.path()).collect();
+        assert_eq!(paths.len(), 2 * ROUNDS);
     }
 
     // ---- check 4 ----
