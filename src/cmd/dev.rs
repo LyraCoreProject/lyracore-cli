@@ -410,6 +410,10 @@ impl DevManager {
         }
     }
 
+    /// The Host writes this and ends, if a database still has a WASM Module.
+    const RULES_OF_0_1: &str =
+        "this Realm still has the rules of LyraCore 0.1 and must be converted first";
+
     fn startup_exit(&self, component: Component, pid: u32) -> Error {
         let path = self.project.log_file(component);
         let mut message = format!(
@@ -424,9 +428,15 @@ impl DevManager {
         if crate::cmd::logs::show(&path, false, &mut log).is_ok() {
             let text = String::from_utf8_lossy(&log);
             let lines = text.lines().rev().take(10).collect::<Vec<_>>();
-            for line in lines.into_iter().rev() {
+            for line in lines.iter().rev() {
                 message.push('\n');
                 message.push_str(line);
+            }
+            if lines.iter().any(|line| line.contains(Self::RULES_OF_0_1)) {
+                message.push_str(
+                    "\nKeep using the matching 0.1 Release or checkout here. `lyracore update` converts \
+                     the project folder of a Release. For a new Realm, take another folder.",
+                );
             }
         }
         Error::Process(message)
@@ -1129,6 +1139,22 @@ mod tests {
             RuntimeState::default()
         );
         DevManager::new(project(&tmp)).unwrap();
+    }
+
+    #[test]
+    fn a_start_that_finds_the_rules_of_0_1_names_the_way_on() {
+        let tmp = TempDir::new().unwrap();
+        let dev = DevManager::new(project(&tmp)).unwrap();
+        let log = dev.project.log_file(Component::Spacetime);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let ended = |text: &str| {
+            std::fs::write(&log, text).unwrap();
+            dev.startup_exit(Component::Spacetime, 42).to_string()
+        };
+        let way = "matching 0.1 Release or checkout";
+        let old = format!("Error: {}: lyracore", DevManager::RULES_OF_0_1);
+        assert!(ended(&old).contains(way));
+        assert!(!ended("Error: failed to bind HTTP").contains(way));
     }
 
     #[test]

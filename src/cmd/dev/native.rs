@@ -1612,10 +1612,9 @@ mod tests {
             guarded_up(&mut dev, &stack, http)
         };
         for hosts in 1..=2 {
-            let http = FakeHttp::refusing("/pre_publish?", "cannot change the native program kind");
+            let http = FakeHttp::refusing("/pre_publish?", "the column `level` changed");
             let error = up(&http).unwrap_err().to_string();
-            assert!(error.contains("from LyraCore 0.1"), "{error}");
-            assert!(error.contains("Keep using the matching 0.1"), "{error}");
+            assert!(error.contains("does not take these rules"), "{error}");
             assert_eq!(stack.terminated().len(), hosts);
         }
         let http = FakeHttp::new();

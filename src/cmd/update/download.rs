@@ -79,7 +79,11 @@ pub fn next(
     let current = Version::parse(&record.release).filter(|version| !version.is_before_its_line());
     let requested = wish.version.as_deref();
     let wants_next_line = match requested {
-        Some(version) => requests_next_line(&record, current.as_ref(), version)?,
+        Some(version) => {
+            // The 0.1 CLI asks before it hands over to this one with `--version`.
+            let asked = record.fit(this) == Fit::Converts && !goes_on;
+            requests_next_line(&record, current.as_ref(), version, asked)?
+        }
         None => false,
     };
     let (target, next_line) = match (requested, wants_next_line) {
@@ -115,42 +119,34 @@ pub fn next(
         }
     };
 
+    if target != record.release
+        && Version::parse(&target).is_some_and(|version| version.is_before_its_line())
+    {
+        println!(
+            "LyraCore {target} is a test build: no later release can update a Realm that it runs. Only \
+             the copy from before this update leads back."
+        );
+    }
     let local = installed(this, &target);
     if next_line {
         println!(
             "LyraCore {target} is out. The Realm keeps its database when it moves there. \
              Read the release notes of LyraCore {target} before you update."
         );
-        if wish.check {
+        if wish.check && local.is_none() {
             println!("This check changed nothing.");
             return Ok(Next::Nothing);
         }
-        // A script that only keeps its Realm up to date must not fail because a new line is out.
-        if requested.is_none() && !wish.yes && !prompt.can_ask() {
-            println!(
-                "Nothing changed. To continue with it, run `lyracore update` in a terminal, or pass \
-                 --yes."
-            );
+        if !wish.check && !consents(prompt, wish, &target, local.is_some())? {
             return Ok(Next::Nothing);
         }
-        let question = if local.is_some() {
-            format!("Continue with the installed LyraCore {target}?")
-        } else {
-            format!("Download LyraCore {target} and continue?")
-        };
-        confirm(
-            prompt,
-            &question,
-            "In a script, pass --yes to continue.",
-            wish.yes,
-        )?;
     }
 
     let release = match local {
         Some(release) => release,
         None if wish.check => {
             let copy_step = match record.fit_version(&target) {
-                Fit::Updates => copy_step_before_download(project, machine)?,
+                Fit::Updates | Fit::Converts => copy_step_before_download(project, machine)?,
                 _ => None,
             };
             println!(
@@ -181,10 +177,34 @@ pub fn next(
     Ok(step(this, release))
 }
 
+/// Whether the update goes on to the next line. Everything but a yes at a terminal is an error.
+fn consents(prompt: &dyn Prompt, wish: &Wish, target: &str, installed: bool) -> Result<bool> {
+    // A script that only keeps its Realm up to date must not fail because a new line is out.
+    if wish.version.is_none() && !wish.yes && !prompt.can_ask() {
+        println!(
+            "Nothing changed. To continue with it, run `lyracore update` in a terminal, or pass --yes."
+        );
+        return Ok(false);
+    }
+    let question = if installed {
+        format!("Continue with the installed LyraCore {target}?")
+    } else {
+        format!("Download LyraCore {target} and continue?")
+    };
+    confirm(
+        prompt,
+        &question,
+        "In a script, pass --yes to continue.",
+        wish.yes,
+    )?;
+    Ok(true)
+}
+
 fn requests_next_line(
     record: &ProjectRecord,
     current: Option<&Version>,
     version: &str,
+    asked: bool,
 ) -> Result<bool> {
     if !is_release_version(version) {
         return Err(Error::Usage(format!(
@@ -192,7 +212,10 @@ fn requests_next_line(
         )));
     }
     match record.fit_version(version) {
+        // Also a test build, whose Realm no other Release updates.
+        _ if record.release == version => Ok(false),
         Fit::Updates | Fit::Runs => Ok(false),
+        Fit::Converts => Ok(!asked),
         Fit::OtherLine
             if current
                 .zip(Version::parse(version))
@@ -596,6 +619,16 @@ mod tests {
             )
         }
 
+        /// Gives the folder to another Release.
+        fn made_by(&self, version: &str) {
+            let record = ProjectRecord::of(&self.release(version), ProjectLayout::STDB_PORT);
+            std::fs::write(
+                self.folder.join(ProjectLayout::PROJECT_FILE),
+                serde_json::to_string(&record).unwrap(),
+            )
+            .unwrap();
+        }
+
         fn interrupt_update_to(&self, version: &str) {
             let record = ProjectRecord::read(&self.folder).unwrap();
             let journal = serde_json::json!({
@@ -768,6 +801,32 @@ mod tests {
     }
 
     #[test]
+    fn a_release_candidate_of_0_2_goes_on_to_later_releases() {
+        let machine = Installed::new(&["0.2.0-rc.1", "0.2.0-rc.2", "0.2.0"]);
+        let stack = FakeStack::new();
+        let candidates = Wish {
+            prerelease: true,
+            ..Wish::default()
+        };
+        let next = |wish: &Wish| machine.next("0.2.0-rc.1", &stack, wish).unwrap();
+        assert_eq!(next(&Wish::default()), other(machine.release("0.2.0")));
+        assert_eq!(next(&candidates), other(machine.release("0.2.0")));
+        assert_eq!(
+            next(&version("0.2.0-rc.2")),
+            other(machine.release("0.2.0-rc.2"))
+        );
+        assert!(stack.calls().is_empty());
+    }
+
+    #[test]
+    fn a_folder_of_a_prerelease_can_name_its_own_release_again() {
+        for own in ["0.1.1", "0.2.0-dev.1"] {
+            let next = Installed::new(&[own]).next(own, &FakeStack::new(), &version(own));
+            assert_eq!(next.unwrap(), Next::This);
+        }
+    }
+
+    #[test]
     fn a_version_that_cannot_run_the_folder_is_refused_before_a_download() {
         let machine = Installed::new(&["0.1.1"]);
         let stack = FakeStack::new();
@@ -827,6 +886,29 @@ mod tests {
         assert_eq!(yes.asked(), question);
         assert_eq!(stack.calls().len(), 2);
         assert!(!machine.tmp.path().join("releases/.download.lock").exists());
+    }
+
+    #[test]
+    fn the_release_of_0_2_asks_unless_the_0_1_cli_named_it() {
+        let machine = Installed::new(&["0.1.1", "0.1.2", "0.2.0"]);
+        let stack = FakeStack::new().with_stdout(LISTING, "[]\n200");
+        let check = Wish {
+            check: true,
+            ..Wish::default()
+        };
+        let next = |made_by: &str, wish: &Wish| {
+            let prompt = ScriptedPrompt::new(&["yes"]);
+            machine.made_by(made_by);
+            let next = machine.next_with_prompt("0.2.0", &stack, &prompt, wish);
+            (next.unwrap(), prompt.asked().len())
+        };
+        assert_eq!(next("0.1.2", &Wish::default()), (Next::This, 1));
+        assert_eq!(next("0.1.2", &version("0.2.0")), (Next::This, 0));
+        assert_eq!(next("0.1.2", &check), (Next::This, 0));
+        for wish in [Wish::default(), version("0.2.0"), check] {
+            let last = other(machine.release("0.1.2"));
+            assert_eq!(next("0.1.1", &wish), (last, 0));
+        }
     }
 
     #[test]

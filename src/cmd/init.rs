@@ -23,6 +23,8 @@ pub enum Fit {
     Runs,
     /// `lyracore update` can move the folder to this Release.
     Updates,
+    /// The same, and the database gets the rules of the next line first.
+    Converts,
     /// The folder names a later release of the line.
     FolderIsNewer,
     OtherLine,
@@ -72,7 +74,9 @@ impl ProjectRecord {
         else {
             return Fit::OtherLine;
         };
-        if made_by.is_before_its_line() || made_by.line() != this.line() {
+        if this.converts(&made_by) {
+            Fit::Converts
+        } else if made_by.is_before_its_line() || made_by.line() != this.line() {
             Fit::OtherLine
         } else if made_by > this {
             Fit::FolderIsNewer
@@ -165,7 +169,7 @@ pub fn require_made_by(project: &ProjectLayout, release: &Release) -> Result<()>
 pub(crate) fn refusal(record: &ProjectRecord, this: &str, fit: Fit) -> Error {
     let made_by = &record.release;
     Error::ProjectLayout(match fit {
-        Fit::Runs | Fit::Updates => format!(
+        Fit::Runs | Fit::Updates | Fit::Converts => format!(
             "LyraCore {made_by}, which runs this project folder, is not installed: run `lyracore \
              update` to move the Realm to LyraCore {this} with its Accounts, Characters and world."
         ),
@@ -174,11 +178,23 @@ pub(crate) fn refusal(record: &ProjectRecord, this: &str, fit: Fit) -> Error {
              cannot go back to an earlier Release. Install LyraCore {made_by} or a later release of \
              its line."
         ),
-        Fit::OtherLine => format!(
-            "this project folder needs LyraCore {made_by}, not LyraCore {this}. LyraCore \
-             {made_by} still runs it when it is installed. A Realm moves only to a later release of \
-             its line. The releases are at {RELEASES_URL}."
-        ),
+        Fit::OtherLine => {
+            let way = match (Version::parse(made_by), Version::parse(this)) {
+                (Some(old), _) if old.is_before_its_line() => {
+                    format!("LyraCore {made_by} is a test build, and no other release updates its Realm.")
+                }
+                (Some(old), Some(new)) if old.line() == "0.1" && new.line() == "0.2" => format!(
+                    "LyraCore {this} takes over a Realm of 0.1 from {} on, so move it to the last 0.1 \
+                     release first: run `lyracore update`.",
+                    Version::FIRST_CONVERTED
+                ),
+                _ => "A Realm moves only to a later release of its line.".into(),
+            };
+            format!(
+                "this project folder needs LyraCore {made_by}, not LyraCore {this}. LyraCore {made_by} \
+                 still runs it when it is installed. {way} The releases are at {RELEASES_URL}."
+            )
+        }
     })
 }
 
@@ -265,9 +281,17 @@ mod tests {
             ("0.1.0", "0.1.3", "run `lyracore update`"),
             ("0.1.2", "0.1.1", "cannot go back"),
             ("0.1.1", "0.1.1-rc.1", "cannot go back"),
-            ("0.1.0", "0.2.0", "later release of its line"),
+            ("0.1.0", "0.2.0", "from 0.1.2 on"),
+            ("0.1.2-rc.1", "0.2.0", "from 0.1.2 on"),
+            ("0.1.2", "0.2.0", "run `lyracore update`"),
+            ("0.1.2", "0.3.0", "later release of its line"),
             ("0.2.0", "0.1.1", "later release of its line"),
-            ("0.1.0-alpha.1", "0.1.0", "later release of its line"),
+            ("0.1.0-alpha.1", "0.1.0", "no other release updates"),
+            ("0.1.0-rc.1", "0.1.0", "no other release updates"),
+            ("0.2.0-dev.1", "0.2.0", "no other release updates"),
+            ("0.2.0-rc.1", "0.2.0-rc.2", "run `lyracore update`"),
+            ("0.2.0-rc.1", "0.2.0", "run `lyracore update`"),
+            ("0.2.0-rc.2", "0.2.0-rc.1", "cannot go back"),
             ("custom-01234567", "0.1.1", "later release of its line"),
         ] {
             let tmp = TempDir::new().unwrap();

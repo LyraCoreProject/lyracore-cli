@@ -401,14 +401,6 @@ fn plan(
         Ok(answer) => serde_json::from_str::<Value>(&answer)?,
         // A publish creates the database.
         Err(Error::Http(reason)) if reason.contains("answered HTTP 404") => return Ok(None),
-        Err(Error::Http(reason)) if reason.contains("cannot change the native program kind") => {
-            return Err(Error::Process(
-                "the Realm in this folder is from LyraCore 0.1, and this LyraCore cannot run it. \
-                 Keep using the matching 0.1 Release or checkout. For a new Realm, take another \
-                 folder."
-                    .into(),
-            ))
-        }
         Err(error) => {
             let mut refusal = format!(
                 "'{database}' does not take these rules, and it keeps its old ones: {error}"
