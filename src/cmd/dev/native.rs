@@ -436,7 +436,10 @@ impl DevManager {
                 }
             }
             let (host_bin, jwt_keys) = match self.project.release() {
-                Some(release) => (release.host_bin(), native_jwt_keys(&self.project, runner)?),
+                Some(release) => {
+                    release.check_rules()?;
+                    (release.host_bin(), native_jwt_keys(&self.project, runner)?)
+                }
                 None => {
                     crate::cmd::doctor::require_python(
                         runner,
@@ -1418,6 +1421,18 @@ mod tests {
         }
         assert_eq!(dev.state.spacetime, Some(host));
         assert!(stack.calls().is_empty());
+    }
+
+    #[test]
+    fn a_damaged_release_starts_no_host_and_makes_no_data() {
+        let tmp = TempDir::new().unwrap();
+        let mut dev = DevManager::new(release_project(&tmp)).unwrap();
+        fs::remove_file(dev.project.release().unwrap().rules()).unwrap();
+        let stack = FakeStack::new();
+        let error = guarded_up(&mut dev, &stack, &FakeHttp::new()).unwrap_err();
+        assert!(error.to_string().contains("is damaged"), "{error}");
+        assert!(stack.calls().is_empty(), "{:?}", stack.rendered());
+        assert!(!dev.project.has_data());
     }
 
     #[test]
