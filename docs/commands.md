@@ -1187,9 +1187,11 @@ is in `.lyracore/native-cli.toml`. To target a separate Native Host on the same 
 A publish builds the rules as a library, copies it to `.lyracore/rules/<SHA-256>/`, asks the Host for the
 changes to the tables, and then sends the SHA-256. With several databases it asks for all of them first,
 so a refusal leaves every one on its old rules. The Host refuses a change that would lose rows. A folder
-in `.lyracore/rules/` that is whole is used again, and a damaged one is replaced. The node loads the
-library from its `LYRACORE_RULES_DIR`. `start` and `dev up` set it. For a separate node, set it to the
-absolute path of `.lyracore/rules`.
+in `.lyracore/rules/` that is whole is used again, and a damaged one is replaced. After a publish, each
+database keeps the library that it runs and the one before it. `databases.json` names them. Other
+libraries go when they are older than ten minutes. The node loads the library from its
+`LYRACORE_RULES_DIR`. `start` and `dev up` set it. For a separate node, set it to the absolute path of
+`.lyracore/rules`.
 
 `--server` requires the private publisher configuration. The URL must use
 HTTP, a numeric loopback address and a nonzero port. It cannot include credentials or a path.
@@ -1316,8 +1318,8 @@ Cargo settings. Files directly in the `tests`, `benches` or `examples` folder of
 of the rules, so saving one builds nothing. Build errors leave the running rules intact. Save again
 after fixing them.
 
-The CLI stages immutable libraries under `.lyracore/rules`, as `start` and `publish` do. Keep this
-directory with the database. The Host opens the last whole install again on restart.
+The CLI stages immutable libraries under `.lyracore/rules`, as `start` and `publish` do, and deletes
+old ones as they do. Keep this directory with the database. The Host opens the last whole install again on restart.
 Requests carry digests only. If the Host does not answer an install, the watcher sends the same
 request ID again, and the Host carries it out once. A status request waits 5 seconds and is then
 sent again on a new connection. The watcher names every step that takes longer than 3 seconds.

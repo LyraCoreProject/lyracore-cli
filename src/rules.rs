@@ -8,10 +8,12 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::env::consts;
 use std::fs::{self, File, Permissions};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 /// `rules.so` or `rules.dylib`, the name that the Host looks for.
 pub fn file_name() -> String {
@@ -161,6 +163,16 @@ fn is_placed(dir: &Path, digest: &str) -> bool {
         && file_digest(&library).is_ok_and(|found| found == digest)
 }
 
+/// Creates the folder, and keeps it for one command until the handle closes.
+fn lock(root: &Path) -> Result<File> {
+    crate::project::create_private_dir(root)?;
+    crate::project::restrict_state_dir(root)?;
+    let folder = File::open(root)?;
+    rustix::fs::flock(&folder, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(std::io::Error::from)?;
+    Ok(folder)
+}
+
 /// Copies a library, unless a good copy is there. A database keeps the receipt of its rules, so a good
 /// folder stays as it is. The Host never sees a half-written one.
 fn place(
@@ -171,16 +183,13 @@ fn place(
     build: Option<&Value>,
 ) -> Result<()> {
     let root = project.rules_dir();
-    crate::project::create_private_dir(&root)?;
-    crate::project::restrict_state_dir(&root)?;
-    // For one command at a time, until this handle closes.
-    let folder = File::open(&root)?;
-    rustix::fs::flock(&folder, rustix::fs::FlockOperation::LockExclusive)
-        .map_err(std::io::Error::from)?;
+    let folder = lock(&root)?;
     let place = root.join(digest);
     // Good rules that others can read need no new copy, and a copy can have another version.
     let _ = crate::project::restrict_state_dir(&place);
     if is_placed(&place, digest) {
+        // `forget_unnamed` spares it until the publish names it.
+        File::open(&place)?.set_modified(SystemTime::now())?;
         return Ok(());
     }
     let dir = tempfile::Builder::new()
@@ -276,6 +285,89 @@ pub(crate) fn take_over_dev_rules(project: &ProjectLayout) -> Result<()> {
     Ok(())
 }
 
+/// How long another command can need between the copy of its library and its publish.
+const UNNAMED: Duration = Duration::from_secs(600);
+
+/// Runs `publish`, which makes a database run the rules `digest`. After it, each database of this folder
+/// keeps the library that it runs and the one before it, and the others go.
+pub(crate) fn replacing<T>(
+    project: &ProjectLayout,
+    server: &str,
+    database: &str,
+    digest: &str,
+    publish: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    // A publish can fail after the Host stored the digest, so it is named before.
+    name(project, server, database, digest, usize::MAX)?;
+    let published = publish()?;
+    let cleaned = name(project, server, database, digest, 2)
+        .and_then(|named| forget_unnamed(&project.rules_dir(), &named));
+    if let Err(error) = cleaned {
+        eprintln!(
+            "Old rules stay in {}: {error}",
+            project.rules_dir().display()
+        );
+    }
+    Ok(published)
+}
+
+/// The rules that each database can hold, the last ones first.
+type Named = BTreeMap<String, Vec<String>>;
+
+/// Notes that a database holds the rules `digest`, and at most `keep` rules in all.
+fn name(
+    project: &ProjectLayout,
+    server: &str,
+    database: &str,
+    digest: &str,
+    keep: usize,
+) -> Result<Named> {
+    let root = project.rules_dir();
+    let _lock = lock(&root)?;
+    let file = root.join("databases.json");
+    let mut named: Named = match fs::read(&file) {
+        Ok(text) => serde_json::from_slice(&text).map_err(|error| {
+            Error::Process(format!(
+                "cannot read {}: {error}. Delete it. Then the libraries that it names go after the next \
+                 publish, except the new one.",
+                file.display()
+            ))
+        })?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Named::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let rules = named.entry(format!("{server}/{database}")).or_default();
+    rules.retain(|other| other != digest);
+    rules.insert(0, digest.into());
+    rules.truncate(keep);
+    let mut new = tempfile::NamedTempFile::new_in(&root)?;
+    serde_json::to_writer_pretty(&mut new, &named)?;
+    new.as_file().sync_all()?;
+    new.persist(&file).map_err(|error| error.error)?;
+    Ok(named)
+}
+
+/// Deletes the libraries that no database holds. The patches of `dev watch` are among them: a Host
+/// that runs one has it open.
+fn forget_unnamed(root: &Path, named: &Named) -> Result<()> {
+    let _lock = lock(root)?;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let found = entry.metadata()?;
+        let is_rules = found.is_dir() && name.len() == 64;
+        let held = named.values().flatten().any(|digest| *digest == name);
+        let age = found.modified()?.elapsed().unwrap_or_default();
+        // A command that died left a `.stage-` folder. A living one has the lock.
+        if name.starts_with(".stage-") || (is_rules && !held && age > UNNAMED) {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// What a publish changes in the tables of a database, if it closes the connections of clients.
 struct ClosesConnections {
     changes: String,
@@ -361,7 +453,9 @@ pub(crate) fn publish(
         println!("{}", plan.changes);
         url.push_str(&format!("&policy=BreakClients&token={}", plan.approval));
     }
-    http.publish_module(&url, token, digest.as_bytes())
+    replacing(project, server, database, digest, || {
+        http.publish_module(&url, token, digest.as_bytes())
+    })
 }
 
 /// The program that writes the schema that the Module declares. The profile does not change it.
@@ -519,6 +613,55 @@ mod tests {
         assert!(is_placed(dir, &digest));
         // A database can hold the old receipt already.
         assert_eq!(fs::read(receipt).unwrap(), before);
+    }
+
+    #[test]
+    fn a_database_keeps_the_rules_that_it_runs_and_the_ones_before() {
+        let tmp = TempDir::new().unwrap();
+        let project = checkout(&tmp);
+        let there = |digest: &String| project.rules_dir().join(digest).is_dir();
+        let staged = |text: &str| {
+            let library = tmp.path().join("rules");
+            fs::write(&library, text).unwrap();
+            stage(&project, &library, "0.2.0", None).unwrap()
+        };
+        let age = |digest: &String| {
+            let folder = File::open(project.rules_dir().join(digest)).unwrap();
+            let old = SystemTime::now() - 2 * UNNAMED;
+            folder.set_modified(old).unwrap();
+        };
+        let publish = |database: &str, digest: &String, http: &FakeHttp| {
+            publish(&project, http, "http://127.0.0.1:3000", database, digest)
+        };
+        let works = FakeHttp::new();
+        let [first, second, third, other, failed, patch, new] =
+            ["1", "2", "3", "other", "failed", "patch", "new"].map(staged);
+        fs::create_dir(project.rules_dir().join(".stage-of-a-killed-command")).unwrap();
+        publish("other", &other, &works).unwrap();
+        publish("lyracore", &first, &works).unwrap();
+        for digest in [&first, &second, &third, &other, &failed, &patch] {
+            assert!(there(digest), "another command can still publish it");
+            age(digest);
+        }
+        publish("other", &other, &works).unwrap();
+        assert!([&first, &other, &new].into_iter().all(there));
+        assert!(![&second, &third, &failed, &patch].into_iter().any(there));
+        assert!(!project
+            .rules_dir()
+            .join(".stage-of-a-killed-command")
+            .exists());
+
+        // The Host can have stored rules whose publish fails.
+        let [second, third, failed] = ["2", "3", "failed"].map(staged);
+        publish("lyracore", &second, &works).unwrap();
+        for digest in [&first, &second, &failed] {
+            age(digest);
+        }
+        publish("lyracore", &failed, &FakeHttp::refusing("lyracore?", "no")).unwrap_err();
+        assert!([&first, &second, &failed].into_iter().all(there));
+        publish("lyracore", &third, &works).unwrap();
+        assert!([&third, &failed, &other].into_iter().all(there));
+        assert!(![&first, &second].into_iter().any(there));
     }
 
     #[test]
