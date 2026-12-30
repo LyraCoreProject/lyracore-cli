@@ -653,6 +653,11 @@ would have no such table, and the Native Host refuses rules that remove one, als
 every later publish would fail. `disable` empties and moves nothing then. If you never published the
 Package, move its folder to `.lyracore/packages-disabled/` yourself.
 
+**A Custom Release refuses to disable a Package that it has built in.** Its rules contain the Package with
+or without the folder. After a Package Teardown, only rules without the Package can start it again, and a
+Release has no other rules. Disable the Package in the Source Checkout that builds the Release, and build
+a new Release.
+
 **`disable` runs Package Teardown for the other compiled Packages before it moves them.** When the Realm
 runs, `disable` calls `teardown_package` first. Teardown does these steps:
 
@@ -675,8 +680,8 @@ The off path for a Package without tables on a running Realm:
 ./lyracore client sync                   # only when the Package ships client content
 ```
 
-`packages enable` followed by `packages apply` brings the Package back fresh: empty tables and default
-Package Config. Its Dormant Characters stay as they are, and the Package creates new ones.
+After that `packages apply`, `packages enable` and a second `packages apply` bring the Package back fresh:
+empty tables and default Package Config. Its Dormant Characters stay as they are, and the Package creates new ones.
 
 **`packages remove NAME` deletes, so it has gates.** It requires the Package to be disabled already,
 and points at `packages disable` when it is not: the build has to stop compiling a Package before

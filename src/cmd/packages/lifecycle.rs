@@ -14,8 +14,9 @@
 //! once more on each. Teardown deletes the Package's data, so `disable` asks first, the way `remove`
 //! does. `enable` destroys nothing and does not ask.
 //!
-//! In a Source Checkout, the next build has no table of a disabled Package, and the Host refuses rules
-//! that remove a table. So `disable` refuses a Package with tables there, before it empties them.
+//! The next build has no table of a disabled Package, and the Host refuses rules that remove a table.
+//! So `disable` refuses a Package with tables, before it empties them. A Custom Release keeps the rules
+//! that it was built with, so `disable` refuses a Package there that they contain.
 //!
 //! `remove` is the one that deletes, so it is the one with gates. It requires the Package to be
 //! disabled already, because the build must stop compiling a Package before the folder goes. It
@@ -98,14 +99,21 @@ pub fn disable(project: &ProjectLayout, realm: &Realm, name: &str, yes: bool) ->
         )));
     }
 
+    if project
+        .release()
+        .is_some_and(|release| release.compiles_in(name.as_str()))
+    {
+        return Err(Error::Usage(format!(
+            "cannot disable '{0}': this Custom Release has its Rust built in, so it runs with or \
+             without its folder. After a Package Teardown, only rules without the Package can start it \
+             again. Disable '{0}' in the Source Checkout that builds the Release, and build a new one. \
+             Nothing was changed.",
+            name.as_str()
+        )));
+    }
     let review = TrustReview::scan(&project.root, &package.dir)?;
-    let compiled = project.release().map_or_else(
-        || package.dir.join("src/mod.rs").is_file(),
-        |release| release.compiles_in(name.as_str()),
-    );
-    // A Release keeps the rules that it was built with.
-    let leaves_the_rules = compiled && project.release().is_none();
-    if leaves_the_rules && !review.tables.is_empty() && project.has_data() {
+    let compiled = project.release().is_none() && package.dir.join("src/mod.rs").is_file();
+    if compiled && !review.tables.is_empty() && project.has_data() {
         return Err(tables_stay(project, &package, &review.tables));
     }
     if compiled
@@ -691,6 +699,40 @@ pub(crate) mod tests {
             project.packages_dir().join("my-package").is_dir(),
             "the near miss must not be moved: {error}"
         );
+    }
+
+    #[test]
+    fn a_custom_release_keeps_the_package_that_it_has_built_in() {
+        use crate::release::tests::{manifest, release};
+        let tmp = TempDir::new().unwrap();
+        let mut manifest = manifest();
+        manifest.packages = vec!["greeter".into()];
+        let release = release(&tmp.path().join("release"), &manifest);
+        let folder = crate::cmd::init::run(&tmp.path().join("realm"), Some(&release)).unwrap();
+        let project = ProjectLayout::from_project_folder(&folder, release).unwrap();
+        for folder in ["greeter/src", "scripts/data"] {
+            std::fs::create_dir_all(project.packages_dir().join(folder)).unwrap();
+        }
+        let rust = project.packages_dir().join("greeter/src/mod.rs");
+        std::fs::write(&rust, "pub fn install() {}\n").unwrap();
+        let stack = with_stack(&project);
+        let http = FakeHttp::new();
+        let realm = Realm {
+            runner: &stack.runner(),
+            inspector: &stack.inspector(),
+            http: &http,
+            prompt: &Answer("yes"),
+        };
+
+        let error = disable(&project, &realm, "greeter", true)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("build a new one"), "{error}");
+        assert!(http.requests().is_empty(), "{:?}", http.requests());
+        assert!(rust.is_file());
+        disable(&project, &realm, "scripts", true).unwrap();
+        assert!(project.packages_disabled_dir().join("scripts").is_dir());
     }
 
     #[test]
