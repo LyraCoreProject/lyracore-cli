@@ -1067,9 +1067,12 @@ mod tests {
         }
 
         fn publish_module(&self, url: &str, bearer: &str, module: &[u8]) -> Result<()> {
+            fs::create_dir_all(self.data.parent().unwrap()).unwrap();
             fs::write(&self.data, "new data").unwrap();
             if self.then == Publish::FailsAndLocksTheData {
-                *self.lock.borrow_mut() = Some(lock(&self.data.with_file_name("spacetime.pid")));
+                *self.lock.borrow_mut() = Some(lock(
+                    &self.data.ancestors().nth(3).unwrap().join("spacetime.pid"),
+                ));
             }
             match self.then {
                 Publish::Works
@@ -1171,7 +1174,7 @@ mod tests {
                 then,
                 stack: self.stack.clone(),
                 state_file: self.state_dir().join("state.json"),
-                data: self.data(),
+                data: self.database().join("commitlog"),
                 lock: RefCell::new(None),
             };
             let inspector = self.stack.inspector();
@@ -1262,12 +1265,20 @@ mod tests {
             self.folder.join(".lyracore")
         }
 
+        fn database(&self) -> PathBuf {
+            self.state_dir().join("native-data/replicas/1")
+        }
+
+        /// A file of the database. The fake Host makes no database, so this does if the Host ran.
         fn data(&self) -> PathBuf {
-            self.state_dir().join("native-data/commitlog")
+            if self.state_dir().join("native-data").exists() {
+                fs::create_dir_all(self.database()).unwrap();
+            }
+            self.database().join("commitlog")
         }
 
         fn saved(&self, name: &str) -> String {
-            let file = format!("backups/{name}/native-data/commitlog");
+            let file = format!("backups/{name}/native-data/replicas/1/commitlog");
             fs::read_to_string(self.state_dir().join(file)).unwrap()
         }
 
@@ -1680,7 +1691,9 @@ mod tests {
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.to_string_lossy().contains("given-up-"))
-            .filter_map(|path| fs::read_to_string(path.join("native-data/commitlog")).ok())
+            .filter_map(|path| {
+                fs::read_to_string(path.join("native-data/replicas/1/commitlog")).ok()
+            })
             .collect();
         found.sort();
         found
@@ -2128,26 +2141,69 @@ mod tests {
 
     #[test]
     fn an_update_without_the_token_file_changes_nothing() {
-        let realm = Realm::running(ClientBind::Loopback);
-        let project = realm.project("0.1.0");
-        let config = fs::read(project.native_cli_config()).unwrap();
-        fs::remove_file(project.token_file()).unwrap();
-        let half = realm.state_dir().join("backups/update/half");
-        fs::create_dir_all(&half).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        // The publisher configuration: as it was, not readable, gone.
+        for (mode, advice) in [
+            (Some(0o600), "write the file again"),
+            (Some(0o200), "backups/update/native-owner-token"),
+            (None, "backups/update/native-owner-token"),
+        ] {
+            let realm = Realm::running(ClientBind::Loopback);
+            let project = realm.project("0.1.0");
+            // The copy of an update that stopped before it changed something.
+            let left = Backup::of(&project);
+            left.make(false).unwrap();
+            let last = left.copy().join("native-owner-token");
+            let token = fs::read(&last).unwrap();
+            fs::remove_file(project.token_file()).unwrap();
+            let config = project.native_cli_config();
+            match mode {
+                Some(mode) => fs::set_permissions(&config, fs::Permissions::from_mode(mode)),
+                None => fs::remove_file(&config),
+            }
+            .unwrap();
 
-        for check in [true, false] {
-            let error = realm
-                .update_on(&FakeMachine::new(), "0.1.1", Publish::Works, check)
-                .unwrap_err();
-            assert!(error.to_string().contains("no Operator token"), "{error}");
+            for check in [true, false] {
+                let error = realm
+                    .update_on(&FakeMachine::new(), "0.1.1", Publish::Works, check)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("no Operator token"), "{error}");
+                assert!(error.contains(advice), "{error}");
+            }
+            copy_step_before_download(&realm.project("0.1.1"), &FakeMachine::new()).unwrap_err();
+
+            assert!(realm.stack.terminated().is_empty());
+            assert!(realm.old_starts().is_empty());
+            assert_eq!(fs::read(last).unwrap(), token);
+            assert_eq!(realm.made_by(), "0.1.0");
+            assert_eq!(config.exists(), mode.is_some());
+
+            // The command in the message is all that the Operator needs.
+            let error = realm.update("0.1.1", Publish::Works).unwrap_err();
+            let error = error.to_string();
+            let (_, command) = error.rsplit_once("again:\n").unwrap();
+            let mut shell = std::process::Command::new("sh");
+            assert!(shell.args(["-c", command]).status().unwrap().success());
+            // The Host ends the file without a line break.
+            assert_eq!(fs::read(project.token_file()).unwrap().trim_ascii(), token);
+            realm.update("0.1.1", Publish::Works).unwrap();
+            realm.assert_updated("0.1.1");
         }
-        copy_step_before_download(&realm.project("0.1.1"), &FakeMachine::new()).unwrap_err();
+    }
 
-        assert!(realm.stack.terminated().is_empty());
-        assert!(realm.old_starts().is_empty());
-        assert!(half.exists());
-        assert_eq!(realm.made_by(), "0.1.0");
-        assert_eq!(fs::read(project.native_cli_config()).unwrap(), config);
+    #[test]
+    fn a_realm_whose_first_start_failed_is_still_updated() {
+        let realm = Realm::never_started();
+        // The first start made the folder of the data, and the Host never wrote a token.
+        fs::create_dir(realm.state_dir().join("native-data")).unwrap();
+        for check in [true, false] {
+            realm
+                .update_on(&FakeMachine::new(), "0.1.1", Publish::Works, check)
+                .unwrap();
+        }
+        assert_eq!(realm.made_by(), "0.1.1");
+        assert!(realm.project("0.1.1").token_file().is_file());
     }
 
     #[test]
@@ -2174,20 +2230,42 @@ mod tests {
 
     #[test]
     fn a_rollback_without_the_token_file_does_not_start_the_old_release() {
+        for config_is_gone in [false, true] {
+            let realm = Realm::running(ClientBind::Loopback);
+            realm.update_that_dies("0.1.1");
+            let project = realm.project("0.1.1");
+            let copy = realm.state_dir().join("backups/update");
+            fs::rename(copy.join("restore"), copy.join("failed")).unwrap();
+            // The copy of an earlier `lyracore update` can lack the token.
+            fs::remove_file(copy.join("native-owner-token")).unwrap();
+            fs::remove_file(project.token_file()).unwrap();
+            if config_is_gone {
+                fs::remove_file(project.native_cli_config()).unwrap();
+            }
+
+            let error = realm.update("0.1.1", Publish::Works).unwrap_err();
+
+            assert!(error.to_string().contains("no Operator token"), "{error}");
+            realm.assert_back_at_the_old_release();
+            assert!(realm.old_starts().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_rollback_brings_the_token_file_back_and_starts_the_old_release() {
         let realm = Realm::running(ClientBind::Loopback);
         realm.update_that_dies("0.1.1");
         let project = realm.project("0.1.1");
         let copy = realm.state_dir().join("backups/update");
         fs::rename(copy.join("restore"), copy.join("failed")).unwrap();
-        // The copy of an earlier `lyracore update` can lack the token.
-        fs::remove_file(copy.join("native-owner-token")).unwrap();
+        let token = fs::read(copy.join("native-owner-token")).unwrap();
         fs::remove_file(project.token_file()).unwrap();
 
-        let error = realm.update("0.1.1", Publish::Works).unwrap_err();
+        realm.update("0.1.1", Publish::Works).unwrap_err();
 
-        assert!(error.to_string().contains("no Operator token"), "{error}");
         realm.assert_back_at_the_old_release();
-        assert!(realm.old_starts().is_empty());
+        assert_eq!(fs::read(project.token_file()).unwrap(), token);
+        assert_eq!(realm.old_starts(), ["start"]);
     }
 
     #[test]

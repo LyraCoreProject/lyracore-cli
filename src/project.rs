@@ -446,6 +446,16 @@ impl ProjectLayout {
         self.data_dir().exists()
     }
 
+    /// Whether the Realm has a database. Only a publish makes one, and the Operator's token is always older.
+    /// A first start that failed leaves `native-data` without one.
+    pub(crate) fn has_database(&self) -> Result<bool> {
+        match std::fs::read_dir(self.data_dir().join("replicas")) {
+            Ok(mut databases) => Ok(databases.next().is_some()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// The patched SpacetimeDB checkout the Native Host builds from.
     pub fn host_checkout(&self) -> PathBuf {
         self.state_dir.join("native-host/SpacetimeDB")

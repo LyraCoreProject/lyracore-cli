@@ -1265,6 +1265,7 @@ mod tests {
                     .unwrap();
             }
             fs::remove_file(dev.project.token_file()).unwrap();
+            fs::create_dir_all(dev.project.data_dir().join("replicas/1")).unwrap();
             let calls = stack.calls().len();
 
             let mut again = DevManager::new(dev.project).unwrap();

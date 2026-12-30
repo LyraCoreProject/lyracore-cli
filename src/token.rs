@@ -86,30 +86,45 @@ fn publisher_token_is_readable(project: &crate::project::ProjectLayout) -> bool 
     token.is_some_and(|token| token.len() >= MIN_TOKEN_LEN && token.chars().all(plain))
 }
 
-/// Refuses what would start the Realm and replace the saved Operator. Without the token file, the Host
-/// makes a new Operator, who does not own the Realm.
+/// Refuses what would start a Realm that has a database, but no token file. The Host would make a new
+/// Operator, who does not own the Realm. The other copies of the token only decide what this advises.
 pub(crate) fn require_kept(project: &crate::project::ProjectLayout) -> Result<()> {
-    if read_store(&project.token_file()).is_some() || !publisher_holds_token(project) {
+    use crate::cmd::packages::shell_quote;
+    let file = project.token_file();
+    if read_store(&file).is_some() || !project.has_database()? {
         return Ok(());
     }
-    let [token, config] = [project.token_file(), project.native_cli_config()]
-        .map(|path| crate::cmd::packages::shell_quote(&path));
-    let again = if publisher_token_is_readable(project) {
+    let (token, config) = (shell_quote(&file), project.native_cli_config());
+    let backup = ["update", "previous"]
+        .map(|copy| {
+            let copy = project.state_dir.join("backups").join(copy);
+            copy.join("native-owner-token")
+        })
+        .into_iter()
+        .find(|copy| read_store(copy).is_some());
+    let advice = if publisher_token_is_readable(project) {
         // It writes nothing if it finds no token.
         format!(
-            ", or write it again:\n      (umask 077; token=$(sed -n \"s/^[[:space:]]*spacetimedb_token\
-             [[:space:]]*=[[:space:]]*[\\\"']\\([[:alnum:]_.-]*\\)[\\\"'].*/\\1/p\" {config}); \
-             [ -n \"$token\" ] && echo \"$token\" > {token})"
+            "write the file again:\n      (umask 077; token=$(sed -n \"s/^[[:space:]]*spacetimedb_token\
+             [[:space:]]*=[[:space:]]*[\\\"']\\([[:alnum:]_.-]*\\)[\\\"'].*/\\1/p\" {}); \
+             [ -n \"$token\" ] && echo \"$token\" > {token})",
+            shell_quote(&config)
+        )
+    } else if let Some(backup) = backup {
+        format!(
+            "take the file from the backup again:\n      cp -p {} {token}",
+            shell_quote(&backup)
         )
     } else {
-        ".".into()
+        format!(
+            "restore the file from a copy of your own. If {} exists, it can hold the token too.",
+            config.display()
+        )
     };
     Err(Error::Usage(format!(
-        "{} holds no Operator token, but {} still has the one that owns this Realm. A start now would \
-         replace it with a new Operator, who does not own the Realm. Before you start it, restore the \
-         token file from a copy{again}",
-        project.token_file().display(),
-        project.native_cli_config().display(),
+        "{} holds no Operator token, and this Realm has a database. A start now would make a new Operator, \
+         who does not own the Realm. Before you start it, {advice}",
+        file.display(),
     )))
 }
 
@@ -200,6 +215,10 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let project = project(&tmp);
         std::fs::create_dir_all(&project.state_dir).unwrap();
+        // Without a database, the first start makes the token.
+        std::fs::write(project.native_cli_config(), "spacetimedb_token = \"\"").unwrap();
+        require_kept(&project).unwrap();
+        std::fs::create_dir_all(project.state_dir.join("native-data/replicas/1")).unwrap();
         let refusal = || require_kept(&project).unwrap_err().to_string();
         let run = |message: &str| {
             let (_, command) = message.rsplit_once("again:\n").unwrap();
