@@ -887,7 +887,7 @@ function welcome(event: PlayerLoginEvent): void {
 events.player.onLogin(welcome);
 ```
 
-In 0.1, `scripts/*.lua` files with the same registration still build. LyraCore 0.2 removes them, so
+In 0.1, `scripts/*.lua` files with the same registration still build. LyraCore 0.3 removes them, so
 write new scripts in TypeScript.
 
 Each file has one Event Binding. Registration selects the function the Invocation calls with its
@@ -900,7 +900,7 @@ sources and the Script Artifact. Removed entries stay in the ledger so a later s
 reuse their IDs. The Runtime Script name is `<package>.<file stem>`, so renaming the handler keeps
 its name and ID.
 
-The builder still accepts legacy `@event` and `@id` Script Directives for migration, until 0.2. It
+The builder still accepts legacy `@event` and `@id` Script Directives for migration, until 0.3. It
 preserves IDs from those directives or an existing Script Artifact with the same Runtime Script name. New
 sources use typed registration and let the toolchain manage IDs. Optional `@priority` and
 `@enabled` directives default to 0 and true. Use `//` comments in TypeScript and `--` in Lua.
