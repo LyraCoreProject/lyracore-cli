@@ -1239,7 +1239,8 @@ addresses. The Host owns all three listeners.
 
 A checkout of LyraCore 0.1 has no native rules: `module/examples/native_schema.rs` is missing. This CLI
 refuses it before it builds, starts or writes something, and names the way out: the CLI that the checkout
-pins, or a newer checkout. Only `update` runs there, because it gets that CLI.
+pins, or a newer checkout. `update` runs there, because it gets that CLI. `dev down`, `dev status` and
+`dev logs` run there too, because the Realm can still run when you check out an older commit.
 
 Startup runs preflight, publishes one Shard named `lyracore`, claims the Operator, installs its
 GUID range and sets the Realm address. It checks for an actual WoW world authentication

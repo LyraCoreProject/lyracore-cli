@@ -536,8 +536,19 @@ impl Command {
                 "`lyracore {name}` runs a Release's project folder. In a Source Checkout, use \
                  `{checkout}`."
             ))),
-            // An old checkout can still get its own CLI.
-            (_, false) if !matches!(self, Command::Update { .. }) => project.require_native_rules(),
+            // A checkout that lost its native rules can still have a Realm that runs. And one of 0.1 can
+            // get its own CLI.
+            (_, false)
+                if !matches!(
+                    self,
+                    Command::DevDown { .. }
+                        | Command::DevStatus
+                        | Command::DevLogs { .. }
+                        | Command::Update { .. }
+                ) =>
+            {
+                project.require_native_rules()
+            }
             _ => Ok(()),
         }
     }
@@ -1232,7 +1243,7 @@ mod tests {
     }
 
     #[test]
-    fn a_checkout_without_native_rules_is_refused_and_can_still_update_its_cli() {
+    fn a_checkout_without_native_rules_can_only_stop_its_realm_and_update_its_cli() {
         let tmp = tempfile::TempDir::new().unwrap();
         std::fs::write(tmp.path().join("Cargo.toml"), "[workspace]\n").unwrap();
         // LyraCore 0.1.1 has a Native Host too. It runs a WASM Module.
@@ -1251,9 +1262,14 @@ mod tests {
             assert_eq!(error.exit_code(), crate::error::EXIT_USAGE, "{args:?}");
             assert!(error.to_string().contains("has no native rules"), "{error}");
         }
-        command(&["update"])
-            .check_place(&project, "update")
-            .unwrap();
+        for args in [
+            &["dev", "down"][..],
+            &["dev", "status"],
+            &["dev", "logs"],
+            &["update"],
+        ] {
+            command(args).check_place(&project, args[0]).unwrap();
+        }
         ProjectLayout::native_rules_for_test(tmp.path());
         for args in every {
             command(args).check_place(&project, args[0]).unwrap();
