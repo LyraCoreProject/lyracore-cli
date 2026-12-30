@@ -334,7 +334,9 @@ def run(cli, root):
 
     def forgets():
         """How often the Host made the rules forget all, by cause."""
-        with urllib.request.urlopen(f"http://127.0.0.1:{host.http_port}/v1/metrics", timeout=30) as answer:
+        url = f"http://127.0.0.1:{host.http_port}/v1/metrics"
+        metrics = urllib.request.Request(url, headers={"Authorization": "Bearer " + host.token})
+        with urllib.request.urlopen(metrics, timeout=30) as answer:
             lines = answer.read().decode().splitlines()
         counts = Counter()
         for line in lines:
