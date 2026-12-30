@@ -428,6 +428,7 @@ impl DevManager {
             current,
             ComponentStatus::Healthy | ComponentStatus::Starting
         ) {
+            self.require_local_address(inspector)?;
             for port in [ProjectLayout::LOGON_PORT, ProjectLayout::WORLD_PORT] {
                 if inspector.serving(&self.bind.host(), port) {
                     return Err(Error::Process(format!(
@@ -644,7 +645,7 @@ impl DevManager {
     }
 
     fn warn_lan(&self) {
-        if matches!(self.bind, ClientBind::Lan(_)) {
+        if self.bind.option().is_some() {
             println!("Other devices on this network can now reach the Realm.");
             println!("LyraCore 0.1 must not be reachable from the internet. See the LAN play page in the documentation.");
         }
@@ -2014,6 +2015,34 @@ mod tests {
             error.to_string().contains("authentication challenge"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn an_address_that_this_machine_does_not_have_starts_nothing() {
+        for bind in [
+            ClientBind::parse_lan("192.168.1.20").unwrap(),
+            ClientBind::parse_vpn("100.101.102.103").unwrap(),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let mut dev = DevManager::new(project(&tmp)).unwrap();
+            let host = bind.host();
+            let stack = FakeStack::new().without_address(&host);
+            let error = dev
+                .up(
+                    &stack.runner(),
+                    &stack.inspector(),
+                    &FakeHttp::new(),
+                    bind,
+                    Topology::Single,
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("{host} is not an address of this machine")),
+                "{error}"
+            );
+            assert!(stack.calls().is_empty(), "{:?}", stack.calls());
+        }
     }
 
     #[test]

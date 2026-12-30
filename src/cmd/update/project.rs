@@ -666,8 +666,8 @@ impl Update<'_> {
         let mut command = CommandSpec::new(launcher.to_string_lossy())
             .arg("start")
             .cwd(&self.project.root);
-        if let ClientBind::Lan(ip) = ClientBind::from_recorded(client_host) {
-            command = command.arg("--lan").arg(ip.to_string());
+        if let Some((option, ip)) = ClientBind::from_recorded(client_host).option() {
+            command = command.arg(option).arg(ip.to_string());
         }
         match self.tools.runner.run_streaming(&command) {
             Ok(()) => format!("The Realm runs again with LyraCore {}.", from.release),
@@ -759,7 +759,7 @@ impl Update<'_> {
                     .and_then(|cgroup| Service::of(&cgroup));
                 match service {
                     Some(service) => Err(service.refusal(&owner(self.project)?)),
-                    None => Ok(()),
+                    None => self.require_recorded_address(),
                 }
             }
             None => {
@@ -859,6 +859,17 @@ impl Update<'_> {
 
     fn state(&self) -> Result<RuntimeState> {
         RuntimeState::load(&self.project.state_file())
+    }
+
+    fn require_recorded_address(&self) -> Result<()> {
+        match ClientBind::from_recorded(&self.state()?.client_host).option() {
+            Some((_, ip)) if !self.tools.inspector.has_address(ip) => Err(Error::Process(format!(
+                "the update has to start this Realm again on {ip}, which is not an address of this \
+                 machine now. If it is a VPN address, connect the VPN first. If the address is gone for \
+                 good, run `lyracore stop`, then update. Nothing was changed."
+            ))),
+            _ => Ok(()),
+        }
     }
 
     /// The PID of the Host that this folder started, if it runs.
@@ -1410,6 +1421,43 @@ mod tests {
         assert_eq!(realm.spawns(), 2);
         assert_eq!(realm.stack.terminated().len(), 1);
         assert!(realm.old_starts().is_empty());
+    }
+
+    #[test]
+    fn a_realm_on_a_vpn_address_keeps_it_through_an_update_and_a_return() {
+        const VPN: &str = "100.101.102.103";
+        let realm = Realm::running(ClientBind::parse_vpn(VPN).unwrap());
+
+        realm.update("0.1.1", Publish::Fails).unwrap_err();
+        assert_eq!(realm.old_starts(), [format!("start --vpn {VPN}")]);
+
+        let realm = Realm::running(ClientBind::parse_vpn(VPN).unwrap());
+        realm.update("0.1.1", Publish::Works).unwrap();
+        assert_eq!(realm.state().client_host, VPN);
+    }
+
+    #[test]
+    fn a_running_realm_whose_address_is_gone_is_refused_before_it_stops() {
+        for bind in [
+            ClientBind::parse_lan(LAN).unwrap(),
+            ClientBind::parse_vpn("100.101.102.103").unwrap(),
+        ] {
+            let host = bind.host();
+            let realm = Realm::running(bind);
+            let stack = realm.stack.clone().without_address(&host);
+            let realm = Realm { stack, ..realm };
+            for check in [true, false] {
+                let error = realm
+                    .update_on(&FakeMachine::new(), "0.1.1", Publish::Works, check)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains(&host), "{error}");
+                assert!(error.contains("Nothing was changed"), "{error}");
+            }
+            assert!(realm.stack.terminated().is_empty());
+            assert!(realm.state().spacetime.is_some());
+            assert_eq!(realm.made_by(), "0.1.0");
+        }
     }
 
     #[test]
