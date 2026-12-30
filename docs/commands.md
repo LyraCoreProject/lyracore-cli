@@ -121,9 +121,12 @@ The update first selects a Release:
 - `--version VERSION` selects a Release. `--prerelease` also considers prereleases.
 
 0.2 is not out yet. When it is, `lyracore update` offers it to a 0.1 Realm that is up to date. The Realm
-keeps its database when it moves to 0.2. The step that moves it is not built yet: this LyraCore refuses the
-folder of a 0.1 Realm and changes nothing, and a Source Checkout of 0.2 refuses its data in the same way. So
-keep the 0.1 Release that `project.json` names, or the 0.1 checkout. `lyracore start` goes on using it.
+keeps its database when it moves to 0.2. LyraCore 0.2 takes over a Realm from 0.1.2 on. An older one moves to
+the last 0.1 release first, which repairs its old rows.
+
+A Realm that runs a release candidate, such as 0.2.0-rc.1, can go on to later candidates and to 0.2.0. No
+release updates the Realm of another test build of 0.2.0, such as 0.2.0-dev.1, and the update says so before
+it moves a Realm there. In 0.1, this also holds for its release candidates.
 
 Read the release notes of 0.2 before you answer the offer. Type `yes` to download 0.2, or pass `--yes` in a
 script. If you already downloaded 0.2, `lyracore update` asks before opening it again. `--version 0.2.0`
@@ -145,7 +148,7 @@ on running. If the update dies, the next download deletes what is left. As in th
 For an update within the line, the link `~/.local/bin/lyracore` moves to the selected Release if it
 leads to an earlier or deleted Release in the same `releases/` directory. With `--check`, the update
 names the Release and checks free disk for the copy and the start. The download needs space too.
-When 0.1 opens 0.2, `lyracore start` goes on using 0.1.
+When 0.1 opens 0.2, `lyracore start` still uses 0.1 until 0.2 moves the Realm.
 
 ##### Move the Realm
 
@@ -167,6 +170,17 @@ When 0.1 opens 0.2, `lyracore start` goes on using 0.1.
 7. It keeps the copy as `.lyracore/backups/previous/`, which replaces the one from the update before, and
    leaves the Realm running or stopped as it was.
 
+From 0.1 to 0.2, the database also gets other rules, because 0.2 has no Module. The Host of 0.2 does this
+with its command `convert`, while the Realm is stopped:
+
+- Between steps 2 and 3, it tries the new rules on every Shard and saves nothing. If a Shard does not take
+  them, for example because a Package that is missing in 0.2 has rows there, the update names the tables and
+  starts the old Release again. Nothing has changed, and no copy was made.
+- Between steps 3 and 4, it puts the rules into one Shard after the other. All rows stay. If that fails, the
+  update puts the copy back. This also holds for a later run, because nobody can have played before step 4.
+
+Each call can take a minute, because the Host first reads the tables from the old Module.
+
 If step 4, 5 or 6 fails, the update stops the Host, puts the copy back and starts the old Release if the
 Realm ran before. The data that the update left goes to `.lyracore/backups/failed/`, or to `failed-2/` and
 so on if such a folder exists. No update deletes it, because players can have been in it. The next update
@@ -182,6 +196,7 @@ the folder too.
 | --- | --- | --- |
 | Before or in step 2 | The data is untouched | It begins again. `lyracore start` with the old Release works too |
 | In step 3 | The data is untouched, with a copy | The same. It deletes that copy and makes a new one |
+| From 0.1 to 0.2, before step 4 | Some Shards with the new rules, and the complete copy | It converts the other Shards and goes on. If that fails, it puts the copy back |
 | In step 4 or 5, or before step 6 is complete | Data that the new Release and players can have changed, and the complete copy | It goes on from step 4. If a step fails, the data stays as it is |
 | In step 7 | The updated Realm, with the copy under one of its two names | It finishes the step |
 | While it put the copy back | Each part is in `.lyracore/` or still in the copy | It puts the rest back |

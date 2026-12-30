@@ -10,6 +10,7 @@ use crate::http::HttpClient;
 use crate::proc::{CommandSpec, ProcessInspector, ProcessRunner};
 use crate::project::{ClientBind, Component, ProjectLayout};
 use crate::release::Release;
+use crate::rules;
 use crate::state::RuntimeState;
 use crate::{Error, Result};
 use rustix::fs::FlockOperation;
@@ -72,6 +73,9 @@ struct Journal {
     running: bool,
     client_host: String,
     copied: Vec<String>,
+    /// The database can still have the rules of the line before, so nobody has played yet.
+    #[serde(default)]
+    converts: bool,
 }
 
 impl Journal {
@@ -329,14 +333,16 @@ impl Update<'_> {
     fn begin(&self) -> Result<()> {
         let from = ProjectRecord::read(&self.project.root)?;
         let to = &self.release.manifest.version;
-        match from.fit(self.release) {
-            Fit::Updates => {}
+        let fit = from.fit(self.release);
+        match fit {
+            Fit::Updates | Fit::Converts => {}
             Fit::Runs => {
                 println!("This folder already runs LyraCore {to}, the Release that is installed.");
                 return Ok(());
             }
             fit => return Err(refusal(&from, to, fit)),
         }
+        let converts = fit == Fit::Converts;
         self.release.check_rules()?;
         require_ready(self.project)?;
         self.backup.discard()?;
@@ -375,7 +381,13 @@ impl Update<'_> {
                 return Err(self.nothing_updated(&error, &from, running, &client_host));
             }
         }
-        let journal = match self.copy(clone, running, &client_host) {
+        if converts {
+            // Before the copy, which can take long.
+            if let Err(error) = self.convert(true) {
+                return Err(self.nothing_updated(&error, &from, running, &client_host));
+            }
+        }
+        let journal = match self.copy(clone, running, &client_host, converts) {
             Ok(journal) => journal,
             Err(error) => {
                 let error = match self.drop_copy() {
@@ -451,8 +463,21 @@ impl Update<'_> {
             && self.backup.is_untouched_or_returned(&journal.copied)?)
     }
 
-    /// A failure in the first run puts the copy back. In a later run the data stays.
+    /// A failure in the first run puts the copy back. In a later run the data stays, unless the database
+    /// did not have its new rules yet.
     fn forward(&self, journal: &Journal, resumed: bool) -> Result<()> {
+        if journal.converts {
+            let converted = Journal {
+                converts: false,
+                ..journal.clone()
+            };
+            if let Err(error) = self
+                .convert(false)
+                .and_then(|()| self.write_journal(&converted))
+            {
+                return Err(self.undo(journal, &error));
+            }
+        }
         let mut left = None;
         let moved = self.open(journal).and_then(|()| {
             match self.update_content() {
@@ -483,6 +508,34 @@ impl Update<'_> {
             Ok(()) => error,
             Err(finish) => format!("{error}\n{finish}"),
         }))
+    }
+
+    /// Puts the new rules into the database of a Realm of the line before, or only asks whether it takes
+    /// them. The Host skips a Shard that has them, so a second run finishes the first.
+    fn convert(&self, check: bool) -> Result<()> {
+        // For `lyracore start`. The Host has its own lock.
+        let _starting = self.lock_start()?;
+        let digest = rules::prepare(self.project, self.tools.runner)?;
+        println!(
+            "{} the Realm's database. This can take a minute.",
+            if check { "Checking" } else { "Converting" }
+        );
+        let mut command =
+            CommandSpec::new(self.release.host_bin().to_string_lossy()).arg("convert");
+        if check {
+            command = command.arg("--check");
+        }
+        command = command
+            .arg("--data-dir")
+            .arg(self.project.data_dir().to_string_lossy())
+            .arg("--rules")
+            .arg(digest)
+            .env(
+                "LYRACORE_RULES_DIR",
+                self.project.rules_dir().to_string_lossy(),
+            )
+            .cwd(&self.project.root);
+        self.tools.runner.run_streaming(&command)
     }
 
     /// Publishes the Module, repairs the data and lets players in.
@@ -702,8 +755,9 @@ impl Update<'_> {
         }
         let from = ProjectRecord::read(&self.project.root)?;
         let to = &self.release.manifest.version;
-        match from.fit(self.release) {
-            Fit::Updates => {}
+        let fit = from.fit(self.release);
+        match fit {
+            Fit::Updates | Fit::Converts => {}
             Fit::Runs => {
                 println!("This folder already runs LyraCore {to}, the Release that is installed.");
                 return Ok(());
@@ -726,7 +780,16 @@ impl Update<'_> {
         if host.is_some() {
             steps.push("Stop the Realm, which saves every Character.".to_owned());
         }
+        if fit == Fit::Converts {
+            steps.push(format!(
+                "Check that the Realm's database takes the rules of LyraCore {to}. If not, everything \
+                 stays as it is. This check cannot say so now, because the Realm must be stopped for it."
+            ));
+        }
         steps.push(copy_step);
+        if fit == Fit::Converts {
+            steps.push("Put these rules into the database, which keeps its rows.".into());
+        }
         steps.push(format!(
             "Start the Realm with LyraCore {to}, which publishes its Module and repairs the data."
         ));
@@ -788,7 +851,13 @@ impl Update<'_> {
         }
     }
 
-    fn copy(&self, clone: bool, running: bool, client_host: &str) -> Result<Journal> {
+    fn copy(
+        &self,
+        clone: bool,
+        running: bool,
+        client_host: &str,
+        converts: bool,
+    ) -> Result<Journal> {
         // The first is for `lyracore start`, which can run before a Host does.
         let _starting = self.lock_start()?;
         let _lock = self.backup.lock_data()?;
@@ -803,6 +872,7 @@ impl Update<'_> {
             running,
             client_host: client_host.to_owned(),
             copied: self.backup.make(clone)?,
+            converts,
         };
         self.write_journal(&journal)?;
         // Under both locks, so that the old Release cannot start between the copy and this.
@@ -1144,6 +1214,37 @@ mod tests {
                 .down(&realm.stack.runner(), &realm.stack.inspector(), false)
                 .unwrap();
             realm
+        }
+
+        /// A Realm of the last 0.1 release, with 0.2.0 installed too.
+        fn of_the_line_before(self) -> Self {
+            install_launcher(
+                &self.tmp.path().join("releases/0.2.0"),
+                &Manifest {
+                    version: "0.2.0".into(),
+                    core_commit: "d".repeat(40),
+                    ..manifest()
+                },
+            );
+            let port = ProjectRecord::read(&self.folder).unwrap().http_port;
+            self.write_record(&ProjectRecord::of(&self.release("0.1.2"), port));
+            self
+        }
+
+        /// The calls that convert the data, start a Host or start the old Release.
+        fn moves(&self) -> Vec<&'static str> {
+            let kinds = [
+                ("convert --check --data-dir", "check"),
+                ("convert --data-dir", "convert"),
+                ("spacetimedb-standalone start", "start"),
+                ("releases/0.1.2/bin/lyracore start", "old start"),
+            ];
+            let calls = self.stack.rendered();
+            calls
+                .iter()
+                .filter_map(|call| kinds.iter().find(|(needle, _)| call.contains(needle)))
+                .map(|(_, kind)| *kind)
+                .collect()
         }
 
         fn release(&self, version: &str) -> Release {
@@ -2056,6 +2157,7 @@ mod tests {
             running: false,
             client_host: String::new(),
             copied: Vec::new(),
+            converts: false,
         };
         let error = update.open(&journal).unwrap_err().to_string();
         assert!(error.contains("another command started"), "{error}");
@@ -2297,8 +2399,147 @@ mod tests {
                 .update_on(&FakeMachine::new(), "0.2.0", Publish::Works, check)
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("later release of its line"), "{error}");
+            assert!(error.contains("last 0.1 release first"), "{error}");
         }
         assert_eq!(realm.spawns(), 1);
+    }
+
+    #[test]
+    fn a_realm_of_0_1_gets_the_new_rules_before_its_start() {
+        let realm = Realm::running(ClientBind::Loopback).of_the_line_before();
+
+        realm
+            .update_on(&FakeMachine::new(), "0.2.0", Publish::Works, true)
+            .unwrap();
+        assert_eq!(realm.moves(), ["start"], "the check reached the Realm");
+        realm.update("0.2.0", Publish::Works).unwrap();
+
+        realm.assert_updated("0.2.0");
+        assert_eq!(realm.moves(), ["start", "check", "convert", "start"]);
+        let project = realm.project("0.2.0");
+        let rules = rules::file_digest(&realm.release("0.2.0").rules()).unwrap();
+        for call in realm.stack.calls() {
+            let Call::Stream(spec) = call else { continue };
+            if spec.args()[0] == "convert" {
+                assert!(spec.program().contains("releases/0.2.0/"));
+                assert_eq!(spec.args().last(), Some(&rules));
+                let dir = spec.env_value("LYRACORE_RULES_DIR").unwrap();
+                assert_eq!(Path::new(dir), project.rules_dir());
+            }
+        }
+    }
+
+    #[test]
+    fn a_realm_that_refuses_the_new_rules_runs_again_without_a_copy() {
+        let realm = Realm::running(ClientBind::Loopback).of_the_line_before();
+        let _ = realm
+            .stack
+            .clone()
+            .fail_on("convert --check", "pkg_old_log (3)");
+
+        let error = realm.update("0.2.0", Publish::Works).unwrap_err();
+
+        assert!(error.to_string().contains("Nothing was updated"), "{error}");
+        assert_eq!(realm.moves(), ["start", "check", "old start"]);
+        assert_eq!(realm.made_by(), "0.1.2");
+        assert_eq!(fs::read_to_string(realm.data()).unwrap(), "old data");
+        assert!(!realm.state_dir().join("backups").exists());
+        require_finished(&realm.project("0.1.2")).unwrap();
+    }
+
+    #[test]
+    fn a_failed_conversion_puts_the_data_back() {
+        let realm = Realm::running(ClientBind::Loopback).of_the_line_before();
+        let _ = realm
+            .stack
+            .clone()
+            .fail_on("convert --data-dir", "the disk is full");
+
+        let error = realm.update("0.2.0", Publish::Works).unwrap_err();
+
+        assert!(
+            error.to_string().contains("back at LyraCore 0.1.2"),
+            "{error}"
+        );
+        assert_eq!(realm.moves(), ["start", "check", "convert", "old start"]);
+        assert_eq!(realm.made_by(), "0.1.2");
+        assert_eq!(fs::read_to_string(realm.data()).unwrap(), "old data");
+        require_finished(&realm.project("0.1.2")).unwrap();
+    }
+
+    /// The journal says whether the database can still have the old rules.
+    #[test]
+    fn an_update_that_died_in_the_conversion_repeats_it_or_goes_back() {
+        for fails in [false, true] {
+            let realm = Realm::stopped().of_the_line_before();
+            realm.update_that_dies("0.2.0");
+            let project = realm.project("0.2.0");
+            let journal = read_journal(&project).unwrap().unwrap();
+            assert!(
+                !journal.converts,
+                "the Host started, so players can have played"
+            );
+            let journal = Journal {
+                converts: true,
+                ..journal
+            };
+            fs::write(
+                journal_file(&project),
+                serde_json::to_string(&journal).unwrap(),
+            )
+            .unwrap();
+            if fails {
+                let _ = realm
+                    .stack
+                    .clone()
+                    .fail_on("convert --data-dir", "the disk is full");
+            }
+
+            let result = realm.update("0.2.0", Publish::Works);
+
+            if fails {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("back at LyraCore 0.1.2"), "{error}");
+                assert_eq!(realm.made_by(), "0.1.2");
+                assert_eq!(fs::read_to_string(realm.data()).unwrap(), "old data");
+            } else {
+                result.unwrap();
+                realm.assert_updated("0.2.0");
+            }
+            let moves = realm.moves();
+            assert_eq!(
+                moves[..5],
+                ["start", "check", "convert", "start", "convert"]
+            );
+        }
+    }
+
+    #[test]
+    fn an_update_that_died_after_the_conversion_does_not_repeat_it() {
+        let realm = Realm::stopped().of_the_line_before();
+        realm.update_that_dies("0.2.0");
+        realm.update("0.2.0", Publish::Works).unwrap();
+        realm.assert_updated("0.2.0");
+        assert_eq!(
+            realm.moves(),
+            ["start", "check", "convert", "start", "start"]
+        );
+    }
+
+    #[test]
+    fn an_unfinished_update_inside_0_1_does_not_go_on_to_0_2() {
+        let realm = Realm::stopped();
+        realm.update_that_dies("0.1.2");
+        let paused = ProjectRecord::read(&realm.folder).unwrap();
+        let realm = realm.of_the_line_before();
+        realm.write_record(&paused);
+
+        let error = realm.update("0.2.0", Publish::Works).unwrap_err();
+
+        assert!(
+            error.to_string().contains("0.2.0 cannot finish it"),
+            "{error}"
+        );
+        assert_eq!(realm.moves(), ["start", "start"]);
     }
 }

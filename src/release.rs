@@ -79,13 +79,25 @@ impl Version {
             && earlier.numbers[1].checked_add(1) == Some(self.numbers[1])
     }
 
+    /// Whether this Release takes over the database of a Realm that `earlier` runs, although its line
+    /// has other rules. An older Realm goes to the last 0.1 release first, which repairs its rows.
+    pub(crate) fn converts(&self, earlier: &Self) -> bool {
+        self.line() == "0.2"
+            && earlier.line() == "0.1"
+            && Some(earlier) >= Self::parse(Self::FIRST_CONVERTED).as_ref()
+    }
+
+    pub(crate) const FIRST_CONVERTED: &str = "0.1.2";
+
     pub fn is_full(&self) -> bool {
         self.full
     }
 
-    /// A prerelease of a line's first release. No later release takes over its Realm.
+    /// A prerelease of a line's first release. No later release takes over its Realm. From 0.2 on, a
+    /// release candidate is part of its line, because a tester can move a Realm to it.
     pub fn is_before_its_line(&self) -> bool {
-        self.numbers[2] == 0 && !self.full
+        let candidate = self.suffix.first() == Some(&Identifier::Text("rc".into()));
+        self.numbers[2] == 0 && !self.full && !(candidate && self.numbers >= [0, 2, 0])
     }
 }
 
@@ -422,6 +434,12 @@ pub(crate) mod tests {
         assert!(sorted[3].is_before_its_line());
         assert!(!sorted[4].is_before_its_line());
         assert!(!sorted[5].is_before_its_line());
+        for (version, before) in [("0.2.0-rc.1", false), ("0.2.0-dev.1", true)] {
+            assert_eq!(
+                Version::parse(version).unwrap().is_before_its_line(),
+                before
+            );
+        }
         assert_eq!(Version::parse("0.1.1+build"), Version::parse("0.1.1"));
         for version in ["custom-01234567", "0.1", "0.1.x", ""] {
             assert_eq!(Version::parse(version), None, "{version}");
