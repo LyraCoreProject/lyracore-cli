@@ -90,7 +90,7 @@ commands! {
     "packages add", "packages add FOLDER|GIT-URL|NAME [--yes]", "Review and install source; --yes confirms installation. Server content runs preflight; client-only content is validated when packed. Does not activate it.";
     "packages update", "packages update [NAME] [--yes]", "Update Git/official sources with drift protection and rollback. Disabled and client-only changes skip module preflight. Does not activate them.";
     "packages enable", "packages enable NAME", "Return disabled source to the build. Run packages apply to activate server content, client sync for client content.";
-    "packages disable", "packages disable NAME", "Exclude the source of a Package from the build. Refuses a Package with Rust if the Realm has data, because the Native Host cannot remove its tables.";
+    "packages disable", "packages disable NAME [--yes]", "Exclude the source of a Package from the build. If the Package has Rust and the Realm has data, the Realm must run: Package Teardown deletes the rows of the Package after a question. --yes confirms it.";
     "packages remove", "packages remove NAME [--yes]", "Delete a disabled Package after drift checks and confirmation. Disable it first; --yes confirms deletion.";
     "packages apply", "packages apply [DATABASE ...] [--check] [--yes] [--force-all] [--client-data PATH]", "Prepare sources, publish Rust Packages and apply artifacts. --check may build local files but performs no Realm writes. --force-all reapplies matching artifacts; --yes confirms Realm writes.";
     "packages config", "packages config NAME [KEY [VALUE]] [--new] [--database NAME ...]", "Read or write Package settings on the local Realm or on named Shards. --new permits a key the Package did not seed.";
