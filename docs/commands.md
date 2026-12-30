@@ -120,16 +120,16 @@ The update first selects a Release:
 - Otherwise the newest full release of the line on GitHub.
 - `--version VERSION` selects a Release. `--prerelease` also considers prereleases.
 
-A Realm does not move from 0.1 to 0.2 yet. The data of a 0.1 Realm holds rules that LyraCore 0.2 cannot
-run, and the step that moves them does not exist. When your 0.1 Realm is up to date, `lyracore update`
-offers to download 0.2. LyraCore 0.2 then says that it cannot run this folder, and changes nothing. Keep
-the 0.1 Release that `project.json` names: `lyracore start` goes on using it. A Source Checkout of 0.2
-refuses the data of a 0.1 Realm in the same way, so keep the 0.1 checkout too.
+0.2 is not out yet. When it is, `lyracore update` offers it to a 0.1 Realm that is up to date. The Realm
+keeps its database when it moves to 0.2. The step that moves it is not built yet: this LyraCore refuses the
+folder of a 0.1 Realm and changes nothing, and a Source Checkout of 0.2 refuses its data in the same way. So
+keep the 0.1 Release that `project.json` names, or the 0.1 checkout. `lyracore start` goes on using it.
 
-The offer needs your consent: type `yes`, or pass `--yes` in a script. If you already downloaded 0.2,
-`lyracore update` asks before opening it again. `--check` names 0.2 and changes nothing. Without a
-terminal, `lyracore update` only names 0.2 and succeeds, so a script that keeps your Realm up to date
-goes on working.
+Read the release notes of 0.2 before you answer the offer. Type `yes` to download 0.2, or pass `--yes` in a
+script. If you already downloaded 0.2, `lyracore update` asks before opening it again. `--version 0.2.0`
+follows the same steps and still updates 0.1 first. `--check` names 0.2 when it is available and changes
+nothing. Without a terminal, `lyracore update` only names 0.2 and succeeds, so a script that keeps your
+Realm up to date goes on working.
 
 If the last update of the folder did not finish, the update goes on with the Release that began it,
 and downloads it if it is not installed. `--version` can name a later one of the same line, such as
