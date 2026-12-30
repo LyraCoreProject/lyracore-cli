@@ -126,6 +126,11 @@ offers to download 0.2. LyraCore 0.2 then says that it cannot run this folder, a
 the 0.1 Release that `project.json` names: `lyracore start` goes on using it. A Source Checkout of 0.2
 refuses the data of a 0.1 Realm in the same way, so keep the 0.1 checkout too.
 
+The offer needs your consent: type `yes`, or pass `--yes` in a script. If you already downloaded 0.2,
+`lyracore update` asks before opening it again. `--check` names 0.2 and changes nothing. Without a
+terminal, `lyracore update` only names 0.2 and succeeds, so a script that keeps your Realm up to date
+goes on working.
+
 If the last update of the folder did not finish, the update goes on with the Release that began it,
 and downloads it if it is not installed. `--version` can name a later one of the same line, such as
 one that repairs what stopped the update.
