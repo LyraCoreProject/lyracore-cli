@@ -55,9 +55,7 @@ pub fn apply(source: &str, mut edits: Vec<Edit>) -> String {
     out
 }
 
-/// Names every module can use without importing them. A glob import outranks these, so an item
-/// with one of these names stays closed: opened, it would change what the name means wherever
-/// its module is glob-imported.
+/// Keep ambient names closed so glob imports cannot shadow the prelude or dependency names.
 const AMBIENT: [&str; 68] = [
     "size_of",
     "size_of_val",
@@ -342,19 +340,20 @@ pub fn public(
     source: &str,
     macros: &std::collections::HashSet<String>,
     crates: &[String],
-) -> Result<String, syn::Error> {
-    let file = syn::parse_file(source)?;
+    file: &syn::File,
+    edits: Vec<Edit>,
+) -> String {
     let offsets = Offsets::new(source);
     let mut public = Public {
         offsets: &offsets,
         macros,
         crates,
-        edits: Vec::new(),
+        edits,
     };
     for item in &file.items {
         public.visit_item(item);
     }
-    Ok(apply(source, public.edits))
+    apply(source, public.edits)
 }
 
 #[cfg(test)]
@@ -364,7 +363,13 @@ mod tests {
 
     fn opened(source: &str) -> String {
         let macros = HashSet::from(["shared".to_owned()]);
-        public(source, &macros, &["anyhow".to_owned()]).unwrap()
+        public(
+            source,
+            &macros,
+            &["anyhow".to_owned()],
+            &syn::parse_file(source).unwrap(),
+            Vec::new(),
+        )
     }
 
     #[test]

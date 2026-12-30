@@ -1,6 +1,7 @@
 //! Compares a source file with the copy the base was built from. When only function bodies
 //! differ, writes those functions as a module for the patch crate.
 use super::public::{apply, Edit, Offsets};
+use super::redirect;
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use quote::ToTokens;
 
@@ -8,6 +9,7 @@ pub enum Outcome {
     Unchanged,
     Patch { text: String, functions: usize },
     Rebuild(String),
+    Broken(String),
 }
 
 const BASE: &str = "::lyracore_module";
@@ -54,6 +56,32 @@ fn after_colons(tokens: &[TokenTree], at: usize) -> bool {
     at >= 2 && colons(tokens, at - 2)
 }
 
+/// `use a::b::{self, c}` binds the name `b`, which the helper module in its place does not have.
+fn named_self(
+    tokens: &[TokenTree],
+    path_end: usize,
+    name: &str,
+    scope: &Scope,
+    edits: &mut Vec<Edit>,
+) {
+    let Some(TokenTree::Group(group)) = tokens.get(path_end + 3) else {
+        return;
+    };
+    let inner: Vec<TokenTree> = group.stream().into_iter().collect();
+    for (at, token) in inner.iter().enumerate() {
+        let alone = (at == 0 || punct(inner.get(at - 1), ','))
+            && (at + 1 == inner.len() || punct(inner.get(at + 1), ','));
+        if alone && matches!(token, TokenTree::Ident(ident) if ident == "self") {
+            let end = scope.offsets.range(token.span()).1;
+            edits.push(Edit {
+                start: end,
+                end,
+                text: format!(" as {name}"),
+            });
+        }
+    }
+}
+
 /// Collects the edits that make paths and `self` mean the same thing outside their crate and impl.
 fn rewrite(stream: TokenStream, scope: &Scope, edits: &mut Vec<Edit>) -> Result<(), String> {
     let tokens: Vec<TokenTree> = stream.into_iter().collect();
@@ -96,6 +124,8 @@ fn rewrite(stream: TokenStream, scope: &Scope, edits: &mut Vec<Edit>) -> Result<
                             end,
                             text: scope.up(scope.module.len() - matched),
                         });
+                        let name = &scope.module[matched - 1];
+                        named_self(&tokens, last, name, scope, edits);
                         at = last;
                     }
                 } else if ident == "super" && !after_colons(&tokens, at) {
@@ -116,6 +146,9 @@ fn rewrite(stream: TokenStream, scope: &Scope, edits: &mut Vec<Edit>) -> Result<
                         end,
                         text: scope.up(levels),
                     });
+                    if let Some(at) = (scope.module.len() - levels).checked_sub(1) {
+                        named_self(&tokens, last, &scope.module[at], scope, edits);
+                    }
                     at = last;
                 } else if ident == "self" && !after_colons(&tokens, at) {
                     if colons(&tokens, at + 1) {
@@ -271,6 +304,9 @@ fn refusal(attrs: &[syn::Attribute], sig: &syn::Signature, block: &syn::Block) -
     if word(sig.to_token_stream(), &["impl"]) {
         return Some("an impl Trait in the signature".into());
     }
+    if sig.inputs.len() > redirect::ARGUMENTS {
+        return Some(format!("more than {} arguments", redirect::ARGUMENTS));
+    }
     // A static in the patch would be a second copy of the one the base still uses.
     if word(
         block.to_token_stream(),
@@ -355,6 +391,43 @@ fn method_refusal(own: &syn::ItemImpl, method: &syn::ImplItemFn) -> Option<Strin
     refusal(&method.attrs, &method.sig, &method.block)
 }
 
+/// Only functions which the delta writer can replace get a slot. Its key is the byte
+/// position in the frozen base, unchanged by extra helpers or edits earlier in the file.
+pub(super) fn instrument(
+    file: &syn::File,
+    edits: &mut Vec<Edit>,
+    count: &mut u32,
+    total: &mut usize,
+) -> std::collections::HashMap<usize, u32> {
+    let mut slots = std::collections::HashMap::new();
+    let mut add = |sig: &syn::Signature, block: &syn::Block, why: Option<String>| {
+        *total += 1;
+        if why.is_none() {
+            slots.insert(sig.fn_token.span.byte_range().start, *count);
+            redirect::insert(sig, block, *count, edits);
+            *count += 1;
+        }
+    };
+    for item in &file.items {
+        match item {
+            syn::Item::Fn(f) if !test_only(&f.attrs) => {
+                add(&f.sig, &f.block, refusal(&f.attrs, &f.sig, &f.block));
+            }
+            syn::Item::Impl(owner) if !test_only(&owner.attrs) => {
+                for item in &owner.items {
+                    if let syn::ImplItem::Fn(method) = item {
+                        if !test_only(&method.attrs) {
+                            add(&method.sig, &method.block, method_refusal(owner, method));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    slots
+}
+
 struct Patched<'a> {
     attrs: &'a [syn::Attribute],
     vis: &'a syn::Visibility,
@@ -363,7 +436,7 @@ struct Patched<'a> {
     own: Option<&'a syn::ItemImpl>,
     /// The base has no such function: the patch holds it under its own name, and it replaces
     /// nothing.
-    added: bool,
+    base: Option<usize>,
 }
 
 struct Writer<'a> {
@@ -372,6 +445,7 @@ struct Writer<'a> {
     offsets: Offsets,
     module: &'a [String],
     functions: Vec<Patched<'a>>,
+    slot: &'a dyn Fn(usize) -> Option<u32>,
 }
 
 fn leaves(tree: &syn::UseTree, parent: Option<&syn::Ident>, out: &mut Vec<String>) {
@@ -425,9 +499,7 @@ fn imports(
     Ok((out, bound))
 }
 
-/// One module per ancestor, holding what that ancestor's own code can name: its items and its
-/// imports. A path such as `super::Name` reads from it, so it finds the same thing it finds
-/// inside the base.
+/// Each helper exposes the names a path through `super` would see in that ancestor.
 fn helpers(
     module: &[String],
     lookup: Lookup,
@@ -509,9 +581,7 @@ impl<'a> Writer<'a> {
                 .collect()
         };
         let (base, mut new) = (live(base), live(new));
-        // A function the base does not have is compiled into the patch. Only changed functions
-        // of this file can call it: a call from another file finds no such function in the base,
-        // and the whole Module is built.
+        // Only callers in this file can name the new helper. Other files see the base.
         let known: Vec<&syn::Ident> = base
             .iter()
             .filter_map(|item| match item {
@@ -534,7 +604,7 @@ impl<'a> Writer<'a> {
                     sig: &function.sig,
                     block: &function.block,
                     own: None,
-                    added: true,
+                    base: None,
                 });
                 false
             }
@@ -567,7 +637,7 @@ impl<'a> Writer<'a> {
                         sig: &new.sig,
                         block: &new.block,
                         own: None,
-                        added: false,
+                        base: Some(base.sig.fn_token.span.byte_range().start),
                     });
                 }
                 (syn::Item::Impl(base), syn::Item::Impl(new)) => self.methods(base, new)?,
@@ -618,7 +688,7 @@ impl<'a> Writer<'a> {
                         sig: &method.sig,
                         block: &method.block,
                         own: Some(new),
-                        added: false,
+                        base: Some(base.sig.fn_token.span.byte_range().start),
                     });
                 }
                 (base, new) => {
@@ -656,7 +726,7 @@ impl<'a> Writer<'a> {
                 && self
                     .functions
                     .iter()
-                    .any(|function| function.added && function.sig.ident == *ident)
+                    .any(|function| function.base.is_none() && function.sig.ident == *ident)
             {
                 continue;
             }
@@ -835,7 +905,7 @@ impl<'a> Writer<'a> {
                 None => name += &format!("<{lifetimes}>"),
             }
         }
-        if !function.added {
+        if function.base.is_some() {
             edits.push(Edit {
                 start: name_start,
                 end: name_end,
@@ -866,10 +936,14 @@ impl<'a> Writer<'a> {
         // A method is compiled only when its impl is.
         let cfgs =
             function.own.map(|own| cfgs(&own.attrs)).unwrap_or_default() + &cfgs(function.attrs);
-        let pair = if function.added {
-            String::new()
+        let pair = if let Some(at) = function.base {
+            let slot = (self.slot)(at).ok_or("the original body has no redirect")?;
+            // The two arms must coerce to one Rust function pointer before erasing the type.
+            format!(
+                "{cfgs}{slot} => (if false {{ {old} }} else {{ __hot_{index} }}) as *const (), "
+            )
         } else {
-            format!("{cfgs}[crate::P({old} as *const ()), crate::P(__hot_{index} as *const ())], ")
+            String::new()
         };
         Ok((format!("{cfgs}#[allow(clippy::all)] {body}"), pair))
     }
@@ -909,8 +983,7 @@ impl<'a> Writer<'a> {
             out += &body;
             pairs += &pair;
         }
-        out +=
-            &format!("\n#[unsafe(no_mangle)] pub static {name}: &[[crate::P; 2]] = &[{pairs}];\n");
+        out += &format!("\npub fn {name}(id:u32) -> *const () {{ match id {{ {pairs}_ => ::std::ptr::null() }} }}\n");
         Ok(out)
     }
 }
@@ -922,10 +995,15 @@ pub fn delta(
     name: &str,
     lookup: Lookup,
     macros: &std::collections::HashSet<String>,
+    slot: &dyn Fn(usize) -> Option<u32>,
 ) -> Outcome {
     let (base, file) = match (syn::parse_file(base), syn::parse_file(new)) {
         (Ok(base), Ok(new)) => (base, new),
-        _ => return Outcome::Rebuild("the file does not parse".into()),
+        (_, Err(error)) => {
+            let at = error.span().start();
+            return Outcome::Broken(format!("{}:{}: {error}", at.line, at.column + 1));
+        }
+        _ => return Outcome::Rebuild("the base did not parse".into()),
     };
     if base.attrs != file.attrs {
         return Outcome::Rebuild("a file attribute changed".into());
@@ -936,6 +1014,7 @@ pub fn delta(
         offsets: Offsets::new(new),
         module,
         functions: Vec::new(),
+        slot,
     };
     if let Err(why) = writer.items(&base.items, &file.items) {
         return Outcome::Rebuild(why);
@@ -943,7 +1022,7 @@ pub fn delta(
     // A new function takes its name from every import of the file. Functions of the base that
     // used the name keep what they called, so only a whole build is right.
     if let Some(taken) = writer.functions.iter().find(|function| {
-        function.added && word(base.to_token_stream(), &[&function.sig.ident.to_string()])
+        function.base.is_none() && word(base.to_token_stream(), &[&function.sig.ident.to_string()])
     }) {
         return Outcome::Rebuild(format!(
             "the new function {} has a name the file used before",
@@ -954,7 +1033,7 @@ pub fn delta(
     let functions = writer
         .functions
         .iter()
-        .filter(|function| !function.added)
+        .filter(|function| function.base.is_some())
         .count();
     if functions == 0 {
         return Outcome::Unchanged;
@@ -976,13 +1055,21 @@ mod tests {
             1 => Some("use crate::spell::Cast;\nuse super::time;\n".to_owned()),
             _ => Some("use spacetimedb::Table;\n".to_owned()),
         };
-        delta(base, new, &module, "__lyra_hot_0", &lookup, &HashSet::new())
+        delta(
+            base,
+            new,
+            &module,
+            "__lyra_hot_0",
+            &lookup,
+            &HashSet::new(),
+            &|at| Some(at as u32),
+        )
     }
 
     fn patch(base: &str, new: &str) -> String {
         match run(base, new) {
             Outcome::Patch { text, .. } => text,
-            Outcome::Rebuild(why) => panic!("rebuild: {why}"),
+            Outcome::Rebuild(why) | Outcome::Broken(why) => panic!("{why}"),
             Outcome::Unchanged => panic!("unchanged"),
         }
     }
@@ -1021,7 +1108,10 @@ mod tests {
             "#[allow(clippy::all)] pub fn __hot_0(unit: &Unit) -> u32 {"
         );
         assert_eq!(lines[3], "    unit.power * 2");
-        assert!(has(&text, "[crate::P(::lyracore_module::combat::swing::swing as *const ()), crate::P(__hot_0 as *const ())]"));
+        assert!(has(
+            &text,
+            "if false { ::lyracore_module::combat::swing::swing } else { __hot_0 }"
+        ));
     }
 
     #[test]
@@ -1039,6 +1129,16 @@ mod tests {
             ),
             "{first}"
         );
+    }
+
+    #[test]
+    fn an_ancestor_imported_with_self_keeps_its_name() {
+        for path in ["crate::combat", "super"] {
+            let base = format!("use {path}::{{self, time, reach::{{self, Reach}}}};\nfn swing() -> u32 {{\n    combat::cost()\n}}\n");
+            let text = patch(&base, &base.replace("cost()", "cost() + 1"));
+            let import = "use self::__up1::{self as combat, time, reach::{self, Reach}};";
+            assert!(has(&text, import), "{text}");
+        }
     }
 
     #[test]
@@ -1064,14 +1164,11 @@ mod tests {
             ),
             "{text}"
         );
-        assert!(
-            has(&text, "crate::P(< Hit < '_ > >::of as *const ())"),
-            "{text}"
-        );
+        assert!(has(&text, "if false { < Hit < '_ > >::of }"), "{text}");
         assert!(
             has(
                 &text,
-                "crate::P(< Hit < '_ > as core :: fmt :: Display >::fmt as *const ())"
+                "if false { < Hit < '_ > as core :: fmt :: Display >::fmt }"
             ),
             "{text}"
         );
@@ -1107,7 +1204,7 @@ mod tests {
         };
         // The new function replaces none, so it has no pair.
         assert_eq!(functions, 1);
-        assert_eq!(text.matches("crate::P(").count(), 2, "{text}");
+        assert_eq!(text.matches("if false {").count(), 1, "{text}");
         assert!(has(&text, "fn twice<T: Copy"), "{text}");
         assert!(
             has(&text, "use ::lyracore_module::combat::swing::a;"),
@@ -1172,7 +1269,10 @@ mod tests {
 
     #[test]
     fn a_function_the_base_holds_copies_or_state_of_rebuilds() {
+        let many = "_: u8, ".repeat(redirect::ARGUMENTS);
+        let many = format!("pub fn a({many}x: u8) -> u8 {{ x }}\n");
         for (base, part) in [
+            (&*many, "more than 24 arguments"),
             ("pub fn a<T: Copy>(x: T) -> T { x }\n", "a generic function"),
             ("#[inline]\npub fn a(x: u8) -> u8 { x }\n", "the attribute"),
             (

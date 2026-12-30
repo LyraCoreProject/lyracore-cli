@@ -1,0 +1,54 @@
+pub mod __lyra_live {
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+
+    pub type Lookup = unsafe extern "C" fn(u32) -> *const ();
+    pub type Dispatch = unsafe extern "C" fn(bool, Option<Lookup>) -> bool;
+    static SLOTS: [AtomicPtr<()>; __SLOTS__] = [const { AtomicPtr::new(std::ptr::null_mut()) }; __SLOTS__];
+    static PANICKED: AtomicBool = AtomicBool::new(false);
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn lyracore_dispatch_v2(set: bool, lookup: Option<Lookup>) -> bool {
+        if set {
+            // Only the writer can install a patch, between calls.
+            for (index, slot) in SLOTS.iter().enumerate() {
+                let rule = lookup.map_or(std::ptr::null(), |get| unsafe { get(index as u32) });
+                slot.store(rule.cast_mut(), Ordering::Release);
+            }
+        }
+        PANICKED.swap(false, Ordering::AcqRel)
+    }
+
+    /// The replacement of one function. The patch wrote it for the signature of that function.
+    pub struct Rule(*const ());
+
+    #[inline(always)]
+    pub fn lookup(slot: usize) -> Option<Rule> {
+        let rule = SLOTS[slot].load(Ordering::Acquire);
+        if rule.is_null() { None } else { Some(Rule(rule)) }
+    }
+
+    struct Call;
+    impl Drop for Call {
+        fn drop(&mut self) {
+            // A normal return disarms this guard before leaving the replacement.
+            PANICKED.store(true, Ordering::Release);
+        }
+    }
+
+    macro_rules! calls {
+        ($($name:ident($($arg:ident $kind:ident),*);)*) => {
+            impl Rule {
+                $(#[allow(clippy::too_many_arguments)]
+                pub fn $name<$($kind,)* R>(self, $($arg: $kind),*) -> R {
+                    let rule: unsafe fn($($kind),*) -> R = unsafe { std::mem::transmute(self.0) };
+                    let guard = Call;
+                    let result = unsafe { rule($($arg),*) };
+                    std::mem::forget(guard);
+                    result
+                })*
+            }
+        };
+    }
+    calls! {
+__CALLS__    }
+}

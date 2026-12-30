@@ -17,7 +17,7 @@ pub struct Decl {
 pub struct Summary {
     /// The `#![cfg]` attributes of the file.
     cfgs: Vec<Cfg>,
-    mods: Vec<Decl>,
+    pub mods: Vec<Decl>,
     macros: Vec<String>,
 }
 
@@ -151,6 +151,18 @@ fn decls(items: &[syn::Item], macros: &mut Vec<String>) -> Vec<Decl> {
     mods
 }
 
+impl Decl {
+    /// A module whose file is at `path`.
+    pub fn at(name: String, path: &Path) -> Self {
+        Decl {
+            name,
+            path: Some(path.to_string_lossy().into_owned()),
+            cfgs: Vec::new(),
+            inline: None,
+        }
+    }
+}
+
 impl Summary {
     /// A file that does not parse declares nothing here; the compiler reports it.
     pub fn of(text: &str) -> Self {
@@ -194,9 +206,7 @@ impl Tree {
         };
         let (test, gated) = self.under(&found.cfgs, test, gated);
         match self.files.get_mut(file) {
-            // A second module names the file. It is built when either module is, and it keeps
-            // the module path of the first. Its modules are read again only when that changes
-            // what is known of it, so a file that names itself ends the walk.
+            // Two declarations may share one file. Revisit its children only when the cfg changes.
             Some(known) => {
                 let (test, gated) = (test && known.test_only, gated || known.gated);
                 if (test, gated) == (known.test_only, known.gated) {

@@ -10,15 +10,6 @@ use lyracore_cli::Result;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // `dev watch` has rustc run this binary as its linker.
-    if let Some(lld) = std::env::var_os(cmd::dev::patch::LINKER) {
-        if args
-            .first()
-            .is_some_and(|arg| arg == "-flavor" || arg.starts_with('@'))
-        {
-            std::process::exit(cmd::dev::patch::link::run(&lld, args));
-        }
-    }
     // `dev up` is the one command whose failures are usually a missing prerequisite rather than a
     // bug — so on failure only (never on success, and never for any other command) it gets one
     // extra line pointing at `doctor`. Parsed here, ahead of `run`, so a bad-flags usage error
