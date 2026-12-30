@@ -3,13 +3,16 @@
 Core must be a branch whose debug build audits: each firing then compares everything held with the rows
 and fails if one differs. The steps below wait, read the log and print one row of a table each."""
 import argparse
+from collections import Counter
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 import time
 from types import SimpleNamespace
+import urllib.request
 
 from native_watch import project, request, watcher
 
@@ -27,7 +30,7 @@ use crate::pass::bearers;
 use crate::{
     game_aura, game_character, game_creature_template, game_world_entity, Aura, CreatureTemplate,
 };
-use spacetimedb::{reducer, ReducerContext, Table};
+use spacetimedb::{reducer, table, ReducerContext, ScheduleAt, Table};
 
 const WANDERER: u32 = 51_900;
 const GUARD: u32 = 51_901;
@@ -168,18 +171,40 @@ pub fn debug_round_step(ctx: &ReducerContext) -> Result<(), String> {
     if near { Err("the trap is near".into()) } else { Ok(()) }
 }
 
-/// A creature more. Only a watcher tells the round of it.
-#[reducer]
-pub fn debug_round_spawn(ctx: &ReducerContext, n: u32) -> Result<(), String> {
-    crate::operator_content::operator_apply_spawn_edits(
-        ctx,
-        vec![spawn(WANDERER, AT - 40. + n as f32, AT - 25.)],
-    )
+#[table(accessor = debug_round_timer, scheduled(debug_round_change))]
+pub struct RoundTimer {
+    #[primary_key]
+    #[auto_inc]
+    scheduled_id: u64,
+    scheduled_at: ScheduleAt,
+    n: u32,
+    fails: bool,
 }
 
-/// Changes rows of a saved and of a live table, and fails.
+/// The Host writes for each call by HTTP, and then the rules forget all. So the change comes later.
 #[reducer]
-pub fn debug_round_fail(ctx: &ReducerContext) -> Result<(), String> {
+pub fn debug_round_plan(ctx: &ReducerContext, n: u32) {
+    for (after_ms, fails) in [(1000, false), (2000, true)] {
+        let at = ctx.timestamp + std::time::Duration::from_millis(after_ms);
+        ctx.db.debug_round_timer().insert(RoundTimer {
+            scheduled_id: 0,
+            scheduled_at: ScheduleAt::Time(at),
+            n,
+            fails,
+        });
+    }
+}
+
+/// A creature more, which only a watcher tells the round of. Or it changes rows of saved and of live
+/// tables, and fails.
+#[reducer]
+pub fn debug_round_change(ctx: &ReducerContext, timer: RoundTimer) -> Result<(), String> {
+    if !timer.fails {
+        let at = AT - 40. + timer.n as f32;
+        eprintln!("round change: a creature");
+        return crate::operator_content::apply_for_round(ctx, spawn(WANDERER, at, AT - 25.));
+    }
+    eprintln!("round change: a failure");
     let staged = staged(ctx);
     let auras = ctx.db.game_aura();
     let borne = auras.iter().find(|aura| staged.contains(&aura.target_guid));
@@ -224,6 +249,11 @@ pub fn debug_round_state(ctx: &ReducerContext, id: u32) {
 
 # Reads what a file holds. The rules themselves have no such function.
 HELD = {
+    "operator_content.rs": """
+pub(crate) fn apply_for_round(ctx: &ReducerContext, edit: SpawnEdit) -> Result<(), String> {
+    apply(ctx, &mut SpawnIds::default(), edit).map(|_| ())
+}
+""",
     "creatures/herd.rs": """
 pub(crate) fn held(guids: &[u64]) -> (bool, usize, usize) {
     HERD.with_borrow(|herd| {
@@ -260,7 +290,7 @@ pub(crate) fn held() -> (bool, usize, usize) {
 }
 
 FAULTS = ("stale pass memo", "a creature with a note had", "panicked", "development patch", "already borrowed")
-SETTLE_S = 3
+SETTLE_S = 3.5
 LEG_S = 8
 
 
@@ -302,6 +332,16 @@ def run(cli, root):
             file.seek(start)
             return file.read().decode(errors="replace").splitlines()
 
+    def forgets():
+        """How often the Host made the rules forget all, by cause."""
+        with urllib.request.urlopen(f"http://127.0.0.1:{host.http_port}/v1/metrics", timeout=30) as answer:
+            lines = answer.read().decode().splitlines()
+        counts = Counter()
+        for line in lines:
+            if line.startswith("spacetime_native_forgets_total{"):
+                counts[re.search(r'cause="([^"]*)"', line)[1]] += int(float(line.rsplit(" ", 1)[1]))
+        return counts
+
     number = 0
 
     def state():
@@ -334,15 +374,12 @@ def run(cli, root):
         """What the round holds agrees with the rows, and the audit found nothing. A fault that the edit
         plants must show."""
         before = in_use()
-        call("debug_round_spawn", number)
-        try:
-            call("debug_round_fail")
-        except AssertionError as error:
-            assert "failed as asked" in str(error), error
-        else:
-            raise AssertionError("the call did not fail")
-        call("debug_round_step")
+        call("debug_round_plan", number)
+        time.sleep(0.5)
+        planned = forgets()
         time.sleep(SETTLE_S)
+        print("forgets of the rules during the change:", forgets() - planned, flush=True)
+        assert any("round change: a failure" in line for line in since(start)), "no failed call"
         # A round that a planted panic ended holds nothing until the next one.
         for _ in range(4):
             held = state()
