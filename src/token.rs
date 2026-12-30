@@ -95,15 +95,26 @@ pub(crate) fn require_kept(project: &crate::project::ProjectLayout) -> Result<()
         return Ok(());
     }
     let (token, config) = (shell_quote(&file), project.native_cli_config());
-    let backup = ["update", "previous"]
-        .map(|copy| {
-            let copy = project.state_dir.join("backups").join(copy);
-            copy.join("native-owner-token")
-        })
-        .into_iter()
-        .find(|copy| read_store(copy).is_some());
-    let kept = std::fs::read_to_string(&config).unwrap_or_default();
-    let advice = if token_in(&kept).is_some() {
+    let mut copies = Vec::new();
+    if let Some(token) = token_in(&std::fs::read_to_string(&config).unwrap_or_default()) {
+        copies.push((config.clone(), token.to_owned()));
+    }
+    for copy in ["backups/update", "backups/previous"] {
+        let copy = project.state_dir.join(copy).join("native-owner-token");
+        if let Some(token) = read_store(&copy) {
+            copies.push((copy, token));
+        }
+    }
+    let advice = if copies.iter().any(|(_, token)| *token != copies[0].1) {
+        let names = copies.iter().map(|(copy, _)| copy.display().to_string());
+        format!(
+            "find the token of this Realm. These copies hold different ones:\n      {}\nA start or an update \
+             replaces them, so first copy all of them to another folder. Then put the token of one into {}. \
+             If the start fails at its publish, that token was the wrong one.",
+            names.collect::<Vec<_>>().join("\n      "),
+            file.display()
+        )
+    } else if copies.first().is_some_and(|(copy, _)| *copy == config) {
         // It writes nothing if it finds no token.
         format!(
             "write the file again:\n      (umask 077; token=$(sed -n \"s/^[[:space:]]*spacetimedb_token\
@@ -111,10 +122,10 @@ pub(crate) fn require_kept(project: &crate::project::ProjectLayout) -> Result<()
              [ -n \"$token\" ] && echo \"$token\" > {token})",
             shell_quote(&config)
         )
-    } else if let Some(backup) = backup {
+    } else if let Some((backup, _)) = copies.first() {
         format!(
             "take the file from the backup again:\n      cp -p {} {token}",
-            shell_quote(&backup)
+            shell_quote(backup)
         )
     } else {
         format!(
@@ -249,6 +260,56 @@ mod tests {
             assert!(!run(&message), "{config}");
             assert!(!project.token_file().exists(), "{config}");
         }
+    }
+
+    #[test]
+    fn copies_with_different_tokens_are_named_and_none_is_recommended() {
+        let tmp = TempDir::new().unwrap();
+        let project = project(&tmp);
+        let backups = project.state_dir.join("backups");
+        for folder in [
+            "native-data/replicas/1",
+            "backups/update",
+            "backups/previous",
+        ] {
+            std::fs::create_dir_all(project.state_dir.join(folder)).unwrap();
+        }
+        let config = project.native_cli_config();
+        let [update, previous] =
+            ["update", "previous"].map(|copy| backups.join(copy).join("native-owner-token"));
+        let other = "the-token-of-another-realm";
+        for (kept, first, second) in [
+            (Some(other), FAKE_TOKEN, FAKE_TOKEN),
+            (Some(FAKE_TOKEN), FAKE_TOKEN, other),
+            (None, FAKE_TOKEN, other),
+        ] {
+            let kept = kept.map_or(String::new(), |kept| {
+                format!("spacetimedb_token = '{kept}'")
+            });
+            std::fs::write(&config, &kept).unwrap();
+            std::fs::write(&update, first).unwrap();
+            std::fs::write(&previous, second).unwrap();
+
+            let message = require_kept(&project).unwrap_err().to_string();
+
+            assert!(!message.contains("again:"), "{message}");
+            assert!(
+                !message.contains(FAKE_TOKEN) && !message.contains(other),
+                "{message}"
+            );
+            for (copy, has_token) in [
+                (&config, !kept.is_empty()),
+                (&update, true),
+                (&previous, true),
+            ] {
+                let copy = copy.display().to_string();
+                assert_eq!(message.contains(&copy), has_token, "{message}");
+            }
+        }
+        // Copies that agree still give the command.
+        std::fs::write(&previous, FAKE_TOKEN).unwrap();
+        let message = require_kept(&project).unwrap_err().to_string();
+        assert!(message.contains("again:"), "{message}");
     }
 
     #[test]
