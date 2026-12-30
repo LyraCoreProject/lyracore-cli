@@ -241,8 +241,59 @@ impl FakeStack {
 
 pub struct FakeProcessRunner(Arc<Mutex<Inner>>);
 
+/// Asks the real SpacetimeDB CLI whether it takes this command. CI names one in the variable.
+fn check_spacetime(cmd: &CommandSpec) {
+    static ASKED: Mutex<Option<HashSet<Vec<String>>>> = Mutex::new(None);
+    let Some(real) = std::env::var_os("LYRACORE_TEST_SPACETIME") else {
+        return;
+    };
+    if Path::new(cmd.program()).file_name() != Some("spacetime".as_ref()) {
+        return;
+    }
+    let mut args = cmd.args().to_vec();
+    // Flags and plain words make the command. Paths, addresses and queries are only its values.
+    let words = |arg: &&String| {
+        arg.chars()
+            .all(|c| c.is_ascii_lowercase() || "-=_".contains(c))
+    };
+    let kind = args.iter().filter(words).cloned().collect();
+    let mut asked = ASKED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !asked.get_or_insert_default().insert(kind) {
+        return;
+    }
+    assert!(!args.iter().any(|arg| arg == "--"), "{}", cmd.render());
+    let home = tempfile::tempdir().unwrap();
+    // `generate` only reads and writes files, so it runs. The help of the others needs no Host.
+    if let Some(out) = args.iter().position(|arg| arg == "--out-dir") {
+        args[out + 1] = home.path().join("out").to_string_lossy().into_owned();
+    } else {
+        args.push("--help".into());
+    }
+    let mut command = std::process::Command::new(real);
+    command
+        .args(args)
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path());
+    if let Some(folder) = cmd.cwd_value().filter(|folder| folder.is_dir()) {
+        command.current_dir(folder);
+    }
+    let output = command.output().unwrap();
+    let answer = String::from_utf8_lossy(&output.stderr);
+    println!("asked SpacetimeDB: {}", cmd.render());
+    assert!(output.status.success(), "{}: {answer}", cmd.render());
+}
+
 impl FakeProcessRunner {
     fn record(&self, call: Call, render: &str) -> Result<()> {
+        if let Call::Wait(spec)
+        | Call::Stream(spec)
+        | Call::SecretStdin { spec, .. }
+        | Call::Spawn { spec, .. } = &call
+        {
+            check_spacetime(spec);
+        }
         let mut inner = self.0.lock().unwrap();
         inner.calls.push(call);
         let cured: Vec<String> = inner
@@ -518,6 +569,10 @@ impl ProcessRunner for FakeProcessRunner {
         self.record(Call::Stream(cmd.clone()), &render)?;
         if render.starts_with("cargo build --locked --release --lib") {
             materialize_rules(cmd)?;
+        }
+        if render.contains("--example native_schema") {
+            let schema = r#"{"V10":{"sections":[]}}"#;
+            std::fs::write(cmd.args().last().unwrap(), schema)?;
         }
         Ok(())
     }

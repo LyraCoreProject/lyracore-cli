@@ -694,7 +694,7 @@ mod tests {
         check_schema(
             &project,
             &stack.runner(),
-            Path::new("/scratch"),
+            &tmp.path().join("scratch"),
             true,
             &mut Failures::default(),
         );
