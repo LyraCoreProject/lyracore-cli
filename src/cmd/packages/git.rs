@@ -353,7 +353,8 @@ fn update_one(
         .map_err(&candidate)?;
     super::validate_shape(&candidate_path).map_err(&candidate)?;
     super::refuse_rust_in_release(project, package.name.as_str(), &candidate_path)?;
-    let review = TrustReview::scan(&project.root, &candidate_path).map_err(&candidate)?;
+    let review =
+        TrustReview::scan(&project.datascripts_dir(), &candidate_path).map_err(&candidate)?;
     // Computed before the question, so the tree the operator was shown is the tree that is
     // installed if they say yes.
     let reviewed_identity = stamp::content_identity(&candidate_path).map_err(&candidate)?;

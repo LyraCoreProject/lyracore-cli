@@ -546,7 +546,7 @@ pub(crate) fn install(
     let reviewed_identity = stamp::content_identity(source)?;
     validate_shape(source)?;
 
-    let review = TrustReview::scan(&project.root, source)?;
+    let review = TrustReview::scan(&project.datascripts_dir(), source)?;
     println!();
     print!("{}", review.render(source));
     // The review header names the tree it scanned, which for a clone is a scratch directory the
@@ -904,7 +904,7 @@ pub fn new(
     )?;
     println!(
         "{}",
-        review::TrustReview::scan(&project.root, staged.path())?.render(&reference)
+        review::TrustReview::scan(&project.datascripts_dir(), staged.path())?.render(&reference)
     );
 
     let identity = stamp::content_identity(staged.path())?;
@@ -1114,7 +1114,7 @@ pub fn list(project: &ProjectLayout) -> Result<()> {
         }
         println!(
             "  content   {}",
-            TrustReview::scan(&project.root, &package.dir)?.kinds_summary()
+            TrustReview::scan(&project.datascripts_dir(), &package.dir)?.kinds_summary()
         );
     }
     Ok(())
@@ -1309,6 +1309,38 @@ pub(super) mod tests {
         std::fs::create_dir_all(project.packages_dir().join("quests/src")).unwrap();
         std::fs::write(project.packages_dir().join("quests/src/mod.rs"), "").unwrap();
         assert!(refuse_enabled_rust_in_release(&project).is_err());
+    }
+
+    #[test]
+    fn a_custom_release_reviews_hooks_with_its_own_catalogue() {
+        let tmp = TempDir::new().unwrap();
+        let release = crate::release::tests::release(
+            &tmp.path().join("release"),
+            &crate::release::Manifest {
+                packages: vec!["greeter".into()],
+                ..crate::release::tests::manifest()
+            },
+        );
+        let checkout = checkout(&tmp);
+        let folder = crate::cmd::init::run(&tmp.path().join("realm"), Some(&release)).unwrap();
+        let project = ProjectLayout::from_project_folder(&folder, release).unwrap();
+        std::fs::create_dir_all(project.datascripts_dir()).unwrap();
+        std::fs::rename(
+            checkout.runtime_scripts_dir(),
+            project.runtime_scripts_dir(),
+        )
+        .unwrap();
+        let source = candidate(&tmp, "greeter");
+        add(
+            &project,
+            &crate::proc::fake::FakeStack::new().runner(),
+            &Answer("yes"),
+            source.to_str().unwrap(),
+            true,
+        )
+        .unwrap();
+        assert!(project.packages_dir().join("greeter/src/mod.rs").is_file());
+        list(&project).unwrap();
     }
 
     #[test]
