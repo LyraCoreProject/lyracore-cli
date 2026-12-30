@@ -30,7 +30,7 @@ use super::{
 use crate::{Error, Result};
 use std::path::Path;
 
-const HOOK_CATALOGUE: &str = "datascripts/runtime-scripts/events.json";
+const HOOK_CATALOGUE: &str = "runtime-scripts/events.json";
 
 // Match the required row types in Module build.rs. Unknown fields remain compatible.
 #[derive(serde::Deserialize)]
@@ -94,9 +94,10 @@ pub struct TrustReview {
 }
 
 impl TrustReview {
-    /// Scan a Package against the destination checkout. An unreadable or malformed hook
-    /// catalogue makes a review with hooks unverifiable. Reads only, never runs code.
-    pub fn scan(checkout_root: &Path, package_dir: &Path) -> Result<Self> {
+    /// Scan a Package against the hooks of the destination, whose Datascript folder has the
+    /// catalogue. Without a readable one, a review with hooks is unverifiable. Reads only, never runs
+    /// code.
+    pub fn scan(datascripts_dir: &Path, package_dir: &Path) -> Result<Self> {
         let mut review = Self::default();
         let entries = tree::collect(package_dir)?;
 
@@ -121,7 +122,7 @@ impl TrustReview {
         }
 
         if !review.hooks.is_empty() {
-            let catalogue = checkout_root.join(HOOK_CATALOGUE);
+            let catalogue = datascripts_dir.join(HOOK_CATALOGUE);
             let source = std::fs::read_to_string(&catalogue).map_err(|error| {
                 Error::Usage(format!(
                     "trust review is unverifiable: cannot read hook catalogue {}: {error}",

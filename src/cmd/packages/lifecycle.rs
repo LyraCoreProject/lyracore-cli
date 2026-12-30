@@ -278,7 +278,7 @@ pub fn remove(project: &ProjectLayout, prompt: &dyn Prompt, name: &str, yes: boo
     print!("{}", super::provenance_report(package.stamp.as_ref()));
     println!(
         "  content   {}",
-        TrustReview::scan(&project.root, &package.dir)?.kinds_summary()
+        TrustReview::scan(&project.datascripts_dir(), &package.dir)?.kinds_summary()
     );
     println!();
     print!("{}", recovery_note(&package.name, package.stamp.as_ref()));
