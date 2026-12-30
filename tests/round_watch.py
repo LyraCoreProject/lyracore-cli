@@ -15,9 +15,13 @@ from native_watch import project, request, watcher
 
 FIXTURE = """
 //! 40 creatures wander around a Character that keeps their cells awake, and 4 guards look at them.
+//! A trap lies 12 yards from the Character.
 use crate::creatures::tick::game_creature_spline;
 use crate::creatures::{cycle, herd};
 use crate::gameobject::environment;
+use crate::gameobject::{
+    game_gameobject, game_gameobject_query, GameObjectQuery, GameObjectTemplate,
+};
 use crate::operator_content::{CreatureSpawnCreate, CreatureSpawnPlacement, SpawnEdit};
 use crate::pass::bearers;
 use crate::{
@@ -27,6 +31,7 @@ use spacetimedb::{reducer, ReducerContext, Table};
 
 const WANDERER: u32 = 51_900;
 const GUARD: u32 = 51_901;
+const TRAP: u32 = 51_902;
 const AT: f32 = 3000.;
 
 fn spawn(entry: u32, x: f32, y: f32) -> SpawnEdit {
@@ -122,7 +127,45 @@ pub fn debug_round_stage(ctx: &ReducerContext) -> Result<(), String> {
     let guards = (0..4).map(|n| spawn(GUARD, AT + 10. * n as f32, AT + 30.));
     crate::operator_content::operator_apply_spawn_edits(ctx, wanderers.chain(guards).collect())?;
     staged(ctx).into_iter().take(5).for_each(|guid| bear(ctx, guid));
+    // Its radius is 2 yards and its spell is 0.
+    ctx.db.game_gameobject_query().insert(GameObjectQuery {
+        entry: TRAP,
+        icon: String::new(),
+        data: vec![0, 0, 2, 0, 0, 0],
+        faction: 0,
+    });
+    let template = GameObjectTemplate {
+        entry: TRAP,
+        type_id: lyracore_shared::constants::go_type::TRAP,
+        display_id: 0,
+        name: "Trap".into(),
+        data0: 0,
+        data1: 0,
+        gather_skill_line: 0,
+        respawn_secs: 0,
+        gather_gray: 0,
+        lock_id: 0,
+        size: 0.,
+        money_min: 0,
+        money_max: 0,
+        flags: 0,
+        bound_min_x: 0.,
+        bound_min_y: 0.,
+        bound_min_z: 0.,
+        bound_max_x: 0.,
+        bound_max_y: 0.,
+        bound_max_z: 0.,
+    };
+    crate::gameobject::spawn_standalone(ctx, template, 0, [AT + 12., AT, 0.]);
     Ok(())
+}
+
+/// Asks for the traps around the Character, as each of its moves does.
+#[reducer]
+pub fn debug_round_step(ctx: &ReducerContext) -> Result<(), String> {
+    let player = ctx.db.game_world_entity().iter().find(|unit| unit.is_player());
+    let near = environment::approach(ctx, &player.ok_or("no Character")?);
+    if near { Err("the trap is near".into()) } else { Ok(()) }
 }
 
 /// A creature more. Only a watcher tells the round of it.
@@ -143,6 +186,9 @@ pub fn debug_round_fail(ctx: &ReducerContext) -> Result<(), String> {
     Aura::delete(ctx, borne.ok_or("no Aura")?.id);
     bear(ctx, staged[20]);
     ctx.db.game_world_entity().guid().delete(staged[10]);
+    let objects = ctx.db.game_gameobject();
+    let trap = objects.iter().find(|object| object.template_entry == TRAP);
+    objects.guid().delete(trap.ok_or("no trap")?.guid);
     Err("failed as asked".into())
 }
 
@@ -159,7 +205,7 @@ pub fn debug_round_state(ctx: &ReducerContext, id: u32) {
     let (herd, awake, notes) = herd::held(&guids);
     let (bearers, units) = bearers::held();
     let (preys, cells, with_prey) = cycle::preys_held();
-    let (traps, trap_cells) = environment::held();
+    let (traps, trap_cells, with_trap) = environment::held();
     let legs = ctx.db.game_creature_spline();
     let last = legs.iter().filter(|leg| guids.contains(&leg.guid)).map(|leg| leg.start_micros);
     let now = ctx.timestamp.to_micros_since_unix_epoch() as u64;
@@ -170,7 +216,7 @@ pub fn debug_round_state(ctx: &ReducerContext, id: u32) {
          \\"herd\\": {herd}, \\"awake\\": {awake}, \\"notes\\": {notes}, \\
          \\"bearers\\": {bearers}, \\"units_with_auras\\": {units}, \\"wrong_auras\\": {wrong_auras}, \\
          \\"preys\\": {preys}, \\"prey_cells\\": {cells}, \\"cells_with_prey\\": {with_prey}, \\
-         \\"traps\\": {traps}, \\"trap_cells\\": {trap_cells}}}",
+         \\"traps\\": {traps}, \\"trap_cells\\": {trap_cells}, \\"cells_with_trap\\": {with_trap}}}",
         guids.len(),
     );
 }
@@ -203,8 +249,12 @@ pub(crate) fn held() -> (bool, usize) {
 }
 """,
     "gameobject/environment.rs": """
-pub(crate) fn held() -> (bool, usize) {
-    CELL_TRAPS.with_borrow_mut(|held| (held.watched.holds(), held.cells.held().len()))
+pub(crate) fn held() -> (bool, usize, usize) {
+    CELL_TRAPS.with_borrow_mut(|held| {
+        let cells = held.cells.held();
+        let with_trap = cells.values().filter(|traps| !traps.is_empty()).count();
+        (held.watched.holds(), cells.len(), with_trap)
+    })
 }
 """,
 }
@@ -267,11 +317,23 @@ def run(cli, root):
     def held_well(held):
         return (held["players"] >= 1 and held["wrong_auras"] == 0
                 and held["herd"] and held["bearers"] and held["preys"]
+                and held["traps"] and held["cells_with_trap"] == 1
                 and held["awake"] == held["creatures"] and held["notes"] > 0)
+
+    def in_use():
+        """Waits until the round holds what it reads. Then only a watcher tells it of a change."""
+        for _ in range(20):
+            call("debug_round_step")
+            held = state()
+            if held_well(held):
+                return held
+            time.sleep(0.3)
+        raise AssertionError(f"not in use: {held}")
 
     def look(start, expect="", allow=()):
         """What the round holds agrees with the rows, and the audit found nothing. A fault that the edit
         plants must show."""
+        before = in_use()
         call("debug_round_spawn", number)
         try:
             call("debug_round_fail")
@@ -279,6 +341,7 @@ def run(cli, root):
             assert "failed as asked" in str(error), error
         else:
             raise AssertionError("the call did not fail")
+        call("debug_round_step")
         time.sleep(SETTLE_S)
         # A round that a planted panic ended holds nothing until the next one.
         for _ in range(4):
@@ -286,6 +349,7 @@ def run(cli, root):
             if held_well(held):
                 break
             time.sleep(0.8)
+            call("debug_round_step")
         lines = since(start)
         found = [line for line in lines if any(fault in line for fault in FAULTS)]
         print(json.dumps(held), flush=True)
@@ -294,6 +358,7 @@ def run(cli, root):
         unexpected = [line for line in found if not any(fault in line for fault in allow)]
         assert not unexpected, unexpected[0][:600]
         assert any(expect in line for line in lines), f"no {expect!r} in the log"
+        assert held["creatures"] == before["creatures"] + 1, (before, held)
         assert "stale" in expect or held_well(held), held
         return held
 
@@ -314,7 +379,6 @@ def run(cli, root):
             seconds = time.monotonic() - began
             was, current = current, status()
             assert current[0] == was[0], "another session"
-            time.sleep(0.3)
             start = log.stat().st_size
             time.sleep(settle)
             held = look(start, expect, allow) if edited else look(start)
