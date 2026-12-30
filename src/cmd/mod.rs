@@ -412,10 +412,15 @@ fn parse_build(args: &[&str]) -> Result<Command> {
             "--version" => &mut options.version,
             "--out" => &mut options.out,
             "--editor" => &mut options.editor,
+            "--tuned" => {
+                options.tuned = true;
+                rest = tail;
+                continue;
+            }
             other => {
                 return Err(Error::Usage(format!(
                     "unknown `build` option '{other}'; usage: lyracore build [--version VERSION] \
-                     [--out DIR] [--editor DIR]"
+                     [--out DIR] [--editor DIR] [--tuned]"
                 )))
             }
         };
@@ -1287,12 +1292,14 @@ mod tests {
                 "--version",
                 "0.1.0-alpha.1",
                 "--editor",
-                "meld"
+                "meld",
+                "--tuned"
             ]),
             Command::Build(build::BuildOptions {
                 version: Some("0.1.0-alpha.1".into()),
                 out: Some("dist".into()),
                 editor: Some("meld".into()),
+                tuned: true,
             })
         );
         let args = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
