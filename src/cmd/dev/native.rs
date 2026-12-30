@@ -1269,7 +1269,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
 
-            assert!(error.contains("Nothing was changed"), "{error}");
+            assert!(error.contains("no Operator token"), "{error}");
             assert_eq!(stack.calls().len(), calls);
             assert!(http.requests().is_empty());
             // The command in the message writes the same token again.

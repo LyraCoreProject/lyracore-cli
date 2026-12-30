@@ -307,14 +307,19 @@ fn copy_step(project: &ProjectLayout, machine: &dyn Machine) -> Result<String> {
     ))
 }
 
+/// Refuses a folder that an update would leave worse off, before it changes anything.
+fn require_ready(project: &ProjectLayout) -> Result<()> {
+    Backup::of(project).require_spare_copy()?;
+    crate::token::require_kept(project)
+}
+
 /// The same for a Release that is not installed. `None` if the update makes no copy.
 pub(super) fn copy_step_before_download(
     project: &ProjectLayout,
     machine: &dyn Machine,
 ) -> Result<Option<String>> {
-    let backup = Backup::of(project);
-    backup.require_spare_copy()?;
-    if !backup.has_data()? {
+    require_ready(project)?;
+    if !Backup::of(project).has_data()? {
         return Ok(None);
     }
     copy_step(project, machine).map(Some)
@@ -333,7 +338,7 @@ impl Update<'_> {
             fit => return Err(refusal(&from, to, fit)),
         }
         self.release.check_rules()?;
-        self.backup.require_spare_copy()?;
+        require_ready(self.project)?;
         self.backup.discard()?;
         if let Some(failed) = failed(&self.backup)? {
             println!("The data that failed updates left is in {failed}. No update deletes it.");
@@ -394,6 +399,7 @@ impl Update<'_> {
             let interrupted = Error::Process("the restore was interrupted".into());
             return Err(self.undo(&journal, &interrupted));
         }
+        self.require_token(&journal)?;
         let record = ProjectRecord::read(&self.project.root)?;
         if record.same_release(&journal.from) {
             // The new Release did not run since, but the old one can have changed the data. Or the
@@ -428,6 +434,14 @@ impl Update<'_> {
         };
         self.write_journal(&journal)?;
         self.forward(&journal, true)
+    }
+
+    /// Refuses to go on without the token file, unless a return to the copy still brings it back.
+    fn require_token(&self, journal: &Journal) -> Result<()> {
+        if self.backup.restore_begun()? || !self.backup.is_untouched_or_returned(&journal.copied)? {
+            return Ok(());
+        }
+        crate::token::require_kept(self.project)
     }
 
     /// Whether `resume` makes a new copy.
@@ -638,6 +652,10 @@ impl Update<'_> {
                  `lyracore status` first."
             );
         }
+        // An earlier Release does not look for the token, and its start would replace the Operator.
+        if let Err(error) = crate::token::require_kept(self.project) {
+            return format!("The Realm is stopped. {error}");
+        }
         if !running {
             return "The Realm is stopped, as it was before.".into();
         }
@@ -673,6 +691,7 @@ impl Update<'_> {
             if backup::exists(&self.backup.copy())? && !self.backup.restore_begun()? {
                 println!("\n{}", return_steps());
             }
+            self.require_token(&journal)?;
             if self.begins_again(&journal)? {
                 println!(
                     "\n`lyracore update` begins again: {}",
@@ -692,7 +711,7 @@ impl Update<'_> {
             fit => return Err(refusal(&from, to, fit)),
         }
         self.release.check_rules()?;
-        self.backup.require_spare_copy()?;
+        require_ready(self.project)?;
         if let Some(failed) = failed(&self.backup)? {
             println!("The data that failed updates left is in {failed}. No update deletes it.");
         }
@@ -2105,6 +2124,70 @@ mod tests {
         assert!(error.to_string().contains("port 8085"), "{error}");
         assert_eq!(realm.made_by(), "0.1.0");
         assert!(!realm.state_dir().join("backups/update").exists());
+    }
+
+    #[test]
+    fn an_update_without_the_token_file_changes_nothing() {
+        let realm = Realm::running(ClientBind::Loopback);
+        let project = realm.project("0.1.0");
+        let config = fs::read(project.native_cli_config()).unwrap();
+        fs::remove_file(project.token_file()).unwrap();
+        let half = realm.state_dir().join("backups/update/half");
+        fs::create_dir_all(&half).unwrap();
+
+        for check in [true, false] {
+            let error = realm
+                .update_on(&FakeMachine::new(), "0.1.1", Publish::Works, check)
+                .unwrap_err();
+            assert!(error.to_string().contains("no Operator token"), "{error}");
+        }
+        copy_step_before_download(&realm.project("0.1.1"), &FakeMachine::new()).unwrap_err();
+
+        assert!(realm.stack.terminated().is_empty());
+        assert!(realm.old_starts().is_empty());
+        assert!(half.exists());
+        assert_eq!(realm.made_by(), "0.1.0");
+        assert_eq!(fs::read(project.native_cli_config()).unwrap(), config);
+    }
+
+    #[test]
+    fn an_unfinished_update_without_the_token_file_stops_nothing() {
+        let realm = Realm::running(ClientBind::Loopback);
+        realm.update_that_dies("0.1.1");
+        let project = realm.project("0.1.1");
+        let token = fs::read(project.token_file()).unwrap();
+        fs::remove_file(project.token_file()).unwrap();
+        let stopped = realm.stack.terminated().len();
+
+        for check in [true, false] {
+            let error = realm
+                .update_on(&FakeMachine::new(), "0.1.1", Publish::Works, check)
+                .unwrap_err();
+            assert!(error.to_string().contains("no Operator token"), "{error}");
+        }
+
+        assert_eq!(realm.stack.terminated().len(), stopped);
+        fs::write(project.token_file(), token).unwrap();
+        realm.update("0.1.1", Publish::Works).unwrap();
+        realm.assert_updated("0.1.1");
+    }
+
+    #[test]
+    fn a_rollback_without_the_token_file_does_not_start_the_old_release() {
+        let realm = Realm::running(ClientBind::Loopback);
+        realm.update_that_dies("0.1.1");
+        let project = realm.project("0.1.1");
+        let copy = realm.state_dir().join("backups/update");
+        fs::rename(copy.join("restore"), copy.join("failed")).unwrap();
+        // The copy of an earlier `lyracore update` can lack the token.
+        fs::remove_file(copy.join("native-owner-token")).unwrap();
+        fs::remove_file(project.token_file()).unwrap();
+
+        let error = realm.update("0.1.1", Publish::Works).unwrap_err();
+
+        assert!(error.to_string().contains("no Operator token"), "{error}");
+        realm.assert_back_at_the_old_release();
+        assert!(realm.old_starts().is_empty());
     }
 
     #[test]

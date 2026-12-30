@@ -72,8 +72,8 @@ fn publisher_holds_token(project: &crate::project::ProjectLayout) -> bool {
         .is_ok_and(|text| text.contains("spacetimedb_token"))
 }
 
-/// Refuses a start that would replace the saved Operator. Without the token file, the Host makes a new
-/// Operator, who does not own the Realm.
+/// Refuses what would start the Realm and replace the saved Operator. Without the token file, the Host
+/// makes a new Operator, who does not own the Realm.
 pub(crate) fn require_kept(project: &crate::project::ProjectLayout) -> Result<()> {
     if read_store(&project.token_file()).is_some() || !publisher_holds_token(project) {
         return Ok(());
@@ -82,7 +82,7 @@ pub(crate) fn require_kept(project: &crate::project::ProjectLayout) -> Result<()
         .map(|path| crate::cmd::packages::shell_quote(&path));
     Err(Error::Usage(format!(
         "{} holds no Operator token, but {} still has the one that owns this Realm. A start now would \
-         replace it with a new Operator, who does not own the Realm. Nothing was changed. Restore the \
+         replace it with a new Operator, who does not own the Realm. Before you start it, restore the \
          token file from a copy, or write it again:\n      (umask 077; sed -n \
          's/^spacetimedb_token = \"\\(.*\\)\"$/\\1/p' {config} > {token})",
         project.token_file().display(),
