@@ -1838,23 +1838,22 @@ A separate `import vmaps` clears content readiness on each changed Shard. Comple
 
 ## Measuring native rule changes
 
-On Linux x86_64 with Rust 1.97.1 we saved edits in a Core checkout while a subscription and a
-50 ms timer ran on a Realm without a world import. Each time runs from the save until the Host
-reports the new rules. It includes polling, debounce, compilation, staging and installation. The
-rules used the development profile and the CLI ran in release mode. Cargo had six jobs on a
-shared 28-thread machine with load averages between 4.5 and 7.7.
+On Linux x86_64 with Rust 1.97.1 we saved edits in a Core checkout on a Realm without a world
+import. Each time runs from the save until the watcher reports the new rules. It includes polling,
+debounce, compilation, staging and installation. The rules used the development profile and the CLI
+ran in release mode. Cargo had six jobs on a shared 28-thread machine with a load average of about 6.
 
 | Edit | Save to active | Writer pause |
 | --- | ---: | ---: |
-| One function body, 20 edits in different systems | 0.57 to 0.79 s | under 1 ms |
-| 21 function bodies in 14 files | 0.92 and 1.13 s | 1.1 ms |
-| Revert of all changed bodies | 0.20 to 0.26 s | under 1 ms |
-| A Package file, builds whole | 65.5 s | 39 ms |
-| A changed signature and its callers, builds whole | 66.7 s | 26 ms |
-| A new column with a default, builds whole | 114.2 s | 49 ms |
+| One function body, median of 20 edits in different systems | 0.41 s | under 1 ms |
+| One function body, slowest of the 20 | 0.73 s | under 1 ms |
+| 21 function bodies in 14 files | 1.47 s | 1.1 ms |
+| Revert of all changed bodies | 0.25 s | under 1 ms |
+| One function body in a Package | 0.32 s | under 1 ms |
+| A changed signature in a Package, builds whole | 49.4 s | 27 ms |
+| A changed signature in the Module and its callers, builds whole | 46.2 s | 27 ms |
 
-Cargo takes 62 s of the first two whole builds. The third ran beside other work and took 110 s in
-Cargo. The timer saved every tick, and the subscription received every row.
+Cargo takes 45 to 48 s of the whole builds.
 
 An earlier comparison on a shared eight-thread machine with three Cargo jobs chose the linker.
 Both settings are warm whole builds after a one-line edit.
