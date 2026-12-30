@@ -66,7 +66,7 @@ commands! {
     "status", "status", "Report the Realm's Native Host, listeners and Shard.";
     "logs", "logs [--all]", "Show the last 100 lines (up to 64 KiB) of the Native Host log. --all streams the complete file.";
     "preflight", "preflight", "Validate the deploy build, schema, filters and artifact identities offline.";
-    "publish", "publish [DATABASE ...] [--skip-preflight] [--server URL]", "Publish the Module. Native checkouts accept an explicit loopback HTTP URL with --server and use their private publisher credential. --skip-preflight skips the offline checks. Legacy checkouts retain their upgrade Gates. Data-wiping flags are refused.";
+    "publish", "publish [DATABASE ...] [--skip-preflight] [--server URL]", "Publish the rules to the Native Host, with the kept Operator token. --server names another Host on this machine by its loopback HTTP URL. --skip-preflight skips the offline checks. Data-wiping flags are refused.";
     "dev up", "dev up [--lan IP]", "Start the local Realm. --lan serves game clients on a private address.";
     "dev watch", "dev watch [--whole]", "Start or reuse a local Native Host with Development reload and watch Module source. Patches changed function bodies on Linux x86-64 and on macOS with Apple Silicon. Other edits and --whole build the entire native Module. Requires reload protocol 1. The Host refuses changes it cannot apply under open World Sessions. Ctrl+C leaves the Host running; dev down stops it.";
     "dev status", "dev status", "Report local processes, listeners and published Shards.";

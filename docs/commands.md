@@ -447,7 +447,9 @@ assignment must be complete, for example:
 | `lyracore-kalimdor` | `alliance-kalimdor` | Teldrassil and Darkshore on map 1 |
 | `lyracore-instances` | `instances` | whole map 36 with required WMO geometry, no open-world terrain or navigation pass |
 
-`import check` and `import vmaps` reuse the recorded selection.
+Without `--profile-shard`, `import check` and `import vmaps` use only `lyracore`, with the profile of its
+last import. After an import with assignments, give both the same ones again.
+
 Every importer child names its destination and loopback SpacetimeDB endpoint. The world-content
 mode loads the vmangos spell catalogue before the world AI, because the Module refuses EventAI
 relay definitions that name a missing spell. That catalogue already supplies caster spells, so
