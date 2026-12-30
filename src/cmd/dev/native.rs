@@ -197,7 +197,8 @@ fn previous_log(log: &Path, number: u32) -> PathBuf {
     log.with_extension(format!("log.{number}"))
 }
 
-/// `prepare-host.py`: patch the pinned SpacetimeDB checkout and, with `build`, build the Host.
+/// `prepare-host.py`: patch the pinned SpacetimeDB checkout. With `build`, build the Host too and print
+/// the path of the program.
 pub(crate) fn prepare_host_command(
     project: &ProjectLayout,
     checkout: &Path,
@@ -214,7 +215,7 @@ pub(crate) fn prepare_host_command(
         .arg(checkout.to_string_lossy())
         .cwd(&project.root);
     if build {
-        // The callers read the Host from the checkout's own target folder.
+        // The Host has a target folder of its own.
         command.arg("--build").env_remove("CARGO_TARGET_DIR")
     } else {
         command
@@ -449,11 +450,17 @@ impl DevManager {
                     let jwt_keys = native_jwt_keys(&self.project, runner)?;
                     let checkout = self.project.host_checkout();
                     println!("Building the Native Host...");
-                    runner.run_streaming(&prepare_host_command(&self.project, &checkout, true))?;
-                    (
-                        checkout.join("target/release/spacetimedb-standalone"),
-                        jwt_keys,
-                    )
+                    let build = prepare_host_command(&self.project, &checkout, true);
+                    // Cargo can put it into another folder than `target`.
+                    let printed = runner.run_streaming_stderr(&build)?;
+                    let host = printed
+                        .lines()
+                        .next_back()
+                        .filter(|path| Path::new(path).is_file());
+                    let host = host.ok_or_else(|| {
+                        Error::Process(format!("`{}` named no Native Host", build.render()))
+                    })?;
+                    (host.into(), jwt_keys)
                 }
             };
             let data_dir = self.project.data_dir();
@@ -1110,7 +1117,12 @@ mod tests {
             })
             .collect();
         assert_eq!(spawned.len(), 1);
-        assert!(spawned[0].program().ends_with("/spacetimedb-standalone"));
+        // The path that the build printed.
+        let host = dev
+            .project
+            .root
+            .join("target/release/spacetimedb-standalone");
+        assert_eq!(spawned[0].program(), host.to_string_lossy());
         assert_eq!(spawned[0].env_value("LYRACORE_NATIVE_DEV"), None);
         assert_eq!(spawned[0].env_value(RELEASE_LOG_DIR), None);
         assert!(spawned[0].removes_env("LYRACORE_NATIVE_DEV"));

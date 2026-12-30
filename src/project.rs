@@ -430,7 +430,6 @@ impl ProjectLayout {
         self.state_dir.join("native-cli.toml")
     }
 
-    /// The patched SpacetimeDB checkout the Native Host builds from.
     /// The rules that the Host can load, each in a folder that its digest names. Start and publish
     /// need the digest that the database stores, so no command deletes them.
     pub fn rules_dir(&self) -> PathBuf {
@@ -447,6 +446,7 @@ impl ProjectLayout {
         self.data_dir().exists()
     }
 
+    /// The patched SpacetimeDB checkout the Native Host builds from.
     pub fn host_checkout(&self) -> PathBuf {
         self.state_dir.join("native-host/SpacetimeDB")
     }

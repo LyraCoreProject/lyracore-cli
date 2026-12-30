@@ -385,6 +385,16 @@ fn materialize_generated_bindings(cmd: &CommandSpec) {
 fn materialize_build(cmd: &CommandSpec) -> Result<String> {
     use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
     let target = cmd.cwd_value().unwrap().join("target/release");
+    if cmd
+        .args()
+        .iter()
+        .any(|arg| arg.ends_with("prepare-host.py"))
+    {
+        std::fs::create_dir_all(&target)?;
+        let host = target.join("spacetimedb-standalone");
+        std::fs::write(&host, "")?;
+        return Ok(format!("patched\n{}\n", host.display()));
+    }
     if cmd.args().iter().any(|arg| arg == "--lib") {
         std::fs::create_dir_all(&target)?;
         let library = target.join(format!("{DLL_PREFIX}lyracore_module{DLL_SUFFIX}"));
