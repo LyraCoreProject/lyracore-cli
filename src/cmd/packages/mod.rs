@@ -37,6 +37,7 @@ pub(crate) mod official;
 pub mod review;
 pub mod script;
 pub mod stamp;
+pub mod teardown;
 pub(crate) mod tree;
 
 use crate::cmd::import::Prompt;

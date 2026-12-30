@@ -118,7 +118,7 @@ pub fn next(
     let local = installed(this, &target);
     if next_line {
         println!(
-            "LyraCore {target} is out. Moving to it needs a new import of the world. \
+            "LyraCore {target} is out. The Realm keeps its database when it moves there. \
              Read the release notes of LyraCore {target} before you update."
         );
         if wish.check {

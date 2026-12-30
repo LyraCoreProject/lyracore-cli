@@ -120,16 +120,16 @@ The update first selects a Release:
 - Otherwise the newest full release of the line on GitHub.
 - `--version VERSION` selects a Release. `--prerelease` also considers prereleases.
 
-A Realm does not move from 0.1 to 0.2 yet. The data of a 0.1 Realm holds rules that LyraCore 0.2 cannot
-run, and the step that moves them does not exist. When your 0.1 Realm is up to date, `lyracore update`
-offers to download 0.2. LyraCore 0.2 then says that it cannot run this folder, and changes nothing. Keep
-the 0.1 Release that `project.json` names: `lyracore start` goes on using it. A Source Checkout of 0.2
-refuses the data of a 0.1 Realm in the same way, so keep the 0.1 checkout too.
+0.2 is not out yet. When it is, `lyracore update` offers it to a 0.1 Realm that is up to date. The Realm
+keeps its database when it moves to 0.2. The step that moves it is not built yet: this LyraCore refuses the
+folder of a 0.1 Realm and changes nothing, and a Source Checkout of 0.2 refuses its data in the same way. So
+keep the 0.1 Release that `project.json` names, or the 0.1 checkout. `lyracore start` goes on using it.
 
-The offer needs your consent: type `yes`, or pass `--yes` in a script. If you already downloaded 0.2,
-`lyracore update` asks before opening it again. `--check` names 0.2 and changes nothing. Without a
-terminal, `lyracore update` only names 0.2 and succeeds, so a script that keeps your Realm up to date
-goes on working.
+Read the release notes of 0.2 before you answer the offer. Type `yes` to download 0.2, or pass `--yes` in a
+script. If you already downloaded 0.2, `lyracore update` asks before opening it again. `--version 0.2.0`
+follows the same steps and still updates 0.1 first. `--check` names 0.2 when it is available and changes
+nothing. Without a terminal, `lyracore update` only names 0.2 and succeeds, so a script that keeps your
+Realm up to date goes on working.
 
 If the last update of the folder did not finish, the update goes on with the Release that began it,
 and downloads it if it is not installed. `--version` can name a later one of the same line, such as
@@ -339,7 +339,7 @@ lyracore client pack --out DIR [--zip]
 lyracore packages add FOLDER|GIT-URL|NAME [--yes]
 lyracore packages update [NAME] [--yes]
 lyracore packages enable NAME
-lyracore packages disable NAME
+lyracore packages disable NAME [--yes]
 lyracore packages remove NAME [--yes]
 lyracore packages apply [DATABASE ...] [--check] [--yes] [--force-all] [--client-data PATH]
 lyracore packages config NAME [KEY [VALUE]] [--new] [--database NAME ...]
@@ -634,6 +634,7 @@ network access to the collection.
 
 ```bash
 ./lyracore packages disable my-package        # out of the build, still on disk
+./lyracore packages disable my-package --yes  # answer the question about its rows in advance
 ./lyracore packages enable my-package         # back into the build
 ./lyracore packages remove my-package         # delete a disabled Package, asks first
 ./lyracore packages remove my-package --yes   # answer the deletion question in advance
@@ -647,20 +648,44 @@ Packages the next build compiles.
 Both directories are on the same filesystem, so the rename is atomic and each verb undoes the other's
 move. The Provenance Stamp lives inside the folder, so it travels with the move and is never
 rewritten: a re-enabled Package still reports its Package Source and still reads as `clean` rather
-than drifted. Neither verb asks something. `disable` still takes `--yes`, which has no effect.
+than drifted. `enable` never asks. `disable` asks before it deletes rows.
 
 Name collisions fail before anything moves, on the Rust identifier rather than the folder name. A
 disabled `foo_bar` cannot be enabled next to an enabled `foo-bar`, because both fold onto
 `pkg_foo_bar`.
 
-**`disable` refuses a Package with compiled Rust if the Realm has data.** The next build would have none of
-its tables, and the Native Host cannot remove a table from the data of a Realm, also an empty one. So every
-later publish would fail. Keep the Package, or make a new Realm without it. If you never published the
-Package, move its folder to `.lyracore/packages-disabled/` yourself. The message has the command.
+**`disable` runs Package Teardown for a Package with compiled Rust if the Realm has data.** The next build
+has none of the Package's tables, and a publish removes a table only while it is empty. So the rules of the
+Realm have to empty them first, and the Realm must run. If it does not run, `disable` refuses and changes
+nothing. Stop `dev watch` before, because it would load each step. `disable` does these steps:
+
+1. It moves the folder, builds the rules without the Package and asks the Host for its plan on every Shard
+   that this folder published to. This takes as long as a publish. The Realm does not change.
+2. It prints the rows that go, for each Shard and table, and the tables that the next publish removes. Then
+   it asks once. `--yes` answers in advance.
+3. It calls `teardown_package` on every Shard, then once more on each. The Package stops, its tables and its
+   Package Config are empty, and its Characters stay as Dormant Characters.
+
+Nothing brings the rows back. Then `packages apply` publishes without the Package and removes the tables.
+Name every Shard that `disable` lists. Until then the old rules run with the Package stopped, and enabling
+it again does not start it.
+
+If something refuses before step 3, no row goes and the folder is back in `packages/`. This can be your
+answer, a build that fails, a Shard that does not take the rules, or an outbox table of the Package with a
+message that has no answer yet. If you interrupt the command, run `packages enable` to move the folder back.
+
+The Shards do not share a transaction. If one refuses in step 3, the Package is already stopped and empty on
+the Shards before it, and the message names them. The usual cause is a Character of the Package that is
+between two Shards. The folder is back in `packages/`. Run `disable` again, and it finishes every Shard. To
+keep the Package, finish the teardown too, publish without it, then enable it again. It starts with empty
+tables.
+
+If you never published the Package, you can move its folder to `.lyracore/packages-disabled/` yourself.
+Without a running Realm, the message has the command.
 
 **A Custom Release refuses to disable a Package that it has built in.** Its rules contain the Package with
-or without the folder. A new Release without the Package cannot take over a Realm that has its tables. Keep
-the Package, or make a new Realm with a Release that was built without it.
+or without the folder. A new Release without the Package cannot take over a Realm that has rows in its
+tables. Keep the Package, or make a new Realm with a Release that was built without it.
 
 `disable` moves the folder of every other Package. Its data and Package Config stay in the Realm. The next
 `packages apply` removes the artifacts that it applied.
@@ -961,8 +986,8 @@ If the Package Inventory contains Rust, or a target records pending Package Tear
 publishes this checkout's Module. It runs preflight and repairs schedules on each published Shard
 before continuing. Rust Packages cause a
 publish on every run, including disabled Packages whose code may still be deployed after an offline disable;
-artifact provenance does not track compiled Rust. If a Realm has data, `packages disable` refuses a Rust
-Package. Do not take its folder away by hand then: the Host refuses rules that remove its tables.
+artifact provenance does not track compiled Rust. If a Realm has data, take a Rust Package out with
+`packages disable`, not by hand: the Host refuses rules without a table that has rows.
 
 `apply` builds the Module once for all targets. Before the first write, it asks the Host whether each
 target takes it. If one refuses, nothing changes on any of them. `--check` asks the same questions, so

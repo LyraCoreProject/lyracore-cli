@@ -313,6 +313,7 @@ pub(crate) fn replacing<T>(
 
 /// The rules that each database can hold, the last ones first.
 type Named = BTreeMap<String, Vec<String>>;
+const NAMED: &str = "databases.json";
 
 /// Notes that a database holds the rules `digest`, and at most `keep` rules in all.
 fn name(
@@ -324,18 +325,7 @@ fn name(
 ) -> Result<Named> {
     let root = project.rules_dir();
     let _lock = lock(&root)?;
-    let file = root.join("databases.json");
-    let mut named: Named = match fs::read(&file) {
-        Ok(text) => serde_json::from_slice(&text).map_err(|error| {
-            Error::Process(format!(
-                "cannot read {}: {error}. Delete it. Then the libraries that it names go after the next \
-                 publish, except the new one.",
-                file.display()
-            ))
-        })?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Named::new(),
-        Err(error) => return Err(error.into()),
-    };
+    let mut named = named(&root)?;
     let rules = named.entry(format!("{server}/{database}")).or_default();
     rules.retain(|other| other != digest);
     rules.insert(0, digest.into());
@@ -343,8 +333,32 @@ fn name(
     let mut new = tempfile::NamedTempFile::new_in(&root)?;
     serde_json::to_writer_pretty(&mut new, &named)?;
     new.as_file().sync_all()?;
-    new.persist(&file).map_err(|error| error.error)?;
+    new.persist(root.join(NAMED)).map_err(|error| error.error)?;
     Ok(named)
+}
+
+fn named(root: &Path) -> Result<Named> {
+    let file = root.join(NAMED);
+    match fs::read(&file) {
+        Ok(text) => serde_json::from_slice(&text).map_err(|error| {
+            Error::Process(format!(
+                "cannot read {}: {error}. Delete it. Then the libraries that it names go after the next \
+                 publish, except the new one.",
+                file.display()
+            ))
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Named::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The databases at `server` that this folder published to.
+pub(crate) fn databases(project: &ProjectLayout, server: &str) -> Result<Vec<String>> {
+    let named = named(&project.rules_dir())?;
+    let here = named
+        .keys()
+        .filter_map(|place| place.strip_prefix(server)?.strip_prefix('/'));
+    Ok(here.map(str::to_owned).collect())
 }
 
 /// Deletes the libraries that no database holds. The patches of `dev watch` are among them: a Host
@@ -396,9 +410,16 @@ fn plan(
             ))
         }
         Err(error) => {
-            return Err(Error::Process(format!(
+            let mut refusal = format!(
                 "'{database}' does not take these rules, and it keeps its old ones: {error}"
-            )))
+            );
+            if refusal.contains(TABLES_WITH_ROWS) {
+                refusal.push_str(
+                    "\nIf a Package with these tables left the build, put it back with `lyracore packages \
+                     enable NAME`. Then `lyracore packages disable NAME` empties them, while the Realm runs.",
+                );
+            }
+            return Err(Error::Process(refusal));
         }
     };
     if let Some(reason) = answer["ManualMigrate"]["reason"].as_str() {
@@ -419,6 +440,36 @@ fn plan(
         changes: plan["migrate_plan"].as_str().unwrap_or_default().into(),
         approval: approval.into(),
     }))
+}
+
+/// How the Host, native-host/src/native/publish.rs, starts the list `table (rows), table (rows)`.
+pub(crate) const TABLES_WITH_ROWS: &str =
+    "these tables have rows, and the new rules do not declare them: ";
+
+/// The tables whose rows keep a database from taking the rules `digest`. Every other refusal is an error.
+pub(crate) fn tables_with_rows(
+    project: &ProjectLayout,
+    http: &dyn HttpClient,
+    server: &str,
+    database: &str,
+    digest: &str,
+) -> Result<Vec<(String, u64)>> {
+    let credential = crate::token::native_owner(project)?;
+    let Err(error) = plan(http, credential.token(), server, database, digest) else {
+        return Ok(Vec::new());
+    };
+    named_rows(&error.to_string()).ok_or(error)
+}
+
+fn named_rows(refusal: &str) -> Option<Vec<(String, u64)>> {
+    let (_, tables) = refusal.split_once(TABLES_WITH_ROWS)?;
+    let mut rows = Vec::new();
+    for table in tables.lines().next()?.split(", ") {
+        let (name, count) = table.strip_suffix(')')?.split_once(" (")?;
+        rows.push((name.to_owned(), count.parse().ok()?));
+    }
+    rows.sort();
+    Some(rows)
 }
 
 /// Asks every database whether it takes the rules, before the first one changes.
@@ -754,6 +805,31 @@ mod tests {
         let error = stage(&project, &missing, "0.2.0", None).unwrap_err();
         assert!(error.to_string().contains("share/rules.so"), "{error}");
         assert!(!project.rules_dir().exists());
+    }
+
+    #[test]
+    fn only_a_refusal_for_rows_names_tables() {
+        let tmp = TempDir::new().unwrap();
+        let project = checkout(&tmp);
+        let ask = |refusal: &str| {
+            let http = FakeHttp::refusing("/pre_publish?", refusal);
+            tables_with_rows(&project, &http, SERVER, "lyracore", "digest")
+        };
+        let rows = |table: &str, rows| (table.to_string(), rows);
+        assert_eq!(
+            ask(&format!("{TABLES_WITH_ROWS}pkg_b (20), pkg_a (1)")).unwrap(),
+            [rows("pkg_a", 1), rows("pkg_b", 20)]
+        );
+        for other in ["a column changed", &format!("{TABLES_WITH_ROWS}pkg_a")] {
+            let error = ask(other).unwrap_err().to_string();
+            assert!(error.contains(other), "{error}");
+        }
+        let fits = FakeHttp::new();
+        assert!(
+            tables_with_rows(&project, &fits, SERVER, "lyracore", "digest")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     fn planned(plan: &str) -> FakeHttp {
