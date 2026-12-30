@@ -75,6 +75,10 @@ fn publisher_holds_token(project: &crate::project::ProjectLayout) -> bool {
 /// The token in that configuration, which is TOML, if a shell command can read it too. Every token of a
 /// Host is that plain. An empty value or a string with an escape is not.
 fn token_in(config: &str) -> Option<&str> {
+    // A line of a longer string can look like the key.
+    if config.contains("\"\"\"") || config.contains("'''") {
+        return None;
+    }
     let before_tables = |line: &&str| !line.trim_start().starts_with('[');
     let token = config.lines().take_while(before_tables).find_map(|line| {
         let value = line.trim_start().strip_prefix("spacetimedb_token")?;
@@ -117,8 +121,8 @@ pub(crate) fn require_kept(project: &crate::project::ProjectLayout) -> Result<()
     } else if copies.first().is_some_and(|(copy, _)| *copy == config) {
         // It writes nothing if it finds no token.
         format!(
-            "write the file again:\n      (umask 077; token=$(sed -n \"s/^[[:space:]]*spacetimedb_token\
-             [[:space:]]*=[[:space:]]*[\\\"']\\([[:alnum:]_.-]*\\)[\\\"'].*/\\1/p\" {}); \
+            "write the file again:\n      (umask 077; token=$(sed -n \"/^[[:space:]]*\\[/q; \
+             s/^[[:space:]]*spacetimedb_token[[:space:]]*=[[:space:]]*[\\\"']\\([[:alnum:]_.-]*\\)[\\\"'].*/\\1/p\" {}); \
              [ -n \"$token\" ] && echo \"$token\" > {token})",
             shell_quote(&config)
         )
@@ -241,6 +245,7 @@ mod tests {
             format!("spacetimedb_token = \"{FAKE_TOKEN}\"\n"),
             format!("spacetimedb_token=\"{FAKE_TOKEN}\""),
             format!("# mine\n\tspacetimedb_token\t= '{FAKE_TOKEN}' # \"kept\"\n"),
+            format!("spacetimedb_token = '{FAKE_TOKEN}'\n [mine]\nspacetimedb_token = 'another'\n"),
         ] {
             std::fs::write(project.native_cli_config(), &config).unwrap();
             assert!(run(&refusal()), "{config}");
@@ -260,6 +265,9 @@ mod tests {
             assert!(!run(&message), "{config}");
             assert!(!project.token_file().exists(), "{config}");
         }
+        let config = "note = '''\nspacetimedb_token = \"a-token-in-a-longer-string\"\n'''";
+        std::fs::write(project.native_cli_config(), config).unwrap();
+        assert!(!refusal().contains("again"));
     }
 
     #[test]
