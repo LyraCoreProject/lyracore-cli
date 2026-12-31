@@ -117,7 +117,8 @@ fn persist_new_private_file(directory: &Path, path: &Path, bytes: &[u8]) -> Resu
     }
 }
 
-pub(crate) const RELEASE_LOG_DIR: &str = "LYRACORE_RELEASE_LOG_DIR";
+/// The Host reads it, see native-host/release-logs.patch of LyraCore.
+const RELEASE_LOG_DIR: &str = "LYRACORE_RELEASE_LOG_DIR";
 pub(super) const RELEASE_LOG_SUBDIR: &str = "realm";
 
 const INFO_LOGS: &str = "[logs]\nlevel = \"info\"\n";
