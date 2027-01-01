@@ -364,6 +364,28 @@ fn a_download_that_cannot_be_used_changes_nothing() {
 }
 
 #[test]
+fn update_check_finds_a_later_release_for_the_build_example() {
+    let machine = Machine::new();
+    let custom = machine.release("0.2.0+myname", "c");
+    Machine::install_cli(&custom);
+    Machine::install_cli(&machine.release("0.2.1", "d"));
+    let launcher = custom.join("bin/lyracore");
+    let init = machine.run_with(&launcher, machine.tmp.path(), &["init", "realm"]);
+    assert!(init.status.success(), "{init:?}");
+    let folder = machine.tmp.path().join("realm");
+    let record = folder.join(".lyracore/project.json");
+    let before = std::fs::read(&record).unwrap();
+
+    let output = machine.run_with(&launcher, &folder, &["update", "--check"]);
+
+    assert!(output.status.success(), "{output:?}");
+    let shown = text(&output.stdout);
+    assert!(shown.contains("only records LyraCore 0.2.1"), "{shown}");
+    assert_eq!(std::fs::read(record).unwrap(), before);
+    machine.assert_no_download();
+}
+
+#[test]
 fn the_latest_release_of_the_realms_line_comes_first() {
     let machine = Machine::new();
     machine.list(&[("0.2.0", false), ("0.1.2", false)]);

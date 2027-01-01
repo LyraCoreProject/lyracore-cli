@@ -405,21 +405,24 @@ impl Command {
 }
 
 fn parse_build(args: &[&str]) -> Result<Command> {
-    let mut options = build::BuildOptions::default();
+    let mut version = None;
+    let mut out = None;
+    let mut editor = None;
+    let mut tuned = false;
     let mut rest = args;
     while let Some((flag, tail)) = rest.split_first() {
         let slot = match *flag {
-            "--version" => &mut options.version,
-            "--out" => &mut options.out,
-            "--editor" => &mut options.editor,
+            "--version" => &mut version,
+            "--out" => &mut out,
+            "--editor" => &mut editor,
             "--tuned" => {
-                options.tuned = true;
+                tuned = true;
                 rest = tail;
                 continue;
             }
             other => {
                 return Err(Error::Usage(format!(
-                    "unknown `build` option '{other}'; usage: lyracore build [--version VERSION] \
+                    "unknown `build` option '{other}'; usage: lyracore build --version VERSION \
                      [--out DIR] [--editor DIR] [--tuned]"
                 )))
             }
@@ -436,7 +439,19 @@ fn parse_build(args: &[&str]) -> Result<Command> {
             }
         }
     }
-    Ok(Command::Build(options))
+    let version = version.ok_or_else(|| {
+        Error::Usage(
+            "`lyracore build` needs --version. `lyracore update` uses the version to find later \
+             Releases for your Realm.\nTry `lyracore build --version 0.2.0+myname`."
+                .into(),
+        )
+    })?;
+    Ok(Command::Build(build::BuildOptions {
+        version,
+        out,
+        editor,
+        tuned,
+    }))
 }
 
 /// Where a command may run.
@@ -1231,7 +1246,7 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("`lyracore start`"), "{error}");
         for args in [
-            &["build"][..],
+            &["build", "--version", "0.2.0+myname"][..],
             &["publish"],
             &["preflight"],
             &["packages", "new", "x"],
@@ -1318,7 +1333,7 @@ mod tests {
                 "--tuned"
             ]),
             Command::Build(build::BuildOptions {
-                version: Some("0.1.0-alpha.1".into()),
+                version: "0.1.0-alpha.1".into(),
                 out: Some("dist".into()),
                 editor: Some("meld".into()),
                 tuned: true,
@@ -1328,9 +1343,17 @@ mod tests {
         for bad in [
             &["build", "--version"][..],
             &["build", "--version", "1", "--version", "2"],
-            &["build", "--target", "x"],
-            &["build", "--editor"],
-            &["build", "--editor", "one", "--editor", "two"],
+            &["build", "--version", "1", "--target", "x"],
+            &["build", "--version", "1", "--editor"],
+            &[
+                "build",
+                "--version",
+                "1",
+                "--editor",
+                "one",
+                "--editor",
+                "two",
+            ],
         ] {
             assert!(Command::parse(&args(bad)).is_err(), "{bad:?}");
         }

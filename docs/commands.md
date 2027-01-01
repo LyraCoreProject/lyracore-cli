@@ -45,18 +45,31 @@ the CLI version and its pinned commit when available.
 A **Release** is a prebuilt LyraCore for one platform. An **Official Release** is the one Core CI
 builds on a tag; a **Custom Release** is the same thing made by `lyracore build` from a Source
 Checkout, with that checkout's enabled Packages' Rust compiled into the Module. An Official Release
-includes the prebuilt World Editor. A Custom Release can include it with `build --editor`.
-A Release user installs no Rust and no SpacetimeDB CLI.
+includes the prebuilt World Editor. To include it in a Custom Release, add `--editor DIR` to the
+[build command](#build). A Release user installs no Rust and no SpacetimeDB CLI.
 
 ### `build`
 
-`lyracore build [--version VERSION] [--out DIR] [--editor DIR] [--tuned]` runs in a Source Checkout and builds for the
-machine it runs on: Linux builds Linux, macOS builds macOS, and the architecture follows the host.
+`lyracore build --version VERSION [--out DIR] [--editor DIR] [--tuned]` runs in a Source Checkout.
+It builds for the operating system and processor of the machine that runs it.
 It writes `DIR/lyracore-VERSION-OS-ARCH/`, the same folder as a `.tar.gz`, and the archive's
-SHA-256 beside it. `DIR` defaults to `target/lyracore-release/`; `VERSION` defaults to
-`custom-<first 8 characters of the Core commit>`.
+SHA-256 beside it. `DIR` defaults to `target/lyracore-release/`.
 
-It builds the Module with `debug_reducers` and no other feature, the importer, the Package checker,
+You must give a version. For a Custom Release based on 0.2.0, run
+
+```sh
+lyracore build --version 0.2.0+myname
+```
+
+`lyracore update` ignores the part after `+` when it compares versions. It can move this Realm to
+0.2.1. Use the version of your checkout and replace `myname` with a name of your own. If your Realm
+needs Rust Packages, select a Release that includes them with `lyracore update --version VERSION`.
+
+`--version custom-local` still works, but the name has no Release Line. No later Release can update
+its Realm. The same limit applies to a test build such as `0.2.0-custom.1`, which comes before
+the 0.2 line.
+
+The command builds the Module with `debug_reducers` and no other feature, the importer, the Package checker,
 the Native Host and the SpacetimeDB CLI from the patched checkout `dev up` uses, then downloads the
 Bun that `datascripts/package.json` pins and checks it against `datascripts/bun-downloads.json`.
 Downloads are cached under `.lyracore/downloads/`.
@@ -326,7 +339,7 @@ Script and data Packages work in a project folder. Their Datascripts are copied 
 `.lyracore/datascript-stage/` next to a link to the Release's `share/datascripts`, so the same
 relative imports resolve as in a checkout, and the Release's Bun runs them. A Package with Rust
 (`src/mod.rs`) is refused unless the Release's manifest lists it in `packages`; to change Rust,
-work in a Source Checkout and `lyracore build` a Custom Release. `packages update` and
+work in a Source Checkout and [build a Custom Release](#build). `packages update` and
 `packages enable` refuse such a Package before they change anything. A Release does not install a
 Package's client content: `client sync` needs a Source Checkout.
 
@@ -338,7 +351,7 @@ lyracore help [--all | COMMAND ...]
 lyracore version
 lyracore triage
 lyracore doctor
-lyracore build [--version VERSION] [--out DIR] [--editor DIR] [--tuned]
+lyracore build --version VERSION [--out DIR] [--editor DIR] [--tuned]
 lyracore init FOLDER [--http-port PORT]
 lyracore start [--lan IP | --vpn IP] [--foreground]
 lyracore stop [--forget]
@@ -1538,7 +1551,7 @@ foreground; close the window or press Ctrl+C to stop it.
 
 In an Official Release Project Folder, use `lyracore start` to start the Realm and
 `lyracore editor` to run the bundled binary on that folder's HTTP port. A Custom Release
-includes the World Editor when supplied with `lyracore build --editor DIR`.
+includes the World Editor when supplied with `lyracore build --version 0.2.0+myname --editor DIR`.
 
 **Linux runtime packages.** If the CLI reports missing WebKitGTK libraries, install
 `libwebkit2gtk-4.1-0` on Debian or Ubuntu, `webkit2gtk-4.1` on Arch, or

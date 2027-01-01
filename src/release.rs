@@ -308,7 +308,7 @@ esac
 refuse() {
     printf 'lyracore: LyraCore %s is built for %s %s%s, but %s.\n' \
         "$version" "$os" "$arch" "${glibc:+ with glibc $glibc or newer}" "$1" >&2
-    printf 'lyracore: download the Release for this machine, or build one with `lyracore build` in a Source Checkout.\n' >&2
+    printf 'lyracore: download the Release for this machine, or run `lyracore build --version 0.2.0+myname` in a Source Checkout.\n' >&2
     exit 1
 }
 if [ "$os" != "$host_os" ] || [ "$arch" != "$host_arch" ]; then
