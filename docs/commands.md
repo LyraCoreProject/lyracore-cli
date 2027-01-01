@@ -770,6 +770,9 @@ update replaces the whole folder, so it may only run when every byte in that fol
 somewhere else. That is `packages remove`'s rule, for the same reason: local edits to an installed
 copy are recorded nowhere, and neither command can get them back.
 
+What `packages build` and `packages apply` write into `data/.generated/` is no local edit, because
+the next build writes it again. Artifacts in that folder that no build wrote still count.
+
 **The previous revision is kept until the new one is proven.** The old folder moves out of the
 inventory and the new revision installs in its place. Enabled server-content changes run
 `preflight`, including changes that remove server content. Disabled Packages remain disabled and

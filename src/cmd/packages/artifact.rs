@@ -36,7 +36,7 @@ use super::script::{self, ScriptArtifact};
 use crate::{Error, Result};
 
 /// Where a Package's generated Delta artifacts live, relative to the Package folder.
-const GENERATED_DIR: &str = "data/.generated";
+pub(super) const GENERATED_DIR: &str = "data/.generated";
 
 /// The only artifact envelope version this CLI reads.
 const DELTA_VERSION: u64 = 1;
