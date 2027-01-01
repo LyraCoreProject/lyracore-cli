@@ -197,9 +197,12 @@ pub(crate) fn world_snapshot(project: &ProjectLayout) -> Result<WorldSnapshot> {
 }
 
 fn parse_snapshot(project: &ProjectLayout, report: &[u8]) -> Result<WorldSnapshot> {
-    let snapshot: WorldSnapshot = serde_json::from_slice(report).map_err(|error| {
+    let mut snapshot: WorldSnapshot = serde_json::from_slice(report).map_err(|error| {
         Error::PrerequisiteMissing(format!("invalid vmangos fetch report: {error}"))
     })?;
+    if let Some(moved) = beside_the_report(project, &snapshot.sqlite_path) {
+        snapshot.sqlite_path = moved;
+    }
     if snapshot.commit.len() != 40
         || !snapshot.commit.bytes().all(|b| b.is_ascii_hexdigit())
         || !project.root.join(&snapshot.sqlite_path).is_file()
@@ -210,6 +213,19 @@ fn parse_snapshot(project: &ProjectLayout, report: &[u8]) -> Result<WorldSnapsho
         )));
     }
     Ok(snapshot)
+}
+
+/// The fetch records an absolute path, which is wrong after a move of the Realm folder. The fetched
+/// file moves with the report: it is in `<snapshot>/mangos.sqlite` beside it.
+fn beside_the_report(project: &ProjectLayout, recorded: &str) -> Option<String> {
+    let recorded = Path::new(recorded);
+    let snapshot = recorded.parent()?.file_name()?;
+    let path = project
+        .root
+        .join(SOURCE_REPORT)
+        .with_file_name(snapshot)
+        .join(recorded.file_name()?);
+    path.is_file().then(|| path.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]
@@ -3378,6 +3394,31 @@ pub(crate) mod tests {
         assert!(!calls
             .iter()
             .any(|command| command.contains("complete_world_import")));
+    }
+
+    #[test]
+    fn a_moved_realm_folder_finds_its_world_source() {
+        let tmp = TempDir::new().unwrap();
+        let project = checkout(&tmp);
+        let fetched = project.root.join(".import/vmangos/0123-abcd/mangos.sqlite");
+        std::fs::create_dir_all(fetched.parent().unwrap()).unwrap();
+        std::fs::write(&fetched, "world").unwrap();
+        std::fs::write(
+            project.root.join(SOURCE_REPORT),
+            serde_json::json!({
+                "sqlite_path": "/old/realm/.import/vmangos/0123-abcd/mangos.sqlite",
+                "commit": SOURCE_COMMIT,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let snapshot = world_snapshot(&project).unwrap();
+        assert_eq!(Path::new(&snapshot.sqlite_path), fetched);
+
+        std::fs::remove_file(&fetched).unwrap();
+        let error = world_snapshot(&project).err().unwrap().to_string();
+        assert!(error.contains("/old/realm"), "{error}");
     }
 
     #[test]
