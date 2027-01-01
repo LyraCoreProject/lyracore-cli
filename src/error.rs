@@ -5,11 +5,13 @@ use thiserror::Error;
 /// | code | meaning                                                         |
 /// |------|-----------------------------------------------------------------|
 /// | 0    | success (including "already up" and "already down")             |
-/// | 1    | the operation failed — a prerequisite, a subprocess, or refusal |
+/// | 1    | the operation failed                                            |
 /// | 2    | the invocation was wrong (bad usage, or not inside a checkout)  |
+/// | 78   | the foreground supervisor refused to restart                    |
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_FAILURE: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
+pub const EXIT_REFUSED: i32 = 78;
 
 #[derive(Error, Debug)]
 pub enum Error {
@@ -24,6 +26,9 @@ pub enum Error {
 
     #[error("process error: {0}")]
     Process(String),
+
+    #[error("{0}")]
+    HostRefused(String),
 
     /// A failed request to the local SpacetimeDB node (`http.rs`).
     ///
@@ -68,6 +73,7 @@ impl Error {
     pub fn exit_code(&self) -> i32 {
         match self {
             Error::ProjectLayout(_) | Error::Usage(_) => EXIT_USAGE,
+            Error::HostRefused(_) => EXIT_REFUSED,
             _ => EXIT_FAILURE,
         }
     }

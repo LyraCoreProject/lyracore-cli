@@ -41,6 +41,7 @@ struct Inner {
     ignores_signals: bool,
     other_user: bool,
     fail_identity_after: Option<usize>,
+    startup_exit: Option<std::process::ExitStatus>,
     failures: HashMap<String, String>,
     failure_cures: Vec<(String, String)>,
     /// Canned stdout, keyed by a substring of the rendered command. Overrides the defaults below.
@@ -193,6 +194,13 @@ impl FakeStack {
             .failure_cures
             .push((cure.to_string(), needle.to_string()));
         self.fail_on(needle, message)
+    }
+
+    pub fn exiting_during_start(self, code: u8) -> Self {
+        use std::os::unix::process::ExitStatusExt;
+        self.0.lock().unwrap().startup_exit =
+            Some(std::process::ExitStatus::from_raw(i32::from(code) << 8));
+        self
     }
 
     pub fn fail_identity_after(self, reads: usize) -> Self {
@@ -669,8 +677,8 @@ impl ProcessInspector for FakeProcessInspector {
         self.0.lock().unwrap().missing_address != Some(ip.to_string())
     }
 
-    fn reap_exited(&self, _pid: u32) -> bool {
-        false
+    fn reap_exited(&self, _pid: u32) -> Option<std::process::ExitStatus> {
+        self.0.lock().unwrap().startup_exit.take()
     }
 
     fn identity(&self, pid: u32) -> Result<Option<String>> {

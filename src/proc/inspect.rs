@@ -7,7 +7,8 @@
 use crate::{Error, Result};
 use std::io::Read;
 use std::net::{Ipv4Addr, TcpListener, TcpStream, ToSocketAddrs};
-use std::process::{Command, Output};
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Command, ExitStatus, Output};
 use std::time::Duration;
 
 /// The portion of an `identity()` string that survives an `exec` in the same process.
@@ -40,7 +41,7 @@ pub trait ProcessInspector {
     fn legacy_identity(&self, pid: u32) -> Result<Option<String>>;
 
     /// Reap a child that exited while this CLI was waiting for it to start.
-    fn reap_exited(&self, pid: u32) -> bool;
+    fn reap_exited(&self, pid: u32) -> Option<ExitStatus>;
 
     /// Is something accepting connections on `host:port`? The host matters since `--lan`: a
     /// gateway bound to a LAN address does not answer on loopback.
@@ -364,14 +365,12 @@ impl ProcessInspector for RealProcessInspector {
         read_identity(pid, ps(pid).output())
     }
 
-    fn reap_exited(&self, pid: u32) -> bool {
+    fn reap_exited(&self, pid: u32) -> Option<ExitStatus> {
         use rustix::process::{waitpid, Pid, WaitOptions};
-        let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
-            return false;
-        };
-        // A host inherited from an earlier CLI is not our child. Its identity
-        // and start time are still checked separately.
-        matches!(waitpid(Some(pid), WaitOptions::NOHANG), Ok(Some(_)))
+        let pid = Pid::from_raw(i32::try_from(pid).ok()?)?;
+        // A Host from an earlier command is not our child. Its identity still needs a check.
+        let (_, status) = waitpid(Some(pid), WaitOptions::NOHANG).ok()??;
+        Some(ExitStatus::from_raw(status.as_raw()))
     }
 
     fn world_ready(&self, host: &str, port: u16) -> bool {

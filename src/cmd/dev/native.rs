@@ -549,7 +549,7 @@ impl DevManager {
     /// of the Module holds the database until every Creature stands, and a publish or a call gives up
     /// after ten seconds. Once the database is open, nothing but a publish holds it.
     fn wait_for_database(
-        &self,
+        &mut self,
         inspector: &dyn ProcessInspector,
         http: &dyn HttpClient,
         credential: &Credential,
@@ -587,7 +587,7 @@ impl DevManager {
     }
 
     pub(super) fn initialize_native(
-        &self,
+        &mut self,
         inspector: &dyn ProcessInspector,
         http: &dyn HttpClient,
         credential: &Credential,
@@ -1659,6 +1659,45 @@ mod tests {
             spawns.filter(|c| matches!(c, Call::Spawn { .. })).count(),
             1
         );
+    }
+
+    #[test]
+    fn only_a_foreground_start_passes_on_status_78_before_readiness() {
+        for (foreground, code, expected) in [(true, 78, 78), (true, 42, 1), (false, 78, 1)] {
+            let tmp = TempDir::new().unwrap();
+            let mut dev = DevManager::new(release_project(&tmp)).unwrap();
+            let stack = FakeStack::new().exiting_during_start(code);
+            let start = if foreground {
+                DevManager::run_in_foreground
+            } else {
+                DevManager::up
+            };
+            let error = start(
+                &mut dev,
+                &stack.runner(),
+                &stack.inspector(),
+                &FakeHttp::new(),
+                ClientBind::Loopback,
+            )
+            .unwrap_err();
+            assert_eq!(error.exit_code(), expected);
+            assert!(error.to_string().contains("exited during startup"));
+            assert!(stack.terminated().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_foreground_start_passes_on_only_status_78_after_readiness() {
+        let tmp = TempDir::new().unwrap();
+        let dev = DevManager::new(release_project(&tmp)).unwrap();
+        for (code, expected) in [(78, 78), (42, 1)] {
+            let child = std::process::Command::new("sh")
+                .args(["-c", &format!("exit {code}")])
+                .spawn()
+                .unwrap();
+            let error = dev.wait_for_end(LoggedChild::Real(child)).unwrap_err();
+            assert_eq!(error.exit_code(), expected);
+        }
     }
 
     #[test]

@@ -2,8 +2,10 @@ use super::CommandSpec;
 use crate::{Error, Result};
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
+#[cfg(test)]
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 
 pub enum LoggedChild {
     Real(std::process::Child),
@@ -21,31 +23,33 @@ impl LoggedChild {
     }
 
     /// Waits for the process to end and says how it ended.
-    pub(crate) fn wait(self) -> Result<String> {
+    pub(crate) fn wait(self) -> Result<ExitStatus> {
         match self {
-            Self::Real(mut child) => Ok(child.wait()?.to_string()),
+            Self::Real(mut child) => Ok(child.wait()?),
             #[cfg(test)]
-            Self::Fake(..) => Ok("signal: 9 (SIGKILL)".into()),
+            Self::Fake(..) => Ok(ExitStatus::from_raw(9)),
         }
     }
 
-    /// During startup we can still prove ownership without ps. An unreaped child holds its PID
-    /// until we wait for it. Never signal after a startup probe has reaped it.
-    pub(crate) fn stop(self, timeout: std::time::Duration) -> Result<()> {
+    /// Only an unreaped child still owns its PID. Never signal it after a startup check reaps it.
+    pub(crate) fn stop(self, timeout: std::time::Duration) -> Result<Option<ExitStatus>> {
         match self {
             Self::Real(mut child) => stop_child(&mut child, timeout),
             #[cfg(test)]
-            Self::Fake(pid, runner) => runner.terminate(pid),
+            Self::Fake(pid, runner) => runner.terminate(pid).map(|()| None),
         }
     }
 }
 
-fn stop_child(child: &mut std::process::Child, timeout: std::time::Duration) -> Result<()> {
+fn stop_child(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> Result<Option<ExitStatus>> {
     use rustix::process::{kill_process, Pid, Signal};
     match child.try_wait() {
-        Ok(Some(_)) => return Ok(()),
+        Ok(Some(status)) => return Ok(Some(status)),
         Err(error) if error.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error()) => {
-            return Ok(())
+            return Ok(None)
         }
         Err(error) => return Err(error.into()),
         Ok(None) => {}
@@ -54,15 +58,14 @@ fn stop_child(child: &mut std::process::Child, timeout: std::time::Duration) -> 
     if kill_process(Pid::from_child(child), Signal::TERM).is_ok() {
         let deadline = std::time::Instant::now() + timeout;
         while std::time::Instant::now() < deadline {
-            if child.try_wait()?.is_some() {
-                return Ok(());
+            if let Some(status) = child.try_wait()? {
+                return Ok(Some(status));
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
     child.kill()?;
-    child.wait()?;
-    Ok(())
+    Ok(Some(child.wait()?))
 }
 
 pub trait ProcessRunner {
