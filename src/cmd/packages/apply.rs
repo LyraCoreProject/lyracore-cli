@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use crate::cmd::dev::{call_as_operator, query_as_operator};
 use crate::cmd::import::{self, Prompt};
 use crate::cmd::packages::artifact::{self, Artifact, SPELL_FAMILY};
 use crate::cmd::packages::script::{self, ScriptArtifact, SCRIPT_FAMILY};
@@ -13,6 +14,7 @@ use crate::http::HttpClient;
 use crate::proc::{CommandSpec, ProcessInspector, ProcessRunner};
 use crate::project::ProjectLayout;
 use crate::rules;
+use crate::token::Credential;
 use crate::{Error, Result};
 
 /// The reducer that applies one family's whole enabled plan in one transaction.
@@ -50,6 +52,7 @@ struct Target {
     spell: Option<String>,
     /// Why the script family does not need this Shard, when it does not.
     script: Option<String>,
+    sources: Option<Vec<Vec<String>>>,
 }
 
 impl Target {
@@ -129,15 +132,17 @@ fn ask(
 ) -> Result<String> {
     runner
         .run_and_wait(&import::sql_command(project, database, query))
-        .map_err(|e| {
-            Error::Process(format!(
-                "could not read Package artifact provenance from '{database}': {e}\n  A failed \
+        .map_err(|e| provenance_error(database, e))
+}
+
+fn provenance_error(database: &str, e: Error) -> Error {
+    Error::Process(format!(
+        "could not read Package artifact provenance from '{database}': {e}\n  A failed \
                  query is not an empty result, so nothing was applied. Check that the node is up \
                  and '{database}' is published (`lyracore dev status`), and that its module is \
                  current — `game_package_import` only exists once the Package artifact apply stage \
                  has been published to this Shard."
-            ))
-        })
+    ))
 }
 
 /// Read one Shard's spell-family provenance.
@@ -219,16 +224,19 @@ fn read_base_stamp(
 fn require_matching_world_source(
     project: &ProjectLayout,
     runner: &dyn ProcessRunner,
-    database: &str,
+    target: &Target,
     spell_source: &str,
 ) -> Result<()> {
-    let recorded = ask(
-        project,
-        runner,
-        database,
-        "SELECT family, source_sha FROM game_import_meta",
-    )?;
-    for row in rows(&recorded, &["family", "source_sha"]) {
+    let database = &target.database;
+    let read;
+    let sources = if let Some(sources) = &target.sources {
+        sources
+    } else {
+        let recorded = ask(project, runner, database, SOURCES)?;
+        read = rows(&recorded, &["family", "source_sha"]);
+        &read
+    };
+    for row in sources {
         let [family, source] = row.as_slice() else {
             return Err(Error::Process(format!(
                 "invalid world import provenance from '{database}'; nothing was applied"
@@ -259,6 +267,136 @@ fn require_matching_world_source(
         }
     }
     Ok(())
+}
+
+const SOURCES: &str = "SELECT family, source_sha FROM game_import_meta";
+
+fn watch_target(
+    project: &ProjectLayout,
+    http: &dyn HttpClient,
+    owner: &Credential,
+    database: &str,
+    deltas: &[(&str, &str)],
+    scripts: &[(&str, &str)],
+) -> Result<Target> {
+    let recorded = query_as_operator::<[String; 4]>(
+        project,
+        http,
+        owner,
+        database,
+        "SELECT family, package, artifact_hash, base_source_sha FROM game_package_import \
+         WHERE family = 'spell' OR family = 'script'",
+    )
+    .map_err(|e| provenance_error(database, e))?;
+    let mut spell_rows = Vec::new();
+    let mut script_rows = Vec::new();
+    for [family, package, hash, base] in recorded {
+        let row = (package, hash, base);
+        match family.as_str() {
+            SPELL_FAMILY => spell_rows.push(row),
+            SCRIPT_FAMILY => script_rows.push(row),
+            _ => {}
+        }
+    }
+    let sources = if deltas.is_empty() && spell_rows.is_empty() {
+        Vec::new()
+    } else {
+        query_as_operator::<[String; 2]>(project, http, owner, database, SOURCES)
+            .map_err(|e| provenance_error(database, e))?
+    };
+    let base = sources
+        .iter()
+        .find(|[family, _]| family == SPELL_FAMILY)
+        .map_or("", |[_, sha]| sha.as_str());
+    Ok(Target {
+        database: database.to_string(),
+        spell: already_complete(SPELL_FAMILY, deltas, &spell_rows, Some(base)),
+        script: already_complete(SCRIPT_FAMILY, scripts, &script_rows, None),
+        sources: Some(sources.into_iter().map(Vec::from).collect()),
+    })
+}
+
+// These are the inputs of the full spell import, including the optional client patches.
+fn spell_base(project: &ProjectLayout, client: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let snapshot = import::world_snapshot(project).ok()?;
+    let mut hash = blake3::Hasher::new();
+    hash.update(snapshot.commit.as_bytes());
+    let sqlite = |suffix: &str| {
+        project
+            .root
+            .join(format!("{}{suffix}", snapshot.sqlite_path))
+    };
+    for file in [
+        sqlite(""),
+        sqlite("-wal"),
+        sqlite("-journal"),
+        client.join("dbc.MPQ"),
+        client.join("patch.MPQ"),
+        client.join("patch-2.MPQ"),
+        project.importer_bin(),
+    ] {
+        let path = file.as_os_str().as_encoded_bytes();
+        hash.update(&path.len().to_le_bytes());
+        hash.update(path);
+        match std::fs::metadata(file) {
+            Ok(m) if m.is_file() => {
+                for n in [
+                    m.dev(),
+                    m.ino(),
+                    m.len(),
+                    m.mtime() as u64,
+                    m.mtime_nsec() as u64,
+                    m.ctime() as u64,
+                    m.ctime_nsec() as u64,
+                ] {
+                    hash.update(&n.to_le_bytes());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                hash.update(b"absent");
+            }
+            _ => return None,
+        }
+    }
+    Some(hash.finalize().to_hex().to_string())
+}
+
+fn watch_spells(
+    project: &ProjectLayout,
+    http: &dyn HttpClient,
+    owner: &Credential,
+    database: &str,
+    base: &str,
+    artifacts: &[Artifact],
+) -> Result<bool> {
+    let mut packed = String::new();
+    for artifact in artifacts {
+        if artifact.updated_rows + artifact.inserted_rows > 0 {
+            let bytes = std::fs::read(&artifact.path)?;
+            let delta: serde_json::Value = serde_json::from_slice(&bytes)?;
+            packed.push_str(&delta.to_string());
+            packed.push('\n');
+        }
+    }
+    let args = [base.into(), packed.into(), false.into()];
+    match call_as_operator(
+        project,
+        http,
+        owner,
+        database,
+        "apply_watched_spells",
+        &args,
+    ) {
+        Ok(_) => Ok(true),
+        Err(Error::Http(message))
+            if message.ends_with(": the watched spell base needs a full import")
+                || message.ends_with("answered HTTP 404: No such procedure") =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Does this Shard already hold exactly these artifacts for `family`?
@@ -341,6 +479,9 @@ fn refusal(error: &Error) -> String {
     match error {
         Error::SubprocessFailed { code, message, .. } => {
             format!("{APPLY_REDUCER} refused the script plan (exit {code}): {message}")
+        }
+        Error::Http(message) => {
+            format!("{APPLY_REDUCER} refused the script plan (exit 1): {message}")
         }
         other => other.to_string(),
     }
@@ -494,7 +635,23 @@ pub(super) fn run_round(
     let script_digests = script_digests(scripts);
     let mut targets = Vec::with_capacity(shards.len());
     let mut publish_shards = Vec::new();
+    let watch = (options.watching && !options.force_all)
+        .then(|| crate::token::native_owner(project))
+        .transpose()?;
     for database in &shards {
+        if let Some(owner) = &watch {
+            let target = watch_target(
+                project,
+                http,
+                owner,
+                database,
+                &delta_digests,
+                &script_digests,
+            )?;
+            report_target(&target);
+            targets.push(target);
+            continue;
+        }
         let teardown = ask(
             project,
             runner,
@@ -510,12 +667,14 @@ pub(super) fn run_round(
         let target = if options.force_all {
             Target {
                 database: database.clone(),
+                sources: None,
                 spell: None,
                 script: None,
             }
         } else {
             Target {
                 database: database.clone(),
+                sources: None,
                 spell: already_complete(SPELL_FAMILY, &delta_digests, &spell_rows, Some(&base)),
                 script: already_complete(SCRIPT_FAMILY, &script_digests, &script_rows, None),
             }
@@ -545,7 +704,7 @@ pub(super) fn run_round(
         let snapshot = import::world_snapshot(project)?;
         for target in &targets {
             if target.spell.is_none() || spell_check_wanted {
-                require_matching_world_source(project, runner, &target.database, &snapshot.commit)?;
+                require_matching_world_source(project, runner, target, &snapshot.commit)?;
             }
         }
     }
@@ -634,11 +793,31 @@ pub(super) fn run_round(
         )?;
     }
 
-    // Only the spell family runs through the importer. A run that has nothing but Runtime Scripts
-    // to carry does not build it.
-    if wanted.iter().any(|t| t.spell.is_none()) {
+    let mut prepared = false;
+    if watch.is_none() && wanted.iter().any(|t| t.spell.is_none()) {
         import::prepare_importer(project, runner)?;
+        prepared = true;
     }
+    let mut apply_spells = |database: &str, client_data: &Path| {
+        if let Some(owner) = &watch {
+            if let Some(base) = spell_base(project, client_data) {
+                if watch_spells(project, http, owner, database, &base, artifacts)? {
+                    return Ok(());
+                }
+            }
+        }
+        if !prepared {
+            import::prepare_importer(project, runner)?;
+            prepared = true;
+        }
+        let mut command = apply_command(project, database, client_data, true)?;
+        if watch.is_some() {
+            if let Some(base) = spell_base(project, client_data) {
+                command = command.env("LYRACORE_WATCH_SPELL_BASE", base);
+            }
+        }
+        runner.run_streaming(&command)
+    };
     let digest = if publish_shards.is_empty() {
         None
     } else {
@@ -692,8 +871,7 @@ pub(super) fn run_round(
                             .to_string(),
                     )
                 })?;
-                let command = apply_command(project, &target.database, client_data, true)?;
-                if let Err(error) = runner.run_streaming(&command) {
+                if let Err(error) = apply_spells(&target.database, client_data) {
                     return Err(stopped(
                         &target.database,
                         SPELL_FAMILY,
@@ -716,8 +894,19 @@ pub(super) fn run_round(
                     script_count(scripts),
                     scripts.len()
                 );
-                let command = script_apply_command(project, &target.database, &packed)?;
-                if let Err(error) = runner.run_and_wait(&command) {
+                let result = if let Some(owner) = &watch {
+                    call_as_operator(
+                        project,
+                        http,
+                        owner,
+                        &target.database,
+                        APPLY_REDUCER,
+                        &[SCRIPT_FAMILY.into(), packed.as_str().into()],
+                    )
+                } else {
+                    runner.run_and_wait(&script_apply_command(project, &target.database, &packed)?)
+                };
+                if let Err(error) = result {
                     return Err(stopped(
                         &target.database,
                         SCRIPT_FAMILY,
@@ -1599,11 +1788,12 @@ mod tests {
             .with_rust()
             .with_script("greeter", 100300, "greeter.login");
         let stack = fresh_shard(realm(), "lyracore");
+        let http = FakeHttp::answering("/sql", &[r#"[{"rows":[]}]"#.to_string()]);
         run(
             &checkout.project,
             &stack.runner(),
             &stack.inspector(),
-            &FakeHttp::new(),
+            &http,
             &ScriptedPrompt::new(&[]),
             &ApplyOptions {
                 watching: true,
@@ -1611,7 +1801,11 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(script_applies(&stack).len(), 1);
+        let requests = http.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].url.ends_with("/call/apply_package_deltas"));
+        assert!(requests[1].body.contains("greeter.login"));
+        assert!(script_applies(&stack).is_empty());
         // A publish builds the Module first.
         let calls = stack.rendered();
         assert!(
@@ -1620,6 +1814,99 @@ mod tests {
                 .any(|call| call.contains(ProjectLayout::MODULE_PACKAGE)),
             "{calls:?}"
         );
+    }
+
+    #[test]
+    fn a_watch_round_rechecks_the_spell_import_inputs() {
+        let checkout = Checkout::new();
+        let project = &checkout.project;
+        let data = project.root.join("client-data");
+        let snapshot = import::world_snapshot(project).unwrap();
+        let base = || spell_base(project, &data).unwrap();
+        let first = base();
+        std::fs::write(data.join("patch-2.MPQ"), "patch").unwrap();
+        let patched = base();
+        assert_ne!(patched, first);
+        std::fs::write(project.root.join(snapshot.sqlite_path), "changed").unwrap();
+        assert_ne!(base(), patched);
+    }
+
+    #[test]
+    fn a_watch_round_keeps_a_refusal_and_does_not_retry_it_as_an_import() {
+        let checkout = Checkout::new();
+        checkout.with_package("bolt", 133, 1500);
+        let stack = realm();
+        let http = FakeHttp::refusing("/call/apply_watched_spells", "missing spell")
+            .answer("/sql", &vec![r#"[{"rows":[]}]"#.to_string(); 2]);
+        let error = run(
+            &checkout.project,
+            &stack.runner(),
+            &stack.inspector(),
+            &http,
+            &ScriptedPrompt::new(&[]),
+            &ApplyOptions {
+                watching: true,
+                ..checkout.options(&["east"])
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("missing spell"));
+        assert!(applies(&stack).is_empty());
+    }
+
+    #[test]
+    fn a_watch_round_falls_back_only_on_the_shard_that_lost_its_base() {
+        let checkout = Checkout::new();
+        checkout.with_package("bolt", 133, 1500);
+        let stack = realm();
+        let http = FakeHttp::refusing(
+            "west/call/apply_watched_spells",
+            "the watched spell base needs a full import",
+        )
+        .answer("/sql", &vec![r#"[{"rows":[]}]"#.to_string(); 4]);
+        run(
+            &checkout.project,
+            &stack.runner(),
+            &stack.inspector(),
+            &http,
+            &ScriptedPrompt::new(&[]),
+            &ApplyOptions {
+                watching: true,
+                ..checkout.options(&["east", "west"])
+            },
+        )
+        .unwrap();
+        let imports = applies(&stack);
+        assert_eq!(imports.len(), 1);
+        assert!(imports[0].contains("--db west"));
+        let requests = http.requests();
+        assert!(requests[4].url.ends_with("east/call/apply_watched_spells"));
+        assert!(requests[4].body.contains("cooldown_ms"));
+    }
+
+    #[test]
+    fn a_watch_round_checks_the_last_shards_world_before_the_first_write() {
+        let checkout = Checkout::new();
+        checkout.with_package("bolt", 133, 1500);
+        let stack = realm();
+        let mut replies = vec![r#"[{"rows":[]}]"#.to_string(); 3];
+        replies.push(r#"[{"rows":[["quests","other"]]}]"#.into());
+        let http = FakeHttp::answering("/sql", &replies);
+        let error = run(
+            &checkout.project,
+            &stack.runner(),
+            &stack.inspector(),
+            &http,
+            &ScriptedPrompt::new(&[]),
+            &ApplyOptions {
+                watching: true,
+                ..checkout.options(&["east", "west"])
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("world family 'quests'"));
+        assert!(http.requests().iter().all(|r| r.url.ends_with("/sql")));
+        assert!(applies(&stack).is_empty());
     }
 
     #[test]
