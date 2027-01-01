@@ -6,7 +6,7 @@ use crate::cmd::import::{self, Prompt};
 use crate::cmd::packages::artifact::{self, Artifact, SPELL_FAMILY};
 use crate::cmd::packages::script::{self, ScriptArtifact, SCRIPT_FAMILY};
 use crate::cmd::packages::shard_list;
-use crate::cmd::packages::{check, inventory};
+use crate::cmd::packages::{check, inventory, stamp};
 use crate::cmd::publish::validate_database;
 use crate::cmd::{preflight, publish};
 use crate::http::HttpClient;
@@ -109,6 +109,10 @@ fn rows(output: &str, columns: &[&str]) -> Vec<Vec<String>> {
     });
     if header_first {
         rows.remove(0);
+    }
+    // It prints text in quotes, and a column name without them.
+    for cell in rows.iter_mut().flatten() {
+        *cell = stamp::unquote(cell);
     }
     rows
 }
@@ -1059,7 +1063,8 @@ mod tests {
     fn sql_rows(header: &[&str], rows: &[Vec<String>]) -> String {
         let mut out = format!(" {} \n", header.join(" | "));
         for row in rows {
-            out.push_str(&format!(" {} \n", row.join(" | ")));
+            let quoted: Vec<_> = row.iter().map(|cell| format!("\"{cell}\"")).collect();
+            out.push_str(&format!(" {} \n", quoted.join(" | ")));
         }
         out
     }

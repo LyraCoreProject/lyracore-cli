@@ -143,9 +143,10 @@ fn scan(project: &ProjectLayout) -> Files {
         visit(&root, &mut files);
     }
     for package in entries(&project.packages_dir()) {
-        for other in ["src", "client"] {
-            let folder = package.join(other);
-            files.retain(|path, _| !path.starts_with(&folder));
+        // The build writes `script-ids.json` again each time.
+        for other in ["src", "client", "script-ids.json"] {
+            let other = package.join(other);
+            files.retain(|path, _| !path.starts_with(&other));
         }
     }
     files
@@ -236,11 +237,11 @@ mod tests {
         let (_tmp, project) = project();
         let mut watched = vec![
             write(&project, "greeter/datascripts/index.ts", ""),
-            write(&project, "greeter/script-ids.json", ""),
             write(&project, "greeter/scripts/src/hello.ts", ""),
         ];
         for other in [
             "greeter/data/.generated/spell.json",
+            "greeter/script-ids.json",
             "greeter/scripts/.hello.ts.swp",
             "greeter/src/mod.rs",
             "greeter/client/Interface/icon.blp",
