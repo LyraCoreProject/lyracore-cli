@@ -460,8 +460,9 @@ pub(crate) fn refuse_rust_in_release(
     }
     Err(Error::Usage(format!(
         "Package '{name}' contains Rust (src/mod.rs), which a Release cannot compile. Use it from \
-         a Source Checkout: clone LyraCore, add the Package there, and run `lyracore build` to \
-         make a Custom Release that carries it. Nothing was changed."
+         a Source Checkout. Clone LyraCore, add the Package there, and run \
+         `lyracore build --version 0.2.0+myname` to make a Custom Release that carries it. \
+         Nothing was changed."
     )))
 }
 

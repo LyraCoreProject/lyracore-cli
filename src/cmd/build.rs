@@ -11,9 +11,9 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct BuildOptions {
-    pub version: Option<String>,
+    pub version: String,
     pub out: Option<String>,
     pub editor: Option<String>,
     /// Build the rules with a profile of what runs often, see [`rules::build_tuned`].
@@ -91,6 +91,7 @@ pub fn run(
     runner: &dyn ProcessRunner,
     options: &BuildOptions,
 ) -> Result<PathBuf> {
+    validate_version(&options.version)?;
     let editor = options.editor.as_ref().map(|dir| project.root.join(dir));
     if let Some(dir) = &editor {
         for (file, _) in EDITOR_FILES {
@@ -113,13 +114,8 @@ pub fn run(
         )?
         .trim()
         .to_string();
-    let version = match &options.version {
-        Some(version) => version.clone(),
-        None => format!("custom-{}", &core_commit[..core_commit.len().min(8)]),
-    };
-    validate_version(&version)?;
     let mut manifest = Manifest {
-        version,
+        version: options.version.clone(),
         rules_sha256: None,
         core_commit,
         os,
@@ -439,8 +435,8 @@ fn validate_version(version: &str) -> Result<()> {
         Ok(())
     } else {
         Err(Error::Usage(format!(
-            "a Release version holds letters, digits, `.`, `-` and `+`, such as 0.1.0-alpha.1; \
-             got '{version}'"
+            "invalid Release version '{version}'. Use up to 64 letters, digits, `.`, `-` or `+`. \
+             Start with a letter or digit, as in 0.2.0+myname."
         )))
     }
 }
@@ -711,7 +707,7 @@ mod tests {
         }
         write(&host.join("LICENSE.txt"), "Business Source License 1.1\nAdditional Use Grant: exact\n  wording\n\nChange Date: later");
 
-        for version in ["0.1.0-alpha.1", "custom-01234567"] {
+        for version in ["0.2.0+myname", "custom-local"] {
             write(
                 &root.join(format!(
                     "target/lyracore-release/lyracore-{version}-{}.tar.gz",
@@ -743,15 +739,17 @@ mod tests {
             )
     }
 
+    fn options() -> BuildOptions {
+        BuildOptions {
+            version: "0.2.0+myname".into(),
+            out: None,
+            editor: None,
+            tuned: false,
+        }
+    }
+
     fn build(project: &ProjectLayout, stack: &FakeStack) -> Result<PathBuf> {
-        run(
-            project,
-            &stack.runner(),
-            &BuildOptions {
-                version: Some("0.1.0-alpha.1".into()),
-                ..BuildOptions::default()
-            },
-        )
+        run(project, &stack.runner(), &options())
     }
 
     #[test]
@@ -780,11 +778,11 @@ mod tests {
 
         let tarball = build(&project, &stack).unwrap();
 
-        let name = format!("lyracore-0.1.0-alpha.1-{}", platform());
+        let name = format!("lyracore-0.2.0+myname-{}", platform());
         let out = project.root.join("target/lyracore-release");
         assert_eq!(tarball, out.join(format!("{name}.tar.gz")));
         let release = Release::load(&out.join(&name)).unwrap();
-        assert_eq!(release.manifest.version, "0.1.0-alpha.1");
+        assert_eq!(release.manifest.version, "0.2.0+myname");
         assert_eq!(release.manifest.core_commit, COMMIT);
         assert_eq!(release.manifest.platform(), platform());
         if cfg!(target_os = "linux") {
@@ -838,7 +836,7 @@ mod tests {
             .rendered()
             .iter()
             .any(|cmd| cmd.contains("packaging/notices/release.py generate")
-                && cmd.ends_with("debug_reducers 1.4.3 0.1.0-alpha.1")));
+                && cmd.ends_with("debug_reducers 1.4.3 0.2.0+myname")));
         assert!(!release
             .dir
             .join("share/datascripts/node_modules/left-out.js")
@@ -872,14 +870,13 @@ mod tests {
             &project,
             &stack.runner(),
             &BuildOptions {
-                version: Some("0.1.0-alpha.1".into()),
                 editor: Some("editor-artifact".into()),
-                ..BuildOptions::default()
+                ..options()
             },
         )
         .unwrap();
 
-        let name = format!("lyracore-0.1.0-alpha.1-{}", platform());
+        let name = format!("lyracore-0.2.0+myname-{}", platform());
         let release = Release::load(&tarball.parent().unwrap().join(&name)).unwrap();
         for (contents, path) in EDITOR_FILES {
             assert_eq!(
@@ -932,7 +929,7 @@ mod tests {
                 &stack.runner(),
                 &BuildOptions {
                     editor: Some("editor-artifact".into()),
-                    ..BuildOptions::default()
+                    ..options()
                 },
             )
             .unwrap_err();
@@ -979,9 +976,8 @@ mod tests {
             project,
             &stack.runner(),
             &BuildOptions {
-                version: Some("0.1.0-alpha.1".into()),
                 tuned: true,
-                ..BuildOptions::default()
+                ..options()
             },
         )
     }
@@ -993,7 +989,7 @@ mod tests {
         let stack = stack(&project);
         let tarball = build_tuned(&project, &stack).unwrap();
 
-        let name = format!("lyracore-0.1.0-alpha.1-{}", platform());
+        let name = format!("lyracore-0.2.0+myname-{}", platform());
         let release = Release::load(&tarball.parent().unwrap().join(&name)).unwrap();
         assert_eq!(
             std::fs::read_to_string(release.rules()).unwrap(),
@@ -1080,30 +1076,55 @@ mod tests {
                 &project,
                 &stack.runner(),
                 &BuildOptions {
-                    version: Some(version.into()),
-                    ..BuildOptions::default()
+                    version: version.into(),
+                    ..options()
                 },
             )
             .unwrap_err();
             assert!(error.to_string().contains("Release version"), "{error}");
-            assert!(stack
-                .rendered()
-                .iter()
-                .all(|call| !call.starts_with("cargo build")));
+            assert!(stack.calls().is_empty());
+        }
+    }
+
+    fn build_command(project: &ProjectLayout, stack: &FakeStack, args: &[&str]) -> Result<PathBuf> {
+        use crate::cmd::Command;
+        let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        let Command::Build(options) = Command::parse(&args)? else {
+            panic!("expected a build");
+        };
+        run(project, &stack.runner(), &options)
+    }
+
+    #[test]
+    fn build_without_a_version_explains_the_requirement_before_any_build_step() {
+        let tmp = TempDir::new().unwrap();
+        let project = checkout(&tmp);
+        let stack = stack(&project);
+        for args in [&["build"][..], &["build", "--out", "dist", "--tuned"]] {
+            let error = build_command(&project, &stack, args).unwrap_err();
+            assert_eq!(error.exit_code(), crate::error::EXIT_USAGE);
+            let message = error.to_string();
+            assert!(message.contains("lyracore update"), "{message}");
+            assert!(
+                message.contains("lyracore build --version 0.2.0+myname"),
+                "{message}"
+            );
+            assert!(stack.calls().is_empty());
         }
     }
 
     #[test]
-    fn a_custom_release_is_named_after_its_commit_by_default() {
+    fn build_accepts_an_explicit_custom_name() {
         let tmp = TempDir::new().unwrap();
         let project = checkout(&tmp);
         let stack = stack(&project);
-        let tarball = run(&project, &stack.runner(), &BuildOptions::default()).unwrap();
+        let tarball =
+            build_command(&project, &stack, &["build", "--version", "custom-local"]).unwrap();
         assert!(tarball
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("lyracore-custom-01234567-"));
+            .starts_with("lyracore-custom-local-"));
     }
 
     #[test]
