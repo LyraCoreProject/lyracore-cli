@@ -4,6 +4,7 @@ pub(crate) mod native;
 mod watch;
 
 use crate::cmd::{account, import, preflight};
+use crate::error::EXIT_REFUSED;
 use crate::harness::{self, Harness};
 use crate::http::HttpClient;
 use crate::proc::{start_signature, CommandSpec, LoggedChild, ProcessInspector, ProcessRunner};
@@ -12,6 +13,7 @@ use crate::rules;
 use crate::state::{ProcessRecord, RecordedProcess, RuntimeState};
 use crate::token::Credential;
 use crate::{Error, Result};
+use std::process::ExitStatus;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -149,6 +151,8 @@ pub struct DevManager {
     bind: ClientBind,
     native_timeout: Duration,
     shutdown_timeout: Duration,
+    // A startup check can reap the supervisor before cleanup runs.
+    startup_status: Option<ExitStatus>,
     /// Whether `lyracore update` runs this, in a folder that is between two Releases.
     updating: bool,
 }
@@ -186,6 +190,7 @@ impl DevManager {
             bind,
             native_timeout: NATIVE_STARTUP_TIMEOUT,
             shutdown_timeout: SHUTDOWN_TIMEOUT,
+            startup_status: None,
             updating: false,
         }
     }
@@ -233,7 +238,8 @@ impl DevManager {
         http: &dyn HttpClient,
         bind: ClientBind,
     ) -> Result<()> {
-        match self.start_native(runner, inspector, http, bind)? {
+        let start = self.start_native(runner, inspector, http, bind);
+        match Self::foreground_result(start, self.startup_status)? {
             NativeStart::Started(host) => {
                 notify_ready()?;
                 self.wait_for_end(host)
@@ -247,10 +253,23 @@ impl DevManager {
         }
     }
 
+    fn foreground_result<T>(result: Result<T>, status: Option<ExitStatus>) -> Result<T> {
+        if status.and_then(|status| status.code()) == Some(EXIT_REFUSED) {
+            let reason = result.err().map_or_else(
+                || "The Native Host refused to restart. Run `lyracore logs`.".into(),
+                |error| error.to_string(),
+            );
+            return Err(Error::HostRefused(reason));
+        }
+        result
+    }
+
     fn wait_for_end(&self, host: LoggedChild) -> Result<()> {
         let ended = host.wait()?;
-        self.previous_native_stop()
-            .map_err(|error| Error::Process(format!("{error}. It ended with {ended}")))?;
+        let saved = self
+            .previous_native_stop()
+            .map_err(|error| Error::Process(format!("{error}. It ended with {ended}")));
+        Self::foreground_result(saved, Some(ended))?;
         println!("The Realm stopped cleanly.");
         Ok(())
     }
@@ -262,6 +281,7 @@ impl DevManager {
         http: &dyn HttpClient,
         bind: ClientBind,
     ) -> Result<NativeStart> {
+        self.startup_status = None;
         self.project.ensure_dirs()?;
         // A second start must not rotate the log while the first is launching its Host.
         let _lock = RealmStartLock::acquire(&self.project.state_dir)?;
@@ -292,10 +312,10 @@ impl DevManager {
         } else {
             eprintln!("Startup failed. Stopping the Native Host launched by this start.");
         }
-        if let Err(cleanup) = child.stop(self.shutdown_timeout) {
-            return Err(Error::Process(format!(
-                "{error}\nNative Host cleanup: {cleanup}"
-            )));
+        if self.startup_status.is_none() {
+            self.startup_status = child.stop(self.shutdown_timeout).map_err(|cleanup| {
+                Error::Process(format!("{error}\nNative Host cleanup: {cleanup}"))
+            })?;
         }
         self.state.spacetime = None;
         if let Err(cleanup) = self.state.save(&self.project.state_file()) {
@@ -398,7 +418,7 @@ impl DevManager {
     }
 
     fn spawn_recorded(
-        &self,
+        &mut self,
         component: Component,
         cmd: &CommandSpec,
         runner: &dyn ProcessRunner,
@@ -412,9 +432,9 @@ impl DevManager {
                 let error = result
                     .err()
                     .unwrap_or_else(|| self.startup_exit(component, pid));
-                if let Err(cleanup) = child.stop(self.shutdown_timeout) {
-                    return Err(Error::Process(format!("{error}\nChild cleanup: {cleanup}")));
-                }
+                self.startup_status = child.stop(self.shutdown_timeout).map_err(|cleanup| {
+                    Error::Process(format!("{error}\nChild cleanup: {cleanup}"))
+                })?;
                 Err(error)
             }
         }
@@ -452,18 +472,19 @@ impl DevManager {
         Error::Process(message)
     }
 
-    /// Fails if the process that this CLI recorded has exited. Compared on only the start-time
-    /// prefix, not the full identity: the version-manager shim `exec`s into the versioned binary
-    /// during startup, which changes `comm` while preserving PID and start time. Comparing the full
-    /// identity here reads that ordinary `exec` as the process having died (#431).
-    fn still_running(&self, component: Component, inspector: &dyn ProcessInspector) -> Result<()> {
+    /// The version-manager shim can change the command name at startup without changing the PID.
+    fn still_running(
+        &mut self,
+        component: Component,
+        inspector: &dyn ProcessInspector,
+    ) -> Result<()> {
         let Some(record) = self.state.record(component) else {
             return Ok(());
         };
         let live = inspector.identity(record.pid)?;
-        // Reap last, so that a child that ends meanwhile is reaped too. Where `ps` gives the identity, an
-        // ended child still has one.
-        let alive = !inspector.reap_exited(record.pid)
+        // Reap last. A child can exit while we read its identity, and ps can still show it.
+        self.startup_status = inspector.reap_exited(record.pid);
+        let alive = self.startup_status.is_none()
             && live.is_some_and(|live| start_signature(&live) == start_signature(&record.identity));
         if alive {
             Ok(())
@@ -745,7 +766,7 @@ impl DevManager {
                     let host = component.health_host(&self.bind);
                     let deadline = Instant::now() + self.shutdown_timeout;
                     let running = || -> Result<bool> {
-                        Ok(!inspector.reap_exited(pid)
+                        Ok(inspector.reap_exited(pid).is_none()
                             && self
                                 .recorded(component, inspector)?
                                 .is_some_and(|(_, process)| process == RecordedProcess::Ours))
@@ -1178,7 +1199,7 @@ mod tests {
         let component = Component::Spacetime;
         let command = CommandSpec::new("sh")
             .arg("-c")
-            .arg("echo 'failed to bind HTTP' >&2; exit 1");
+            .arg("echo 'failed to bind HTTP' >&2; exit 78");
         let pid = RealProcessRunner
             .spawn_logged(&command, &dev.project.log_file(component))
             .unwrap()
@@ -1195,8 +1216,9 @@ mod tests {
             .to_string();
         assert!(error.contains("exited during startup"), "{error}");
         assert!(error.contains("failed to bind HTTP"), "{error}");
+        assert_eq!(dev.startup_status.unwrap().code(), Some(78));
         assert!(
-            !RealProcessInspector.reap_exited(pid),
+            RealProcessInspector.reap_exited(pid).is_none(),
             "the wait must have reaped it"
         );
     }
@@ -1222,7 +1244,7 @@ mod tests {
             self.end();
             found
         }
-        fn reap_exited(&self, pid: u32) -> bool {
+        fn reap_exited(&self, pid: u32) -> Option<ExitStatus> {
             let reaped = crate::proc::RealProcessInspector.reap_exited(pid);
             self.end();
             reaped
@@ -1265,7 +1287,7 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("exited during startup"));
-        assert!(!RealProcessInspector.reap_exited(pid));
+        assert!(RealProcessInspector.reap_exited(pid).is_none());
     }
 
     #[test]

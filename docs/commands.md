@@ -312,7 +312,8 @@ A checkout's own CLI refuses a project folder, and a Release's CLI refuses a che
 
 `start --foreground` is for a service manager. It starts the Realm in the same way, then stays until
 the Native Host ends. It returns 0 if the Host saved every Character, for example after
-`lyracore stop`, and 1 after a crash or a failed start. Stop a service with its service manager. A
+`lyracore stop`. If the supervisor exits with status 78, the command returns 78, even before the Realm
+is ready. Other failures return 1. Stop a service with its service manager. A
 `lyracore stop` in the first moments of a start can end the Host before it can confirm the stop, and
 the service manager then starts the Realm again. In a systemd service of `Type=notify`, it
 reports that the service is ready when the Realm is ready. It refuses a Realm that already runs.
