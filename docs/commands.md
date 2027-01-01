@@ -176,6 +176,8 @@ When 0.1 opens 0.2, `lyracore start` still uses 0.1 until 0.2 moves the Realm.
 6. It writes the new Release to `project.json`. From here on, the folder belongs to the new Release.
 7. It keeps the copy as `.lyracore/backups/previous/`, which replaces the one from the update before, and
    leaves the Realm running or stopped as it was.
+8. It names the Official Packages that are not in the version that the new Release was tested with, and the
+   commands that get this version. It does not change a Package itself.
 
 From 0.1 to 0.2, the database also gets other rules, because 0.2 has native rules. The Host of 0.2 does this
 with its command `convert`, while the Realm is stopped:

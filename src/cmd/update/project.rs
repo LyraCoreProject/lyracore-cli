@@ -669,6 +669,20 @@ impl Update<'_> {
         if self.host()?.is_none() {
             println!("The Realm is stopped. Start it with `lyracore start`.");
         }
+        // The update is complete, so a folder that cannot be read must not make it fail.
+        let packages: Vec<_> = packages::official::of_another_release(self.project)
+            .unwrap_or_default()
+            .iter()
+            .map(|name| name.as_str().to_owned())
+            .collect();
+        if !packages.is_empty() {
+            println!(
+                "LyraCore {} was tested with another version of these Official Packages: {}. To get \
+                 that version, run:\n  lyracore packages update\n  lyracore packages apply",
+                self.release.manifest.version,
+                packages.join(", ")
+            );
+        }
         Ok(())
     }
 

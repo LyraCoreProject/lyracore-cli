@@ -22,6 +22,7 @@
 //! Source is read.
 
 use super::git::{GitSource, RepositoryClone};
+use super::stamp::SOURCE_OFFICIAL;
 use super::{Origin, PackageName};
 use crate::cmd::import::Prompt;
 use crate::proc::ProcessRunner;
@@ -128,6 +129,25 @@ pub(crate) fn fetch(
              yet. Nothing was changed.\n  ({error})"
         ))
     })
+}
+
+/// The Official Packages that are not at the commit that the Release was tested with.
+pub(crate) fn of_another_release(project: &ProjectLayout) -> Result<Vec<PackageName>> {
+    let Some(commit) = project
+        .release()
+        .and_then(|release| release.manifest.official_packages_commit.as_deref())
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(super::inventory(project)?
+        .into_iter()
+        .filter(|package| {
+            package.stamp.as_ref().is_some_and(|stamp| {
+                stamp.source_kind == SOURCE_OFFICIAL && !stamp.revision.eq_ignore_ascii_case(commit)
+            })
+        })
+        .map(|package| package.name)
+        .collect())
 }
 
 /// Install the top-level directory `name` names in the collection, the same way `packages add`
@@ -335,6 +355,45 @@ mod tests {
                 "{fetches:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_official_package_of_an_earlier_release_is_named_until_its_update() {
+        use crate::release::tests::{manifest, release};
+
+        let tmp = TempDir::new().unwrap();
+        let of_release = |version: &str, commit: Option<&str>| {
+            release(
+                &tmp.path().join(version),
+                &crate::release::Manifest {
+                    version: version.into(),
+                    official_packages_commit: commit.map(str::to_owned),
+                    ..manifest()
+                },
+            )
+        };
+        let old = of_release("0.2.0", Some(FIRST));
+        let folder = crate::cmd::init::run(&tmp.path().join("realm"), Some(&old)).unwrap();
+        let root = tmp.path().join("collection");
+        std::fs::create_dir_all(root.join("greeter/data")).unwrap();
+        std::fs::write(root.join("greeter/data/sample.json"), "{}").unwrap();
+        let project = ProjectLayout::from_project_folder(&folder, old).unwrap();
+        let first = repository(&root, FIRST);
+        super::super::add(&project, &first.runner(), &Answer("yes"), "greeter", true).unwrap();
+        std::fs::create_dir_all(project.packages_dir().join("mine/data")).unwrap();
+        assert_eq!(of_another_release(&project).unwrap(), []);
+
+        let unpinned = of_release("0.2.1", None);
+        let project = ProjectLayout::from_project_folder(&folder, unpinned).unwrap();
+        assert_eq!(of_another_release(&project).unwrap(), []);
+
+        let new = of_release("0.2.2", Some(SECOND));
+        let project = ProjectLayout::from_project_folder(&folder, new).unwrap();
+        let names = of_another_release(&project).unwrap();
+        assert_eq!(names, [PackageName::parse("greeter").unwrap()]);
+        let second = repository(&root, SECOND);
+        super::super::git::update(&project, &second.runner(), &Answer("yes"), None, true).unwrap();
+        assert_eq!(of_another_release(&project).unwrap(), []);
     }
 
     #[test]
