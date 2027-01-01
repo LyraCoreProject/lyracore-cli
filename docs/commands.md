@@ -1023,6 +1023,8 @@ Operator identity on each target.
 
 The command checks Build Identities and rebuilds only missing or stale artifacts from installed sources.
 A change to one Package's Runtime Scripts leaves its current spell data and the other Packages alone.
+If one Datascript is stale, `apply` runs the Datascripts of every enabled Package, because a Datascript can
+import a file of another Package.
 All enabled artifacts are still checked together for conflicts.
 A Datascript needs the pinned Bun version and your own client data. If its Base Snapshot is missing,
 `apply` extracts one locally. Use `--client-data PATH` or `lyracore config set client-data PATH` to
@@ -1094,7 +1096,7 @@ project folder and in a Source Checkout.
 In a Release, the first round warms the compilers for the installed sources. Later spell saves use
 TypeScript's incremental check of the full project. The Runtime Script compiler stays open between
 saves and starts again if it stops or its toolchain changes. Each script still compiles separately.
-A failed check stops that round before it can reach the Realm.
+A failed check stops that round before it can reach the Realm. A save during a build starts a new build.
 
 Ctrl+C ends the command and its compiler. The Realm goes on with the last version that was applied.
 

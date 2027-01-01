@@ -393,18 +393,21 @@ pub(crate) fn validate_script_artifacts(
 }
 
 pub(super) struct Watch {
-    cache: tempfile::TempDir,
+    cache: PathBuf,
     compiler: script::Compiler,
     pub(super) cold: bool,
 }
 
 impl Watch {
     pub(super) fn new(project: &ProjectLayout) -> Result<Self> {
-        crate::project::create_private_dir(&project.state_dir)?;
+        // Ctrl+C ends the command without a cleanup, so each start removes what the last one left.
+        let cache = project.state_dir.join("package-watch");
+        if cache.exists() {
+            std::fs::remove_dir_all(&cache)?;
+        }
+        crate::project::create_private_dir(&cache)?;
         Ok(Self {
-            cache: tempfile::Builder::new()
-                .prefix("package-watch-")
-                .tempdir_in(&project.state_dir)?,
+            cache,
             compiler: script::Compiler::default(),
             cold: project.release().is_some(),
         })
@@ -482,7 +485,6 @@ fn prepare_toolchain(
             typecheck = typecheck.arg("--incremental").arg("--tsBuildInfoFile").arg(
                 watch
                     .cache
-                    .path()
                     .join("datascripts.tsbuildinfo")
                     .to_string_lossy(),
             );
@@ -594,28 +596,40 @@ pub(super) fn compile(
             return Err(error);
         }
     };
-    if before.is_some_and(|inputs| inputs != super::watch::scan(project)) {
-        transition.rollback()?;
-        return Err(Error::Process(
-            "Package sources changed during the build. Waiting for the next save.".into(),
-        ));
-    }
-    let identities = enabled
-        .deltas
-        .iter()
-        .filter(|delta| datascript_packages.contains(&delta.package))
-        .try_for_each(|delta| identity::write(project, delta));
-    if let Err(error) = identities {
-        transition.rollback()?;
-        return Err(error);
-    }
     let compiled = enabled
         .scripts
         .iter()
         .filter(|script| script_packages.contains(&script.package))
         .map(|script| script.path.clone())
         .collect::<Vec<_>>();
-    transition.certify(project, &compiled)?;
+    let identities = enabled
+        .deltas
+        .iter()
+        .filter(|delta| datascript_packages.contains(&delta.package))
+        .map(|delta| identity::render(project, delta))
+        .collect::<Result<Vec<_>>>()
+        .and_then(|deltas| Ok((deltas, identity::render_scripts(project, &compiled)?)));
+    let (deltas, scripts) = match identities {
+        Ok(identities) => identities,
+        Err(error) => {
+            transition.rollback()?;
+            return Err(error);
+        }
+    };
+    // This scan comes after the identities, so they cannot name a save that the build did not see.
+    if before.is_some_and(|inputs| inputs != super::watch::scan(project)) {
+        transition.rollback()?;
+        return Err(Error::Process(
+            "Package sources changed during the build. Building again.".into(),
+        ));
+    }
+    for (path, text) in deltas {
+        if let Err(error) = std::fs::write(path, text) {
+            transition.rollback()?;
+            return Err(error.into());
+        }
+    }
+    transition.certify(&scripts)?;
 
     println!();
     println!("Package artifacts emitted and validated.");

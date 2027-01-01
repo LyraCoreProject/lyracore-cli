@@ -17,7 +17,7 @@ use crate::proc::{ProcessInspector, ProcessRunner};
 use crate::project::ProjectLayout;
 use crate::Result;
 
-/// A save counts when two scans in a row see the same files, so a formatter can still finish its rewrite.
+/// A save counts when two scans in a row see the same files, so an editor can finish its write.
 const POLL: Duration = Duration::from_millis(15);
 
 type Files = BTreeMap<PathBuf, (Option<SystemTime>, u64)>;
@@ -34,7 +34,11 @@ pub fn run(
     let mut watch = build::Watch::new(project)?;
     let mut edits = Edits::default();
     loop {
-        if let Some(changed) = edits.settled(scan(project)) {
+        let started = Instant::now();
+        let files = scan(project);
+        // A scan of many files takes longer. This keeps the idle command below a tenth of one core.
+        let pause = POLL.max(started.elapsed() * 10);
+        if let Some(changed) = edits.settled(files) {
             for path in &changed {
                 println!(
                     "\nchanged: {}",
@@ -56,7 +60,7 @@ pub fn run(
             }
             println!("Waiting for the next save. Ctrl+C ends this command; the Realm goes on.");
         }
-        sleep(POLL);
+        sleep(pause);
     }
 }
 
@@ -384,6 +388,31 @@ mod tests {
         edit(&set("data/datascripts/extra.ts", "export {};".into()), true);
         edit(
             &rename("data/datascripts/extra.ts", "data/datascripts/helper.ts"),
+            true,
+        );
+        edit(
+            &set("data/datascripts/values.ts", "export const ID = 1;".into()),
+            true,
+        );
+        edit(
+            &set(
+                "importer/datascripts/main.ts",
+                "import { run } from '../../../datascripts/lib/index.ts';\nimport { ID } from '../../data/datascripts/values.ts';\nawait run(`importer`, () => { if (ID !== 1) throw new Error('moved'); });".into(),
+            ),
+            true,
+        );
+        edit(
+            &set(
+                "data/datascripts/values.ts",
+                "export const ID = 2 as number;".into(),
+            ),
+            false,
+        );
+        edit(
+            &set(
+                "data/datascripts/values.ts",
+                "export const ID = 1 as number;".into(),
+            ),
             true,
         );
         edit(&remove("data/datascripts/helper.ts"), true);

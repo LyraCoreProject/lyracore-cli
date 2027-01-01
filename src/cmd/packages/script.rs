@@ -740,8 +740,11 @@ impl BuildArtifactTransition {
     /// Persist source-built identities, then retire the old inventory. Any failure before retirement
     /// completes restores the old names by rename. Once retirement completes, the candidate is
     /// logically committed and backup cleanup never changes the Package inventory.
-    pub fn certify(&self, project: &ProjectLayout, artifacts: &[PathBuf]) -> Result<()> {
-        if let Err(error) = identity::write_script_identities(project, artifacts) {
+    pub fn certify(&self, identities: &[(PathBuf, String)]) -> Result<()> {
+        let written = identities
+            .iter()
+            .try_for_each(|(path, text)| identity::write_atomically(path, text.as_bytes()));
+        if let Err(error) = written {
             self.rollback()?;
             return Err(error);
         }
@@ -1701,7 +1704,7 @@ mod tests {
         // it allocates no content blocks.
         std::fs::create_dir(generated.join(identity::SCRIPT_IDENTITY_FILE)).unwrap();
         let error = transition
-            .certify(&project, std::slice::from_ref(&target))
+            .certify(&identity::render_scripts(&project, std::slice::from_ref(&target)).unwrap())
             .expect_err("the sidecar cannot replace a directory");
 
         assert!(error.to_string().contains("script.identity"), "{error}");
@@ -1710,6 +1713,38 @@ mod tests {
             !target.exists(),
             "the uncertified canonical artifact must be removed"
         );
+    }
+
+    #[test]
+    fn the_open_compiler_reports_refusals_and_starts_again_when_it_must() {
+        let tmp = TempDir::new().unwrap();
+        let project = checkout(&tmp);
+        std::fs::create_dir_all(project.runtime_scripts_dir()).unwrap();
+        let helper = project.runtime_scripts_dir().join("watch.ts");
+        std::fs::write(&helper, "// the helper").unwrap();
+        let stack = FakeStack::new();
+        let mut compiler = Compiler::default();
+        let mut build = |package: &str| {
+            let result = run_builds(
+                &project,
+                &stack.runner(),
+                &[package.to_string()],
+                Some(&mut compiler),
+            );
+            let starts = stack
+                .rendered()
+                .iter()
+                .filter(|call| call.contains("watch.ts"))
+                .count();
+            (result.is_ok(), starts)
+        };
+        assert_eq!(build("good"), (true, 1));
+        assert_eq!(build("bad"), (false, 1));
+        assert_eq!(build("good"), (true, 1));
+        assert_eq!(build("crash"), (false, 2));
+        assert_eq!(build("good"), (true, 3));
+        std::fs::write(&helper, "// a changed helper").unwrap();
+        assert_eq!(build("good"), (true, 4));
     }
 
     #[test]
@@ -1735,11 +1770,13 @@ mod tests {
         replace_file(&alpha, "{\"kind\":\"script\",\"candidate\":true}\n");
         replace_file(&beta, "{\"kind\":\"script\",\"candidate\":true}\n");
 
-        let invalid_later_artifact = project.root.join("not-a-package/script.json");
+        let mut identities =
+            identity::render_scripts(&project, std::slice::from_ref(&alpha)).unwrap();
+        identities.push((project.packages_dir(), String::new()));
         let error = transition
-            .certify(&project, &[alpha.clone(), invalid_later_artifact])
-            .expect_err("the second identity cannot be computed");
-        assert!(error.to_string().contains("not inside"), "{error}");
+            .certify(&identities)
+            .expect_err("the second identity cannot replace a directory");
+        assert!(error.to_string().contains("cannot replace"), "{error}");
 
         assert_eq!(std::fs::read(&alpha).unwrap(), old_artifact);
         assert_eq!(std::fs::read(&alpha_sidecar).unwrap(), old_sidecar);

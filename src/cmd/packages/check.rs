@@ -50,7 +50,8 @@ pub(super) fn prepare(
     super::inventory(project)?;
     script::refuse_stale_transition(project)?;
     let enabled = artifact::read_enabled(&project.packages_dir())?;
-    let mut datascripts = build::packages_with_datascripts(project)?;
+    let sources = build::packages_with_datascripts(project)?;
+    let mut datascripts = sources.clone();
     let mut scripts = script::packages_with_scripts(project)?;
     if (!enabled.deltas.is_empty() || !datascripts.is_empty()) && project.release().is_none() {
         build::generate_typings(project, runner)?;
@@ -67,6 +68,10 @@ pub(super) fn prepare(
                 problems.join("\n")
             )));
         }
+    }
+    // A Datascript can import a file of another Package, and its Build Identity does not name it.
+    if !datascripts.is_empty() {
+        datascripts = sources;
     }
     let mut retire = false;
     for artifact in &enabled.scripts {
@@ -379,6 +384,86 @@ mod tests {
     }
 
     // ---- the clean pass ----
+
+    #[test]
+    fn a_datascript_edit_runs_the_datascripts_of_every_package() {
+        let tmp = TempDir::new().unwrap();
+        let project = checked_out(&tmp);
+        let importer = project.packages_dir().join("importer");
+        std::fs::create_dir_all(importer.join("datascripts")).unwrap();
+        std::fs::write(
+            importer.join("datascripts/main.ts"),
+            "import '../../fire_nova/datascripts/values.ts';",
+        )
+        .unwrap();
+        std::fs::create_dir_all(importer.join("data/.generated")).unwrap();
+        std::fs::write(
+            importer.join("data/.generated/spell.json"),
+            artifact_json("importer"),
+        )
+        .unwrap();
+        let artifacts = artifact::read_enabled(&project.packages_dir())
+            .unwrap()
+            .deltas;
+        identity::write_all(&project, &artifacts).unwrap();
+        let stack = FakeStack::new();
+        let round = || {
+            prepare(
+                &project,
+                &stack.runner(),
+                &crate::cmd::import::TtyPrompt::packages_watch(),
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let runs = || {
+            stack
+                .rendered()
+                .iter()
+                .filter(|call| call.contains("importer/datascripts/main.ts"))
+                .count()
+        };
+        round();
+        assert_eq!(runs(), 0);
+        std::fs::write(
+            project.datascripts_src_dir().join("fire_nova/spells.ts"),
+            "// edited",
+        )
+        .unwrap();
+        round();
+        assert_eq!(runs(), 1);
+    }
+
+    #[test]
+    fn a_save_during_a_watched_build_is_not_certified() {
+        let tmp = TempDir::new().unwrap();
+        let project = checked_out(&tmp);
+        let script = with_built_script_artifact(&project);
+        let spell_source = project.datascripts_src_dir().join("fire_nova/spells.ts");
+        let script_source = project.package_scripts_dir("fire_nova").join("greet.ts");
+        for source in [&spell_source, &script_source] {
+            std::fs::write(source, "// first save").unwrap();
+            let stack =
+                FakeStack::new().saving_during("delta-check", source, "// second, later save");
+            let mut watch = build::Watch::new(&project).unwrap();
+            let error = prepare(
+                &project,
+                &stack.runner(),
+                &crate::cmd::import::TtyPrompt::packages_watch(),
+                None,
+                Some(&mut watch),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("changed during"), "{error}");
+        }
+        let enabled = artifact::read_enabled(&project.packages_dir()).unwrap();
+        assert!(!check_one(&project, &enabled.deltas[0])
+            .unwrap()
+            .0
+            .is_empty());
+        assert!(!script::stale(&project, &[script]).unwrap().is_empty());
+    }
 
     #[test]
     fn a_current_checkout_passes_and_regenerates_typings_first() {
