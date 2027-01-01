@@ -1051,6 +1051,9 @@ mod tests {
     }
 
     impl<F: Fn() -> Result<()>> ProcessRunner for Compiler<'_, F> {
+        fn spawn_piped(&self, command: &CommandSpec) -> Result<std::process::Child> {
+            self.stack.runner().spawn_piped(command)
+        }
         fn run_and_wait(&self, command: &CommandSpec) -> Result<String> {
             if command.program() == "cc" {
                 let output = command.args().iter().skip_while(|arg| *arg != "-o").nth(1);

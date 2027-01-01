@@ -69,9 +69,8 @@ fn stop_child(
 }
 
 pub trait ProcessRunner {
-    fn spawn_piped(&self, _cmd: &CommandSpec) -> Result<std::process::Child> {
-        Err(Error::Process("this runner cannot start a compiler".into()))
-    }
+    /// Start a helper that answers on stdout what it reads from stdin.
+    fn spawn_piped(&self, cmd: &CommandSpec) -> Result<std::process::Child>;
 
     /// Run to completion, returning stdout.
     fn run_and_wait(&self, cmd: &CommandSpec) -> Result<String>;

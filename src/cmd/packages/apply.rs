@@ -2715,6 +2715,9 @@ mod tests {
     }
 
     impl ProcessRunner for PackageCompiler<'_> {
+        fn spawn_piped(&self, cmd: &CommandSpec) -> Result<std::process::Child> {
+            self.stack.runner().spawn_piped(cmd)
+        }
         fn run_and_wait(&self, cmd: &CommandSpec) -> Result<String> {
             self.stack.runner().run_and_wait(cmd)
         }

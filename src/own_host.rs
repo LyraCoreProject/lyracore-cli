@@ -72,6 +72,11 @@ impl<T: HttpClient> HttpClient for OwnHost<'_, T> {
 }
 
 impl<T: ProcessRunner> ProcessRunner for OwnHost<'_, T> {
+    fn spawn_piped(&self, cmd: &CommandSpec) -> Result<std::process::Child> {
+        self.check_command(cmd)?;
+        self.inner.spawn_piped(cmd)
+    }
+
     fn run_and_wait(&self, cmd: &CommandSpec) -> Result<String> {
         self.check_command(cmd)?;
         self.inner.run_and_wait(cmd)
@@ -198,8 +203,9 @@ mod tests {
                         .run_streaming_observing_stderr(command, &mut |_| ())
                         .is_ok(),
                     runner.spawn_logged(command, &log).is_ok(),
+                    runner.spawn_piped(command).is_ok(),
                 ];
-                assert_eq!(sent, [holds_port; 6], "{}", command.render());
+                assert_eq!(sent, [holds_port; 7], "{}", command.render());
             }
             assert_eq!(stack.calls().is_empty(), !holds_port);
             runner.run_and_wait(&CommandSpec::new("cargo")).unwrap();
