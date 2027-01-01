@@ -304,8 +304,8 @@ fn check_recorded_and_clean(package: &InstalledPackage) -> Result<()> {
                 shell_quote(&package.dir)
             ))
         })?;
-    let current = stamp::content_identity(&package.dir)?;
-    if current != recorded.content_identity {
+    if !recorded.matches(&package.dir)? {
+        let current = stamp::content_identity(&package.dir)?;
         return Err(Error::Usage(format!(
             "cannot remove '{}': the folder no longer matches what was installed (stamp {}, on \
              disk {current}). Those local changes exist only here, and this command cannot get \

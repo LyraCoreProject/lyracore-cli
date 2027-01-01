@@ -610,7 +610,10 @@ pub(crate) fn install_tree(
              again."
         )));
     }
-    origin.stamp(identity.clone()).write(staged.path())?;
+    origin
+        .stamp(identity.clone())
+        .with_authored_content(staged.path())?
+        .write(staged.path())?;
     // Recheck after the prompt and potentially long copy. A concurrent install must not be merged
     // with or overwritten by this one.
     let _claim = PackageClaim::acquire(project, name)?;
@@ -897,6 +900,7 @@ pub fn new(
         identity.clone(),
         stamp::now_unix(),
     )
+    .with_authored_content(staged.path())?
     .write(staged.path())?;
     let _claim = PackageClaim::acquire(project, &name)?;
     check_collision(project, &name)?;
@@ -1092,7 +1096,10 @@ pub fn list(project: &ProjectLayout) -> Result<()> {
         println!("{}  {}", package.name.as_str(), package.state.as_str());
         print!("{}", provenance_report(package.stamp.as_ref()));
         match &package.stamp {
-            Some(recorded) => print!("{}", identity_report(recorded, &identity)),
+            Some(recorded) => print!(
+                "{}",
+                identity_report(recorded, &identity, recorded.matches(&package.dir)?)
+            ),
             // Created by hand or installed before `packages add` existed. It is a real Package the
             // build compiles; only its provenance is unknown.
             None => println!("  identity  {identity}  (nothing recorded to compare against)"),
@@ -1139,29 +1146,29 @@ fn source_and_revision(kind: &str, source: &str, revision: &str) -> String {
     )
 }
 
-fn drift(recorded: &ProvenanceStamp, current: &str) -> &'static str {
+fn drift(recorded: &ProvenanceStamp, clean: bool) -> &'static str {
     if recorded.content_identity.is_empty() {
         "(the stamp records no identity to compare against)"
-    } else if recorded.content_identity == current {
+    } else if clean {
         "clean"
     } else {
         "LOCALLY DRIFTED — the installed copy no longer matches what was installed"
     }
 }
 
-fn identity_report(recorded: &ProvenanceStamp, current: &str) -> String {
+fn identity_report(recorded: &ProvenanceStamp, current: &str, clean: bool) -> String {
     if recorded.content_identity.is_empty() {
         format!(
             "  identity  (unrecorded)  {}\n  current   {current}\n",
-            drift(recorded, current)
+            drift(recorded, clean)
         )
-    } else if recorded.content_identity == current {
+    } else if clean {
         format!("  identity  {}  clean\n", recorded.content_identity)
     } else {
         format!(
             "  identity  {}  {}\n  current   {current}\n",
             recorded.content_identity,
-            drift(recorded, current)
+            drift(recorded, clean)
         )
     }
 }
@@ -2146,17 +2153,15 @@ pub(super) mod tests {
         assert_eq!(installed_packages[0].state, PackageState::Enabled);
         let recorded = installed_packages[0].stamp.clone().unwrap();
         assert_eq!(
-            drift(&recorded, &stamp::content_identity(&installed).unwrap()),
+            drift(&recorded, recorded.matches(&installed).unwrap()),
             "clean"
         );
 
         // Edit the installed copy: the recorded identity no longer describes what is on disk.
         std::fs::write(installed.join("src/mod.rs"), "// edited in place\n").unwrap();
-        assert!(
-            drift(&recorded, &stamp::content_identity(&installed).unwrap()).contains("DRIFTED")
-        );
+        assert!(drift(&recorded, recorded.matches(&installed).unwrap()).contains("DRIFTED"));
         let current = stamp::content_identity(&installed).unwrap();
-        let report = identity_report(&recorded, &current);
+        let report = identity_report(&recorded, &current, false);
         assert!(report.contains(&recorded.content_identity), "{report}");
         assert!(report.contains(&current), "{report}");
         assert!(report.contains("DRIFTED"), "{report}");

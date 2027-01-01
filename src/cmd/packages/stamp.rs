@@ -14,7 +14,9 @@
 //! than to a failed command — `packages list` has to describe a hand-edited or pre-existing Package
 //! sensibly.
 
-use super::tree::{self, EntryKind};
+use super::artifact::GENERATED_DIR;
+use super::identity::{IDENTITY_FILE, SCRIPT_IDENTITY_FILE};
+use super::tree::{self, EntryKind, TreeEntry};
 use crate::Result;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -56,6 +58,9 @@ pub struct ProvenanceStamp {
     pub revision: String,
     /// [`content_identity`] of the copied tree at install time.
     pub content_identity: String,
+    /// The identity of the same tree without what `packages build` writes. Empty in a stamp from
+    /// before 0.2.
+    pub authored_identity: String,
     /// UTC, RFC 3339, second resolution.
     pub installed_at: String,
 }
@@ -69,6 +74,7 @@ impl ProvenanceStamp {
             revision: String::new(),
             content_identity,
             installed_at: utc_rfc3339(now),
+            ..Self::default()
         }
     }
 
@@ -82,6 +88,7 @@ impl ProvenanceStamp {
             revision,
             content_identity,
             installed_at: utc_rfc3339(now),
+            ..Self::default()
         }
     }
 
@@ -100,6 +107,7 @@ impl ProvenanceStamp {
             revision,
             content_identity,
             installed_at: utc_rfc3339(now),
+            ..Self::default()
         }
     }
 
@@ -116,7 +124,33 @@ impl ProvenanceStamp {
             revision,
             content_identity,
             installed_at: utc_rfc3339(now),
+            ..Self::default()
         }
+    }
+
+    /// Record the authored content of `package_dir` next to its content identity.
+    pub fn with_authored_content(mut self, package_dir: &Path) -> Result<Self> {
+        self.authored_identity = authored_identity(package_dir)?;
+        Ok(self)
+    }
+
+    /// Whether the tree is still what was installed. What a build wrote into it does not count:
+    /// the next build writes it again.
+    pub fn matches(&self, package_dir: &Path) -> Result<bool> {
+        if content_identity(package_dir)? == self.content_identity {
+            return Ok(true);
+        }
+        if !is_built(package_dir) {
+            return Ok(false);
+        }
+        // A stamp from before 0.2 holds one identity. It is the authored one as well for a Package
+        // that was installed without build results.
+        let authored = if self.authored_identity.is_empty() {
+            &self.content_identity
+        } else {
+            &self.authored_identity
+        };
+        Ok(authored_identity(package_dir)? == *authored)
     }
 
     /// Read the stamp out of a Package directory.
@@ -162,6 +196,9 @@ impl ProvenanceStamp {
             key("revision", &self.revision);
         }
         key("content_identity", &self.content_identity);
+        if !self.authored_identity.is_empty() {
+            key("authored_identity", &self.authored_identity);
+        }
         key("installed_at", &self.installed_at);
         text
     }
@@ -184,6 +221,7 @@ impl ProvenanceStamp {
                 "source" => stamp.source = value,
                 "revision" => stamp.revision = value,
                 "content_identity" => stamp.content_identity = value,
+                "authored_identity" => stamp.authored_identity = value,
                 "installed_at" => stamp.installed_at = value,
                 _ => {}
             }
@@ -229,8 +267,37 @@ pub(crate) fn unquote(value: &str) -> String {
 /// The algorithm name is part of the recorded value, so replacing it later is a readable migration
 /// rather than a silent reinterpretation of old stamps.
 pub fn content_identity(package_dir: &Path) -> Result<String> {
+    identity_of(&tree::collect(package_dir)?)
+}
+
+/// [`content_identity`] of the tree as if `packages build` had never run in it.
+fn authored_identity(package_dir: &Path) -> Result<String> {
+    let mut entries = tree::collect(package_dir)?;
+    entries.retain(|entry| !entry.relative.starts_with(GENERATED_DIR));
+    // The build also creates the parent folder when the Package has none.
+    if let Some(parent) = Path::new(GENERATED_DIR).parent() {
+        if !entries
+            .iter()
+            .any(|entry| entry.relative != parent && entry.relative.starts_with(parent))
+        {
+            entries.retain(|entry| entry.relative != parent);
+        }
+    }
+    identity_of(&entries)
+}
+
+/// Whether the generated folder holds the results of a build. Only a build writes a Build Identity,
+/// so artifacts without one are content that somebody put there.
+fn is_built(package_dir: &Path) -> bool {
+    let generated = package_dir.join(GENERATED_DIR);
+    [IDENTITY_FILE, SCRIPT_IDENTITY_FILE]
+        .iter()
+        .any(|name| generated.join(name).is_file())
+}
+
+fn identity_of(entries: &[TreeEntry]) -> Result<String> {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for entry in tree::collect(package_dir)? {
+    for entry in entries {
         let relative = entry.relative.to_string_lossy().replace('\\', "/");
         if entry.kind == EntryKind::File && relative == STAMP_FILE {
             continue;
@@ -480,6 +547,76 @@ mod tests {
         // Edited bytes, same path.
         write(tmp.path(), "src/mod.rs", "pub fn b() {}\n");
         assert_ne!(content_identity(tmp.path()).unwrap(), original);
+    }
+
+    fn install(package: &Path) -> ProvenanceStamp {
+        let identity = content_identity(package).unwrap();
+        let stamp = ProvenanceStamp::local(Path::new("/src/greeter"), identity, 1_756_000_000)
+            .with_authored_content(package)
+            .unwrap();
+        stamp.write(package).unwrap();
+        ProvenanceStamp::read(package).unwrap()
+    }
+
+    /// The same install as 0.1 recorded it.
+    fn install_before_0_2(package: &Path) -> ProvenanceStamp {
+        ProvenanceStamp {
+            authored_identity: String::new(),
+            ..install(package)
+        }
+    }
+
+    #[test]
+    fn a_build_is_not_a_local_change() {
+        for install in [install, install_before_0_2] {
+            for shipped in [None, Some("data/.gitignore")] {
+                let tmp = TempDir::new().unwrap();
+                write(tmp.path(), "datascripts/welcome.ts", "// spell\n");
+                if let Some(file) = shipped {
+                    write(tmp.path(), file, ".generated/\n");
+                }
+                let stamp = install(tmp.path());
+                assert!(stamp.matches(tmp.path()).unwrap());
+
+                write(tmp.path(), "data/.generated/spell.json", "{}");
+                write(tmp.path(), "data/.generated/spell.identity", "{}");
+                assert!(stamp.matches(tmp.path()).unwrap(), "{shipped:?}");
+
+                write(tmp.path(), "datascripts/welcome.ts", "// my spell\n");
+                assert!(!stamp.matches(tmp.path()).unwrap(), "{shipped:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_rebuild_of_shipped_artifacts_is_not_a_local_change() {
+        let tmp = TempDir::new().unwrap();
+        write(tmp.path(), "scripts/welcome.ts", "// script\n");
+        write(tmp.path(), "data/.generated/greeter.script.json", "{}");
+        write(tmp.path(), "data/.generated/script.identity", "{}");
+        let stamp = install(tmp.path());
+
+        write(tmp.path(), "data/.generated/script.identity", "{\"new\":1}");
+        assert!(stamp.matches(tmp.path()).unwrap());
+
+        write(tmp.path(), "scripts/mine.ts", "// script\n");
+        assert!(!stamp.matches(tmp.path()).unwrap());
+    }
+
+    #[test]
+    fn an_edit_of_artifacts_that_no_build_wrote_is_a_local_change() {
+        for install in [install, install_before_0_2] {
+            let tmp = TempDir::new().unwrap();
+            write(tmp.path(), "src/mod.rs", "pub fn a() {}\n");
+            let without = install(tmp.path());
+            write(tmp.path(), "data/.generated/personality.json", "{}");
+            assert!(!without.matches(tmp.path()).unwrap());
+
+            let with = install(tmp.path());
+            assert!(with.matches(tmp.path()).unwrap());
+            write(tmp.path(), "data/.generated/personality.json", "{\"a\":1}");
+            assert!(!with.matches(tmp.path()).unwrap());
+        }
     }
 
     #[test]

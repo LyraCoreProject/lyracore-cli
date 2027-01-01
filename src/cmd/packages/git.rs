@@ -574,8 +574,8 @@ fn refuse_dirty(package: &InstalledPackage, recorded: &ProvenanceStamp) -> Resul
              tell installed content from local work. Nothing was changed."
         )));
     }
-    let current = stamp::content_identity(&package.dir)?;
-    if current != recorded.content_identity {
+    if !recorded.matches(&package.dir)? {
+        let current = stamp::content_identity(&package.dir)?;
         return Err(Error::Usage(format!(
             "cannot update '{name}': the folder no longer matches what was installed (stamp {}, on \
              disk {current}). An update replaces the whole folder, and those changes exist only \
@@ -758,6 +758,7 @@ mod tests {
             revision: String::new(),
             content_identity: stamp::content_identity(&dir).unwrap(),
             installed_at: "2026-01-01T00:00:00Z".to_string(),
+            ..ProvenanceStamp::default()
         }
         .write(&dir)
         .unwrap();
