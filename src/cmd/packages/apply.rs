@@ -390,10 +390,28 @@ pub fn run(
     prompt: &dyn Prompt,
     options: &ApplyOptions,
 ) -> Result<()> {
+    run_round(project, runner, inspector, http, prompt, options, None)
+}
+
+pub(super) fn run_round(
+    project: &ProjectLayout,
+    runner: &dyn ProcessRunner,
+    inspector: &dyn ProcessInspector,
+    http: &dyn HttpClient,
+    prompt: &dyn Prompt,
+    options: &ApplyOptions,
+    watch: Option<&mut super::build::Watch>,
+) -> Result<()> {
     let shards = shards(options)?;
     super::refuse_enabled_rust_in_release(project)?;
     publish::require_native_host(project, inspector, &project.stdb_uri())?;
-    check::prepare(project, runner, prompt, options.client_data.as_deref())?;
+    let enabled = check::prepare(
+        project,
+        runner,
+        prompt,
+        options.client_data.as_deref(),
+        watch,
+    )?;
     // Disabled Rust may still be deployed if it was disabled without a running local stack.
     // Its removal needs a publish even when the target has no pending teardown record.
     let has_rust = inventory(project)?
@@ -401,7 +419,6 @@ pub fn run(
         .any(|package| package.dir.join("src/mod.rs").is_file());
 
     let root = project.packages_dir();
-    let enabled = artifact::read_enabled(&root)?;
     let artifacts = &enabled.deltas;
     let scripts = &enabled.scripts;
     let conflicts = artifact::conflicts(artifacts);

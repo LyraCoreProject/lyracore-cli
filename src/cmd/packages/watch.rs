@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::cmd::import::Prompt;
 use crate::cmd::packages::apply::{self, ApplyOptions};
-use crate::cmd::packages::{confirm, inventory, refuse_enabled_rust_in_release, shard_list};
+use crate::cmd::packages::{build, confirm, inventory, refuse_enabled_rust_in_release, shard_list};
 use crate::cmd::publish;
 use crate::http::HttpClient;
 use crate::proc::{ProcessInspector, ProcessRunner};
@@ -18,7 +18,7 @@ use crate::project::ProjectLayout;
 use crate::Result;
 
 /// A save counts when two scans in a row see the same files, so a formatter can still finish its rewrite.
-const POLL: Duration = Duration::from_millis(250);
+const POLL: Duration = Duration::from_millis(15);
 
 type Files = BTreeMap<PathBuf, (Option<SystemTime>, u64)>;
 
@@ -31,10 +31,30 @@ pub fn run(
     options: &ApplyOptions,
 ) -> Result<()> {
     let options = start(project, inspector, prompt, options)?;
+    let mut watch = build::Watch::new(project)?;
     let mut edits = Edits::default();
     loop {
         if let Some(changed) = edits.settled(scan(project)) {
-            round(project, runner, inspector, http, prompt, &options, &changed);
+            for path in &changed {
+                println!(
+                    "\nchanged: {}",
+                    path.strip_prefix(&project.root).unwrap_or(path).display()
+                );
+            }
+            let started = Instant::now();
+            match apply::run_round(
+                project,
+                runner,
+                inspector,
+                http,
+                prompt,
+                &options,
+                Some(&mut watch),
+            ) {
+                Ok(()) => println!("Done in {:.1} s.", started.elapsed().as_secs_f64()),
+                Err(error) => eprintln!("lyracore: {error}"),
+            }
+            println!("Waiting for the next save. Ctrl+C ends this command; the Realm goes on.");
         }
         sleep(POLL);
     }
@@ -75,30 +95,6 @@ fn start(
     })
 }
 
-/// A mistake in one save must not end the command, so an error is only shown.
-fn round(
-    project: &ProjectLayout,
-    runner: &dyn ProcessRunner,
-    inspector: &dyn ProcessInspector,
-    http: &dyn HttpClient,
-    prompt: &dyn Prompt,
-    options: &ApplyOptions,
-    changed: &[PathBuf],
-) {
-    for path in changed {
-        println!(
-            "\nchanged: {}",
-            path.strip_prefix(&project.root).unwrap_or(path).display()
-        );
-    }
-    let started = Instant::now();
-    match apply::run(project, runner, inspector, http, prompt, options) {
-        Ok(()) => println!("Done in {:.1} s.", started.elapsed().as_secs_f64()),
-        Err(error) => eprintln!("lyracore: {error}"),
-    }
-    println!("Waiting for the next save. Ctrl+C ends this command; the Realm goes on.");
-}
-
 #[derive(Default)]
 struct Edits {
     /// What the last round started from. None before the first round.
@@ -133,20 +129,33 @@ impl Edits {
 }
 
 /// The sources that `packages build` reads. Rust and client files are not among them.
-fn scan(project: &ProjectLayout) -> Files {
+pub(super) fn scan(project: &ProjectLayout) -> Files {
     let mut files = Files::new();
     for root in [
-        project.packages_dir(),
         project.datascripts_src_dir(),
         project.datascripts_lib_dir(),
+        project.runtime_scripts_dir(),
     ] {
         visit(&root, &mut files);
     }
+    for name in ["package.json", "tsconfig.json", "bun.lock"] {
+        record(project.datascripts_dir().join(name), &mut files);
+    }
+    record(project.base_snapshot_file(), &mut files);
     for package in entries(&project.packages_dir()) {
-        // The build writes `script-ids.json` again each time.
-        for other in ["src", "client", "script-ids.json"] {
-            let other = package.join(other);
-            files.retain(|path, _| !path.starts_with(&other));
+        if package.is_symlink() || !package.is_dir() {
+            continue;
+        }
+        // A prebuilt Package can contain only hidden generated artifacts.
+        files.insert(package.clone(), (None, 0));
+        for path in entries(&package) {
+            if path.ends_with("src")
+                || path.ends_with("client")
+                || path.ends_with("script-ids.json")
+            {
+                continue;
+            }
+            record(path, &mut files);
         }
     }
     files
@@ -169,9 +178,12 @@ fn entries(folder: &Path) -> Vec<PathBuf> {
 
 fn visit(folder: &Path, files: &mut Files) {
     for path in entries(folder) {
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
-            continue;
-        };
+        record(path, files);
+    }
+}
+
+fn record(path: PathBuf, files: &mut Files) {
+    if let Ok(metadata) = fs::symlink_metadata(&path) {
         if metadata.is_dir() {
             visit(&path, files);
         } else {
@@ -236,6 +248,7 @@ mod tests {
     fn only_the_sources_of_artifacts_start_a_round() {
         let (_tmp, project) = project();
         let mut watched = vec![
+            project.packages_dir().join("greeter"),
             write(&project, "greeter/datascripts/index.ts", ""),
             write(&project, "greeter/scripts/src/hello.ts", ""),
         ];
@@ -251,5 +264,129 @@ mod tests {
         }
         watched.sort();
         assert_eq!(scan(&project).into_keys().collect::<Vec<_>>(), watched);
+    }
+
+    #[test]
+    fn disabling_a_prebuilt_package_starts_a_round() {
+        let (_tmp, project) = project();
+        write(&project, "prebuilt/data/.generated/script.json", "{}");
+        let before = scan(&project);
+        fs::rename(
+            project.packages_dir().join("prebuilt"),
+            project.root.join("disabled"),
+        )
+        .unwrap();
+        assert_ne!(before, scan(&project));
+    }
+
+    #[test]
+    #[ignore = "set LYRACORE_TEST_RELEASE and put its libexec on PATH"]
+    fn watched_artifacts_match_full_builds_through_edits_and_refusals() {
+        use crate::cmd::import::TtyPrompt;
+        use crate::cmd::packages::{check, tree};
+        use crate::proc::RealProcessRunner;
+        use crate::release::Release;
+
+        let tmp = TempDir::new().unwrap();
+        let release = Release::load(Path::new(
+            &std::env::var_os("LYRACORE_TEST_RELEASE").unwrap(),
+        ))
+        .unwrap();
+        let folder = |name: &str| {
+            let root = crate::cmd::init::run(&tmp.path().join(name), Some(&release)).unwrap();
+            let project = ProjectLayout::from_project_folder(&root, release.clone()).unwrap();
+            fs::write(
+                project.base_snapshot_file(),
+                r#"{"version":1,"game_spell":[],"game_spell_effect":[]}"#,
+            )
+            .unwrap();
+            project
+        };
+        let watched = folder("watched");
+        let full = folder("full");
+        let mut watch = build::Watch::new(&watched).unwrap();
+        let contents = |project: &ProjectLayout| {
+            tree::collect(&project.packages_dir())
+                .unwrap()
+                .into_iter()
+                .filter(|file| file.kind == tree::EntryKind::File)
+                .map(|file| (file.relative, fs::read(file.path).unwrap()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let mut edit = |change: &dyn Fn(&ProjectLayout), valid| {
+            change(&watched);
+            change(&full);
+            let prepared = check::prepare(
+                &watched,
+                &RealProcessRunner,
+                &TtyPrompt::packages_watch(),
+                None,
+                Some(&mut watch),
+            );
+            let built = build::run(&full, &RealProcessRunner);
+            assert_eq!(prepared.is_ok(), valid, "{prepared:?}");
+            assert_eq!(built.is_ok(), valid, "{built:?}");
+            assert_eq!(contents(&watched), contents(&full));
+        };
+
+        const SCRIPT: &str = "hello/scripts/welcome.ts";
+        const SPELL: &str = "data/datascripts/main.ts";
+        const GREET: &str = "function greet(e: PlayerLoginEvent): void { send_chat(e.player, 'hello'); }\nevents.player.onLogin(greet);";
+        const DATA: &str = "import { run } from '../../../datascripts/lib/index.ts';\nawait run('data', () => {});";
+        for p in [&watched, &full] {
+            fs::create_dir_all(p.state_dir.join("packages-disabled")).unwrap();
+            write(p, SCRIPT, GREET);
+            write(p, SPELL, DATA);
+            write(
+                p,
+                "other/scripts/foo.lua",
+                "-- @event on_login\n-- @id 100098\nreturn 0",
+            );
+        }
+        let set = |path: &'static str, text: String| {
+            move |p: &ProjectLayout| {
+                write(p, path, &text);
+            }
+        };
+        let rename = |from: &'static str, to: &'static str| {
+            move |p: &ProjectLayout| {
+                fs::rename(p.packages_dir().join(from), p.packages_dir().join(to)).unwrap();
+            }
+        };
+        let remove = |path: &'static str| {
+            move |p: &ProjectLayout| {
+                fs::remove_file(p.packages_dir().join(path)).unwrap();
+            }
+        };
+        edit(&|_| {}, true);
+        edit(&set(SCRIPT, GREET.replace("hello", "again")), true);
+        edit(&set("hello/scripts/extra.ts", GREET.into()), true);
+        edit(
+            &rename("hello/scripts/extra.ts", "hello/scripts/second.ts"),
+            true,
+        );
+        edit(&remove("hello/scripts/second.ts"), true);
+        edit(
+            &rename("other", "../.lyracore/packages-disabled/other"),
+            true,
+        );
+        edit(&set(SCRIPT, GREET.replace("e.player", "e.wrong")), false);
+        edit(&set(SCRIPT, GREET.replace("onLogin", "onUnknown")), false);
+        edit(&set(SCRIPT, GREET.into()), true);
+        edit(
+            &set(SPELL, format!("{DATA}\nconst bad: number = 'x';")),
+            false,
+        );
+        edit(
+            &set(SPELL, format!("{DATA}\nconst fixed: number = 1;")),
+            true,
+        );
+        edit(&set("data/datascripts/extra.ts", "export {};".into()), true);
+        edit(
+            &rename("data/datascripts/extra.ts", "data/datascripts/helper.ts"),
+            true,
+        );
+        edit(&remove("data/datascripts/helper.ts"), true);
+        edit(&remove(SCRIPT), true);
     }
 }

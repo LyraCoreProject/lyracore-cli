@@ -255,7 +255,7 @@ fn hash_tree(root: &Path, exclude: Option<&str>) -> Result<String> {
 }
 
 /// SHA-256 of one file's raw bytes.
-fn hash_file(path: &Path) -> Result<String> {
+pub(super) fn hash_file(path: &Path) -> Result<String> {
     let bytes = std::fs::read(path).map_err(|e| {
         Error::Process(format!(
             "cannot read {} for its Build Identity: {e}",
@@ -467,7 +467,7 @@ impl ScriptIdentity {
 /// Shallow on purpose: `datascripts/runtime-scripts/` holds an installed `node_modules/` beside its
 /// checked-in files, and the pin for what is in there is `bun.lock`, which is a recorded input of
 /// its own. A new toolchain file dropped in that directory is picked up without editing this.
-fn hash_dir_files(root: &Path) -> Result<String> {
+pub(super) fn hash_dir_files(root: &Path) -> Result<String> {
     let mut names: Vec<PathBuf> = Vec::new();
     if root.is_dir() {
         for entry in std::fs::read_dir(root)? {
