@@ -5,6 +5,7 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub(crate) const REPOSITORY_URL: &str = "https://github.com/LyraCoreProject/LyraCore";
 pub(crate) const RELEASES_URL: &str = "https://github.com/LyraCoreProject/LyraCore/releases";
 
 /// `.lyracore/project.json`: the Release that runs the folder.
