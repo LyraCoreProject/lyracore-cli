@@ -39,6 +39,7 @@ pub mod script;
 pub mod stamp;
 pub mod teardown;
 pub(crate) mod tree;
+pub mod watch;
 
 use crate::cmd::import::Prompt;
 use crate::cmd::preflight;

@@ -30,6 +30,8 @@ pub struct ApplyOptions {
     pub yes: bool,
     /// Apply every named Shard, including ones whose provenance already matches.
     pub force_all: bool,
+    /// A round of `packages watch`, which asked before its first one. It never publishes.
+    pub watching: bool,
 }
 
 /// One Package's provenance row for one family, as `spacetime sql` reports it:
@@ -367,6 +369,14 @@ fn fitting_rules(
     Ok(digest)
 }
 
+/// The validated Shards to apply onto.
+pub(super) fn shards(options: &ApplyOptions) -> Result<Vec<String>> {
+    if options.databases.is_empty() {
+        return Ok(vec![ProjectLayout::DATABASE.to_owned()]);
+    }
+    databases(&options.databases)
+}
+
 /// Apply every enabled Package's Delta across the named Shards.
 pub fn run(
     project: &ProjectLayout,
@@ -376,19 +386,7 @@ pub fn run(
     prompt: &dyn Prompt,
     options: &ApplyOptions,
 ) -> Result<()> {
-    let shards = if options.databases.is_empty() {
-        vec![ProjectLayout::DATABASE.to_owned()]
-    } else {
-        options.databases.clone()
-    };
-    if shards.is_empty() {
-        return Err(Error::Usage(
-            "no Shard to apply onto. Name the databases explicitly, e.g. `lyracore packages \
-             apply lyracore lyracore-kalimdor`."
-                .to_string(),
-        ));
-    }
-    databases(&shards)?;
+    let shards = shards(options)?;
     super::refuse_enabled_rust_in_release(project)?;
     publish::require_native_host(project, inspector, &project.stdb_uri())?;
     check::prepare(project, runner, prompt, options.client_data.as_deref())?;
@@ -482,7 +480,7 @@ pub fn run(
             database,
             "SELECT package_name FROM game_package_teardown",
         )?;
-        if has_rust || !rows(&teardown, &["package_name"]).is_empty() {
+        if !options.watching && (has_rust || !rows(&teardown, &["package_name"]).is_empty()) {
             publish_shards.push(database.clone());
         }
         let spell_rows = read_spell_provenance(project, runner, database)?;
@@ -606,12 +604,14 @@ pub fn run(
         );
     }
     println!();
-    crate::cmd::packages::confirm(
-        prompt,
-        &format!("{confirmation} Proceed?"),
-        "Nothing was applied.",
-        options.yes,
-    )?;
+    if !options.watching {
+        crate::cmd::packages::confirm(
+            prompt,
+            &format!("{confirmation} Proceed?"),
+            "Nothing was applied.",
+            options.yes,
+        )?;
+    }
 
     // Only the spell family runs through the importer. A run that has nothing but Runtime Scripts
     // to carry does not build it.
@@ -1568,6 +1568,36 @@ mod tests {
             assert!(script_applies(&stack).is_empty());
             assert!(http.published().is_empty());
         }
+    }
+
+    #[test]
+    fn a_watch_round_applies_without_a_question_and_never_publishes() {
+        let checkout = Checkout::new();
+        checkout
+            .with_rust()
+            .with_script("greeter", 100300, "greeter.login");
+        let stack = fresh_shard(realm(), "lyracore");
+        run(
+            &checkout.project,
+            &stack.runner(),
+            &stack.inspector(),
+            &FakeHttp::new(),
+            &ScriptedPrompt::new(&[]),
+            &ApplyOptions {
+                watching: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(script_applies(&stack).len(), 1);
+        // A publish builds the Module first.
+        let calls = stack.rendered();
+        assert!(
+            !calls
+                .iter()
+                .any(|call| call.contains(ProjectLayout::MODULE_PACKAGE)),
+            "{calls:?}"
+        );
     }
 
     #[test]

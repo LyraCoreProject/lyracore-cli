@@ -390,6 +390,15 @@ fn run(command: Command, args: &[String]) -> Result<i32> {
             &options,
         )
         .map(|_| EXIT_OK),
+        Command::PackagesWatch(options) => cmd::packages::watch::run(
+            &ProjectLayout::discover()?,
+            &runner,
+            &inspector,
+            &http,
+            &cmd::import::TtyPrompt::packages_watch(),
+            &options,
+        )
+        .map(|_| EXIT_OK),
         Command::PackagesConfig(options) => {
             cmd::packages::config::run(&ProjectLayout::discover()?, &runner, &http, &options)
                 .map(|_| EXIT_OK)

@@ -123,6 +123,7 @@ pub enum Command {
         yes: bool,
     },
     PackagesApply(packages::apply::ApplyOptions),
+    PackagesWatch(packages::apply::ApplyOptions),
     PackagesConfig(packages::config::ConfigOptions),
     ProductionStatus(production::StatusOptions),
     Update {
@@ -336,6 +337,7 @@ impl Command {
             ))),
             ["packages", "new", rest @ ..] => parse_packages_new(rest),
             ["packages", "apply", rest @ ..] => parse_packages_apply(rest),
+            ["packages", "watch", rest @ ..] => parse_packages_watch(rest),
             ["packages", "replay", ..] => Err(Error::Usage(
                 "`packages replay` was renamed to `packages apply`. The new command also builds stale artifacts and publishes Rust Packages. Use `packages apply --check` to inspect its plan.".to_string()
             )),
@@ -498,6 +500,7 @@ impl Command {
             | Command::PackagesDisable { .. }
             | Command::PackagesRemove { .. }
             | Command::PackagesApply(_)
+            | Command::PackagesWatch(_)
             | Command::PackagesConfig(_)
             | Command::Update { .. } => Place::Either,
             Command::Doctor
@@ -777,6 +780,22 @@ fn parse_packages_apply(args: &[&str]) -> Result<Command> {
         }
     }
     Ok(Command::PackagesApply(options))
+}
+
+/// `packages watch [DATABASE ...] [--yes] [--client-data PATH]`.
+fn parse_packages_watch(args: &[&str]) -> Result<Command> {
+    if let Some(option) = args
+        .iter()
+        .find(|arg| matches!(**arg, "--check" | "--force-all"))
+    {
+        return Err(Error::Usage(format!(
+            "`packages watch` does not take {option}; use it with `packages apply`"
+        )));
+    }
+    match parse_packages_apply(args)? {
+        Command::PackagesApply(options) => Ok(Command::PackagesWatch(options)),
+        other => Ok(other),
+    }
 }
 
 fn parse_packages_new(args: &[&str]) -> Result<Command> {
@@ -2327,6 +2346,7 @@ mod tests {
                 check: true,
                 yes: true,
                 force_all: true,
+                watching: false,
             })
         );
         assert_eq!(
@@ -2337,6 +2357,25 @@ mod tests {
                 ..Default::default()
             })
         );
+    }
+
+    #[test]
+    fn packages_watch_takes_the_options_of_apply_that_fit_every_round() {
+        assert_eq!(
+            parse("packages watch lyracore --yes").unwrap(),
+            Command::PackagesWatch(packages::apply::ApplyOptions {
+                databases: vec!["lyracore".to_string()],
+                yes: true,
+                ..Default::default()
+            })
+        );
+        for line in [
+            "packages watch --check",
+            "packages watch --force-all",
+            "packages watch --delete-data",
+        ] {
+            assert!(parse(line).is_err(), "{line}");
+        }
     }
 
     /// The same guard `publish` has: a Shard list is names only, and a flag hidden among them is

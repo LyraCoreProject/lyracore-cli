@@ -388,6 +388,7 @@ lyracore packages enable NAME
 lyracore packages disable NAME [--yes]
 lyracore packages remove NAME [--yes]
 lyracore packages apply [DATABASE ...] [--check] [--yes] [--force-all] [--client-data PATH]
+lyracore packages watch [DATABASE ...] [--yes] [--client-data PATH]
 lyracore packages config NAME [KEY [VALUE]] [--new] [--database NAME ...]
 lyracore packages build
 lyracore packages check
@@ -1066,6 +1067,28 @@ artifacts only. Client content is installed separately with `lyracore client syn
 
 The old name, `packages replay`, is refused with a migration hint. It is not an alias because
 `apply` can build sources and publish Rust Packages.
+
+## `packages watch`
+
+Keeps the running Realm in step with the Package that you edit:
+
+```bash
+lyracore packages watch [DATABASE ...] [--yes] [--client-data PATH]
+```
+
+The command asks once. Then it does what `packages apply` does for spells and scripts, and does it again
+after each save below `packages/`. Players stay online and see the change in the running game. It works in a
+project folder and in a Source Checkout.
+
+- Edit the installed copy in `packages/NAME/`. `packages add` copies a folder, so a save in the original
+  changes nothing.
+- If a save contains a mistake, the command shows the error and waits for the next save.
+- It never builds or publishes Rust, because a publish logs every player out. After a change to Rust, run
+  `packages apply`. In a Source Checkout, `dev watch` loads Rust while you play.
+- It does not watch client files.
+- `lyracore update` refuses to begin while this command runs in the project folder.
+
+Ctrl+C ends the command. The Realm goes on with the last version that was applied.
 
 ## `packages check` — is every generated artifact still current?
 
