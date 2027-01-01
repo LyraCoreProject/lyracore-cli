@@ -51,7 +51,7 @@ macro_rules! commands {
         pub const USAGE_ALL: &str = concat!(
             "lyracore: local Realm development\n\nUSAGE:\n",
             $("  lyracore ", $usage, "\n    ", $summary, "\n\n",)*
-            "Use `lyracore COMMAND --help` for focused help.\nHost administration: lyracore-ops service reconcile.\nFull reference: https://github.com/LyraCoreProject/lyracore-cli/blob/release/0.1.0/docs/commands.md"
+            "Use `lyracore COMMAND --help` for focused help.\nHost administration: lyracore-ops service reconcile.\nFull reference: https://github.com/LyraCoreProject/lyracore-cli/blob/main/docs/commands.md"
         );
     }
 }
@@ -61,13 +61,13 @@ commands! {
     "doctor", "doctor", "Check prerequisites for dev up.";
     "build", "build [--version VERSION] [--out DIR] [--editor DIR] [--tuned]", "Make a Release for this machine from a Source Checkout: the Native Host, the Module with debug_reducers and the enabled Packages' Rust, the importer, Bun and a private SpacetimeDB CLI. Writes a .tar.gz under target/lyracore-release/ unless --out names another folder. --editor DIR includes a prebuilt Meld binary and its licences. --tuned measures which rules run often and builds faster ones from that, which adds 4 to 8 minutes on a GitHub runner.";
     "init", "init FOLDER [--http-port PORT]", "Make a project folder for this Release. HTTP listens on loopback only (default port 3000). Run the Release commands inside it.";
-    "start", "start [--lan IP] [--foreground]", "Start a Release's Realm from its project folder, with the Release's prebuilt Native Host and Module. --lan serves game clients on a private address. --foreground stays until the Native Host ends, for a service.";
+    "start", "start [--lan IP | --vpn IP] [--foreground]", "Start a Release's Realm from its project folder, with the Release's prebuilt Native Host and Module. --lan serves game clients on a private address, --vpn on a VPN address in 100.64.0.0/10. --foreground stays until the Native Host ends, for a service.";
     "stop", "stop [--forget]", "Stop the Realm that start started. --forget drops the process records without signalling them.";
     "status", "status", "Report the Realm's Native Host, listeners and Shard.";
     "logs", "logs [--all]", "Show the last 100 lines (up to 64 KiB) of the Native Host log. --all streams the complete file.";
     "preflight", "preflight", "Validate the deploy build, schema, filters and artifact identities offline.";
     "publish", "publish [DATABASE ...] [--skip-preflight] [--server URL]", "Publish the rules to the Native Host, with the kept Operator token. --server names another Host on this machine by its loopback HTTP URL. --skip-preflight skips the offline checks. Data-wiping flags are refused.";
-    "dev up", "dev up [--lan IP]", "Start the local Realm. --lan serves game clients on a private address.";
+    "dev up", "dev up [--lan IP | --vpn IP]", "Start the local Realm. --lan serves game clients on a private address, --vpn on a VPN address in 100.64.0.0/10.";
     "dev watch", "dev watch [--whole]", "Start or reuse a local Native Host with Development reload and watch Module source. Patches changed function bodies on Linux x86-64 and on macOS with Apple Silicon. Other edits and --whole build the entire native Module. Requires reload protocol 1. The Host refuses changes it cannot apply under open World Sessions. Ctrl+C leaves the Host running; dev down stops it.";
     "dev status", "dev status", "Report local processes, listeners and published Shards.";
     "dev logs", "dev logs [--all]", "Show the last 100 lines (up to 64 KiB) of the Native Host log. --all streams the complete file.";

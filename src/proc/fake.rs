@@ -37,6 +37,7 @@ struct Inner {
     listeners: HashMap<u32, Vec<String>>,
     next_pid: u32,
     missing_world_challenge: bool,
+    missing_address: Option<String>,
     ignores_signals: bool,
     other_user: bool,
     fail_identity_after: Option<usize>,
@@ -66,6 +67,11 @@ pub struct FakeStack(Arc<Mutex<Inner>>);
 impl FakeStack {
     pub fn without_world_challenge(self) -> Self {
         self.0.lock().unwrap().missing_world_challenge = true;
+        self
+    }
+
+    pub fn without_address(self, host: &str) -> Self {
+        self.0.lock().unwrap().missing_address = Some(host.into());
         self
     }
 
@@ -659,6 +665,10 @@ fn specific_stdout_overrides_the_command_default() {
 }
 
 impl ProcessInspector for FakeProcessInspector {
+    fn has_address(&self, ip: std::net::Ipv4Addr) -> bool {
+        self.0.lock().unwrap().missing_address != Some(ip.to_string())
+    }
+
     fn reap_exited(&self, _pid: u32) -> bool {
         false
     }

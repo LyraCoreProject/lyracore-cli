@@ -2,7 +2,7 @@
 
 # lyracore-cli
 
-For 0.1, follow the [source quickstart](https://lyracoreproject.github.io/docs/quickstart-source/), or [run the Official Release](https://lyracoreproject.github.io/docs/quickstart-release/). LyraCore selects the matching CLI automatically.
+Follow the [source quickstart](https://lyracoreproject.github.io/docs/quickstart-source/), or [run the Official Release](https://lyracoreproject.github.io/docs/quickstart-release/). LyraCore selects the matching CLI automatically.
 
 [Website](https://lyracoreproject.github.io/) · [Docs](https://lyracoreproject.github.io/docs/) · [Discord](https://discord.gg/Gakp3XF3D4)
 

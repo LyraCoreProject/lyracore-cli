@@ -126,19 +126,20 @@ The update first selects a Release:
 - Otherwise the newest full release of the line on GitHub.
 - `--version VERSION` selects a Release. `--prerelease` also considers prereleases.
 
-0.2 is not out yet. When it is, `lyracore update` offers it to a 0.1 Realm that is up to date. The Realm
-keeps its database when it moves to 0.2. LyraCore 0.2 takes over a Realm from 0.1.2 on. An older one moves to
-the last 0.1 release first, which repairs its old rows.
+`lyracore update` offers 0.2 to a 0.1 Realm that is up to date. The Realm keeps its database when it moves
+to 0.2. LyraCore 0.2 takes over a Realm from 0.1.2 on. An older one moves to the last 0.1 release first,
+which repairs its old rows.
 
 A Realm that runs a release candidate, such as 0.2.0-rc.1, can go on to later candidates and to 0.2.0. No
 release updates the Realm of another test build of 0.2.0, such as 0.2.0-dev.1, and the update says so before
 it moves a Realm there. In 0.1, this also holds for its release candidates.
 
-Read the release notes of 0.2 before you answer the offer. Type `yes` to download 0.2, or pass `--yes` in a
-script. If you already downloaded 0.2, `lyracore update` asks before opening it again. `--version 0.2.0`
-follows the same steps and still updates 0.1 first. `--check` names 0.2 when it is available and changes
-nothing. Without a terminal, `lyracore update` only names 0.2 and succeeds, so a script that keeps your
-Realm up to date goes on working.
+Read the release notes of 0.2 and the update guide, whose address the command prints, before you answer the
+offer. Type `yes` to download 0.2, or pass `--yes` in a script. If you already downloaded 0.2,
+`lyracore update` asks before opening it again. `--version 0.2.0` follows the same steps and still updates
+0.1 first. `--check` names 0.2 when it is available and changes nothing. Without a terminal,
+`lyracore update` only names 0.2 and succeeds, so a script that keeps your Realm up to date goes on
+working.
 
 If the last update of the folder did not finish, the update goes on with the Release that began it,
 and downloads it if it is not installed. `--version` can name a later one of the same line, such as
@@ -160,8 +161,8 @@ When 0.1 opens 0.2, `lyracore start` still uses 0.1 until 0.2 moves the Realm.
 
 1. It checks that the Realm can be moved: that you own the project folder, the release line, that the
    rules of the new Release are whole, the free disk, that the data holds no link and is on the disk of
-   the project folder, and that no systemd service runs the Realm. If a service does, it prints the three
-   commands to use instead.
+   the project folder, that this machine still has the address of a Realm that runs, and that no systemd
+   service runs the Realm. If a service does, it prints the three commands to use instead.
 2. It stops the Realm, which saves every Character.
 3. It copies `native-data`, `native-jwt`, `native-owner-token` and `project.json` from `.lyracore/` to
    `.lyracore/backups/update/`, and syncs the copy to the disk. No Host can start meanwhile. On Btrfs and
@@ -176,7 +177,7 @@ When 0.1 opens 0.2, `lyracore start` still uses 0.1 until 0.2 moves the Realm.
 7. It keeps the copy as `.lyracore/backups/previous/`, which replaces the one from the update before, and
    leaves the Realm running or stopped as it was.
 
-From 0.1 to 0.2, the database also gets other rules, because 0.2 has no Module. The Host of 0.2 does this
+From 0.1 to 0.2, the database also gets other rules, because 0.2 has native rules. The Host of 0.2 does this
 with its command `convert`, while the Realm is stopped:
 
 - Between steps 2 and 3, it tries the new rules on every Shard and saves nothing. If a Shard does not take
@@ -268,7 +269,8 @@ user who owns it. If a service runs the Realm, stop the service first.
    Solve that, then paste them again. They go on where they stopped.
 
 4. Start the Realm with the old Release, which must be installed. Give the same options as before the
-   update, such as `--lan IP`, or start the service. You can delete the `given-up-…` folders later.
+   update, such as `--lan IP` or `--vpn IP`, or start the service. You can delete the `given-up-…` folders
+   later.
 
 <!-- return-to-the-copy:end -->
 
@@ -288,7 +290,7 @@ A checkout's own CLI refuses a project folder, and a Release's CLI refuses a che
 
 | In a project folder | In a Source Checkout |
 | --- | --- |
-| `start [--lan IP] [--foreground]` | `dev up [--lan IP]` |
+| `start [--lan IP \| --vpn IP] [--foreground]` | `dev up [--lan IP \| --vpn IP]` |
 | `stop [--forget]` | `dev down [--forget]` |
 | `status` | `dev status` |
 | `logs [--all]` | `dev logs` |
@@ -338,13 +340,13 @@ lyracore triage
 lyracore doctor
 lyracore build [--version VERSION] [--out DIR] [--editor DIR] [--tuned]
 lyracore init FOLDER [--http-port PORT]
-lyracore start [--lan IP] [--foreground]
+lyracore start [--lan IP | --vpn IP] [--foreground]
 lyracore stop [--forget]
 lyracore status
 lyracore logs [--all]
 lyracore preflight
 lyracore publish [DATABASE ...] [--skip-preflight] [--server URL]
-lyracore dev up [--lan IP]
+lyracore dev up [--lan IP | --vpn IP]
 lyracore dev watch [--whole]
 lyracore dev status
 lyracore dev logs [--all]
@@ -932,7 +934,7 @@ function welcome(event: PlayerLoginEvent): void {
 events.player.onLogin(welcome);
 ```
 
-In 0.1, `scripts/*.lua` files with the same registration still build. LyraCore 0.2 removes them, so
+`scripts/*.lua` files with the same registration still build. LyraCore 0.3 removes them, so
 write new scripts in TypeScript.
 
 Each file has one Event Binding. Registration selects the function the Invocation calls with its
@@ -945,7 +947,7 @@ sources and the Script Artifact. Removed entries stay in the ledger so a later s
 reuse their IDs. The Runtime Script name is `<package>.<file stem>`, so renaming the handler keeps
 its name and ID.
 
-The builder still accepts legacy `@event` and `@id` Script Directives for migration, until 0.2. It
+The builder still accepts legacy `@event` and `@id` Script Directives for migration, until 0.3. It
 preserves IDs from those directives or an existing Script Artifact with the same Runtime Script name. New
 sources use typed registration and let the toolchain manage IDs. Optional `@priority` and
 `@enabled` directives default to 0 and true. Use `//` comments in TypeScript and `--` in Lua.
@@ -1294,8 +1296,8 @@ Runtime files live in the git-ignored `.lyracore/` — `state.json` for the proc
 ## Native Host startup
 
 `dev up` builds the Native Host that the checkout pins, starts its HTTP endpoint on `127.0.0.1:3000`, and
-opens the logon and world listeners on ports 3724 and 8085. `--lan` changes only the two game listener
-addresses. The Host owns all three listeners.
+opens the logon and world listeners on ports 3724 and 8085. `--lan` and `--vpn` change only the two
+game listener addresses. The Host owns all three listeners.
 
 A checkout of LyraCore 0.1 has no native rules: `module/examples/native_schema.rs` is missing. This CLI
 refuses it before it builds, starts or writes something, and names the way out: the CLI that the checkout
@@ -1453,14 +1455,24 @@ profile floors, and dependency checks pass. A failed import stays unavailable fo
 In an Official Release, use `lyracore start --lan 192.168.1.50`. Both commands bind the logon
 (3724) and world (8085) listeners to the chosen address. The CLI sets that address in
 `game_realm`.
-Other devices on this network can reach the Realm. Keep LyraCore 0.1 off the internet.
+Other devices on this network can reach the Realm. Keep LyraCore off the internet.
 
 **SpacetimeDB stays on loopback.** Its default address is `127.0.0.1:3000`. The LAN address must be
 private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`); a public address or `0.0.0.0` is a usage
-error, not a wildcard bind. A running Host cannot change its addresses — switching modes is refused, with
+error, not a wildcard bind. An address that this machine does not have is refused before anything
+starts. A running Host cannot change its addresses — switching modes is refused, with
 the `dev down` to run first, rather than reported as "already up".
 
 LAN mode supports local development. It uses the Accounts and passwords you provision.
+
+### `--vpn <IP>` — let the machines in your VPN in
+
+Tailscale and some other VPNs give each machine an address in `100.64.0.0/10`. `--vpn` accepts only that
+range and otherwise works as `--lan` does. `--lan` refuses the range, because some internet providers use
+it between the router and the internet. For a VPN with addresses in the three private ranges, use `--lan`.
+One start takes one of the two options.
+
+Everybody in the VPN can reach the Realm. Connect the VPN before you start the Realm.
 
 ### `dev smoke`
 
@@ -1481,7 +1493,7 @@ It performs no fixture restoration or automatic Account provisioning.
 
 `LYRACORE_WIRE_HARNESS_DIR=/path/to/wire-harness` selects a local checkout. The CLI reports the
 override each time. Smoke requires running local processes and uses the recorded client
-address, including LAN mode.
+address, including a `--lan` or `--vpn` address.
 
 ## `character gm` — grant or revoke GM commands
 
@@ -1579,7 +1591,7 @@ Three things that fail independently:
 
 - **process identity** — the recorded PID is still the process this CLI started (its start
   time too, not just "a PID exists");
-- **the endpoint** — the recorded process holds the port where it was bound, which in `--lan` mode is the LAN address, not
+- **the endpoint** — the recorded process holds the port where it was bound, which with `--lan` or `--vpn` is that address, not
   loopback;
 - **the database** — `lyracore` is actually published on the node (`spacetime describe`: schema only,
   no rows, no writes). A stack whose PIDs and ports are both perfect is still broken if

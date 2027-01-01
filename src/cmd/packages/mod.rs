@@ -88,7 +88,7 @@ impl PackageName {
         if !valid {
             return Err(Error::Usage(format!(
                 "'{raw}' is not a usable Package name. A Package folder becomes the Rust module \
-                 `pkg_<name>` in the module wasm, so the name must start with a letter and hold \
+                 `pkg_<name>` in the Module, so the name must start with a letter and hold \
                  only letters, digits, '_' and '-' (the server build panics on anything else)."
             )));
         }

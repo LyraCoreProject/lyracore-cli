@@ -328,6 +328,16 @@ impl DevManager {
         }
     }
 
+    fn require_local_address(&self, inspector: &dyn ProcessInspector) -> Result<()> {
+        match self.bind.option() {
+            Some((option, ip)) if !inspector.has_address(ip) => Err(Error::Process(format!(
+                "{option}: {ip} is not an address of this machine now. Compare it with `ip addr` \
+                 (Linux) or `ifconfig` (macOS). If it is a VPN address, connect the VPN first."
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     /// The offline checks, then the publish. A Release passed the checks when it was built.
     fn publish(&self, runner: &dyn ProcessRunner, http: &dyn HttpClient) -> Result<()> {
         if self.project.release().is_none() {
@@ -1230,6 +1240,9 @@ mod tests {
             unreachable!()
         }
         fn world_ready(&self, _: &str, _: u16) -> bool {
+            unreachable!()
+        }
+        fn has_address(&self, _: std::net::Ipv4Addr) -> bool {
             unreachable!()
         }
     }
