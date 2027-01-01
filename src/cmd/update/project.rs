@@ -436,10 +436,8 @@ impl Update<'_> {
             return self.finish(&journal);
         }
         let this = &self.release.manifest.version;
-        if !matches!(
-            journal.reached().fit(self.release),
-            Fit::Runs | Fit::Updates
-        ) {
+        // A prerelease is in no line, so the line cannot tell that it may finish its own update.
+        if journal.to != *this && journal.reached().fit(self.release) != Fit::Updates {
             return Err(Error::ProjectLayout(format!(
                 "LyraCore {this} cannot finish it, because LyraCore {} can have changed the data. \
                  Nothing was changed. Install LyraCore {} or a later release of its line, then run \
@@ -1297,16 +1295,18 @@ mod tests {
             realm
         }
 
-        /// A Realm of the last 0.1 release, with 0.2.0 installed too.
+        /// A Realm of the last 0.1 release, with 0.2.0 and a test build of it installed too.
         fn of_the_line_before(self) -> Self {
-            install_launcher(
-                &self.tmp.path().join("releases/0.2.0"),
-                &Manifest {
-                    version: "0.2.0".into(),
-                    core_commit: "d".repeat(40),
-                    ..manifest()
-                },
-            );
+            for (version, commit) in [("0.2.0", "d"), ("0.2.0-pr.7", "e")] {
+                install_launcher(
+                    &self.tmp.path().join("releases").join(version),
+                    &Manifest {
+                        version: version.into(),
+                        core_commit: commit.repeat(40),
+                        ..manifest()
+                    },
+                );
+            }
             let port = ProjectRecord::read(&self.folder).unwrap().http_port;
             self.write_record(&ProjectRecord::of(&self.release("0.1.2"), port));
             self
@@ -2735,14 +2735,16 @@ mod tests {
 
     #[test]
     fn an_update_that_died_after_the_conversion_does_not_repeat_it() {
-        let realm = Realm::stopped().of_the_line_before();
-        realm.update_that_dies("0.2.0");
-        realm.update("0.2.0", Publish::Works).unwrap();
-        realm.assert_updated("0.2.0");
-        assert_eq!(
-            realm.moves(),
-            ["start", "check", "convert", "start", "start"]
-        );
+        for version in ["0.2.0", "0.2.0-pr.7"] {
+            let realm = Realm::stopped().of_the_line_before();
+            realm.update_that_dies(version);
+            realm.update(version, Publish::Works).unwrap();
+            realm.assert_updated(version);
+            assert_eq!(
+                realm.moves(),
+                ["start", "check", "convert", "start", "start"]
+            );
+        }
     }
 
     #[test]
