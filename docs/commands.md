@@ -119,11 +119,12 @@ The update first selects a Release:
 - `--version VERSION` selects a Release. `--prerelease` also considers prereleases.
 
 0.2 is not out yet. When it is, `lyracore update` offers it to a 0.1 Realm that is up to date. The Realm
-keeps its database when it moves to 0.2. Read the release notes of 0.2 before you answer. Type `yes` to
-download 0.2, or pass `--yes` in a script. If you already downloaded 0.2, `lyracore update` asks before
-opening it again. `--version 0.2.0` follows the same steps and still updates 0.1 first. `--check` names
-0.2 when it is available and changes nothing. Without a terminal, `lyracore update` only names 0.2 and
-succeeds, so a script that keeps your Realm up to date goes on working.
+keeps its database when it moves to 0.2. Read the release notes of 0.2 and the update guide, whose
+address the command prints, before you answer. Type `yes` to download 0.2, or pass `--yes` in a script.
+If you already downloaded 0.2, `lyracore update` asks before opening it again. `--version 0.2.0` follows
+the same steps and still updates 0.1 first. `--check` names 0.2 when it is available and changes nothing.
+Without a terminal, `lyracore update` only names 0.2 and succeeds, so a script that keeps your Realm up
+to date goes on working.
 
 If the last update of the folder did not finish, the update goes on with the Release that began it,
 and downloads it if it is not installed. `--version` can name a later one of the same line, such as
