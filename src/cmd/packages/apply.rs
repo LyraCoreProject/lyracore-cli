@@ -481,7 +481,7 @@ fn refusal(error: &Error) -> String {
             format!("{APPLY_REDUCER} refused the script plan (exit {code}): {message}")
         }
         Error::Http(message) => {
-            format!("{APPLY_REDUCER} refused the script plan (exit 1): {message}")
+            format!("{APPLY_REDUCER} refused the script plan: {message}")
         }
         other => other.to_string(),
     }
@@ -635,7 +635,8 @@ pub(super) fn run_round(
     let script_digests = script_digests(scripts);
     let mut targets = Vec::with_capacity(shards.len());
     let mut publish_shards = Vec::new();
-    let watch = (options.watching && !options.force_all)
+    let watch = options
+        .watching
         .then(|| crate::token::native_owner(project))
         .transpose()?;
     for database in &shards {
@@ -1822,13 +1823,21 @@ mod tests {
         let project = &checkout.project;
         let data = project.root.join("client-data");
         let snapshot = import::world_snapshot(project).unwrap();
-        let base = || spell_base(project, &data).unwrap();
-        let first = base();
-        std::fs::write(data.join("patch-2.MPQ"), "patch").unwrap();
-        let patched = base();
-        assert_ne!(patched, first);
-        std::fs::write(project.root.join(snapshot.sqlite_path), "changed").unwrap();
-        assert_ne!(base(), patched);
+        let mut last = spell_base(project, &data).unwrap();
+        for input in [
+            data.join("dbc.MPQ"),
+            data.join("patch.MPQ"),
+            data.join("patch-2.MPQ"),
+            project.root.join(&snapshot.sqlite_path),
+            project.root.join(format!("{}-wal", snapshot.sqlite_path)),
+            project.importer_bin(),
+        ] {
+            std::fs::create_dir_all(input.parent().unwrap()).unwrap();
+            std::fs::write(&input, "a changed input").unwrap();
+            let now = spell_base(project, &data).unwrap();
+            assert_ne!(now, last, "{}", input.display());
+            last = now;
+        }
     }
 
     #[test]
@@ -1879,9 +1888,52 @@ mod tests {
         let imports = applies(&stack);
         assert_eq!(imports.len(), 1);
         assert!(imports[0].contains("--db west"));
+        let calls = stack.calls();
+        let import = calls
+            .iter()
+            .position(|call| matches!(call, Call::Stream(spec) if spec.render() == imports[0]))
+            .unwrap();
+        let Call::Stream(spec) = &calls[import] else {
+            unreachable!()
+        };
+        // With this base, the next save needs no import.
+        let data = checkout.project.root.join("client-data");
+        assert_eq!(
+            spec.env_value("LYRACORE_WATCH_SPELL_BASE"),
+            spell_base(&checkout.project, &data).as_deref()
+        );
+        let build = checkout.project.importer_build().unwrap().render();
+        assert!(calls[..import]
+            .iter()
+            .any(|call| matches!(call, Call::Wait(spec) if spec.render() == build)));
         let requests = http.requests();
         assert!(requests[4].url.ends_with("east/call/apply_watched_spells"));
         assert!(requests[4].body.contains("cooldown_ms"));
+    }
+
+    #[test]
+    fn a_watch_round_imports_into_a_module_without_the_watch_reducer() {
+        let checkout = Checkout::new();
+        checkout.with_package("bolt", 133, 1500);
+        let stack = realm();
+        let http = FakeHttp::refusing(
+            "/call/apply_watched_spells",
+            "POST answered HTTP 404: No such procedure",
+        )
+        .answer("/sql", &vec![r#"[{"rows":[]}]"#.to_string(); 2]);
+        run(
+            &checkout.project,
+            &stack.runner(),
+            &stack.inspector(),
+            &http,
+            &ScriptedPrompt::new(&[]),
+            &ApplyOptions {
+                watching: true,
+                ..checkout.options(&["east"])
+            },
+        )
+        .unwrap();
+        assert_eq!(applies(&stack).len(), 1);
     }
 
     #[test]
