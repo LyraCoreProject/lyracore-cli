@@ -69,6 +69,9 @@ fn stop_child(
 }
 
 pub trait ProcessRunner {
+    /// Start a helper that answers on stdout what it reads from stdin.
+    fn spawn_piped(&self, cmd: &CommandSpec) -> Result<std::process::Child>;
+
     /// Run to completion, returning stdout.
     fn run_and_wait(&self, cmd: &CommandSpec) -> Result<String>;
 
@@ -152,6 +155,14 @@ impl RealProcessRunner {
 }
 
 impl ProcessRunner for RealProcessRunner {
+    fn spawn_piped(&self, cmd: &CommandSpec) -> Result<std::process::Child> {
+        Ok(cmd
+            .build()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?)
+    }
+
     fn run_and_wait(&self, cmd: &CommandSpec) -> Result<String> {
         let output = cmd.build().stdin(Stdio::null()).output()?;
         Self::finish(cmd, output)

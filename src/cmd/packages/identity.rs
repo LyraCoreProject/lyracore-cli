@@ -255,7 +255,7 @@ fn hash_tree(root: &Path, exclude: Option<&str>) -> Result<String> {
 }
 
 /// SHA-256 of one file's raw bytes.
-fn hash_file(path: &Path) -> Result<String> {
+pub(super) fn hash_file(path: &Path) -> Result<String> {
     let bytes = std::fs::read(path).map_err(|e| {
         Error::Process(format!(
             "cannot read {} for its Build Identity: {e}",
@@ -358,6 +358,16 @@ pub fn compute(
 /// without one, so a missing one here means that invariant broke rather than describing a real
 /// checkout state.
 pub fn write(project: &ProjectLayout, artifact: &super::artifact::Artifact) -> Result<()> {
+    let (path, text) = render(project, artifact)?;
+    std::fs::write(path, text)?;
+    Ok(())
+}
+
+/// The path and text of the sidecar that [`write`] writes.
+pub(super) fn render(
+    project: &ProjectLayout,
+    artifact: &super::artifact::Artifact,
+) -> Result<(PathBuf, String)> {
     let dir = package_dir(project, &artifact.path)?;
     let (identity, snapshot_available) = compute(project, &dir, &artifact.artifact_hash)?;
     if !snapshot_available {
@@ -378,8 +388,7 @@ pub fn write(project: &ProjectLayout, artifact: &super::artifact::Artifact) -> R
             ))
         })?
         .join(IDENTITY_FILE);
-    std::fs::write(sidecar, identity.render())?;
-    Ok(())
+    Ok((sidecar, identity.render()))
 }
 
 /// Write a Build Identity sidecar next to every one of `artifacts`.
@@ -467,7 +476,7 @@ impl ScriptIdentity {
 /// Shallow on purpose: `datascripts/runtime-scripts/` holds an installed `node_modules/` beside its
 /// checked-in files, and the pin for what is in there is `bun.lock`, which is a recorded input of
 /// its own. A new toolchain file dropped in that directory is picked up without editing this.
-fn hash_dir_files(root: &Path) -> Result<String> {
+pub(super) fn hash_dir_files(root: &Path) -> Result<String> {
     let mut names: Vec<PathBuf> = Vec::new();
     if root.is_dir() {
         for entry in std::fs::read_dir(root)? {
@@ -533,6 +542,18 @@ fn hash_script_sources(files: &[PathBuf]) -> Result<String> {
 /// Write one Script Artifact Build Identity sidecar next to each of `artifacts`. Called only after
 /// the artifacts have validated, for the same reason the Delta side is.
 pub fn write_script_identities(project: &ProjectLayout, artifacts: &[PathBuf]) -> Result<()> {
+    for (path, text) in render_scripts(project, artifacts)? {
+        write_atomically(&path, text.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// The paths and texts of the sidecars that [`write_script_identities`] writes.
+pub(super) fn render_scripts(
+    project: &ProjectLayout,
+    artifacts: &[PathBuf],
+) -> Result<Vec<(PathBuf, String)>> {
+    let mut sidecars = Vec::new();
     for path in artifacts {
         let dir = package_dir(project, path)?;
         let name = dir.file_name().unwrap_or_default().to_string_lossy();
@@ -548,14 +569,14 @@ pub fn write_script_identities(project: &ProjectLayout, artifacts: &[PathBuf]) -
                 ))
             })?
             .join(SCRIPT_IDENTITY_FILE);
-        write_atomically(&sidecar, compute_script(project, path)?.render().as_bytes())?;
+        sidecars.push((sidecar, compute_script(project, path)?.render()));
     }
-    Ok(())
+    Ok(sidecars)
 }
 
 /// Replace a Build Identity only after its complete replacement is durable in a sibling temporary
 /// file. A failed write or rename leaves the prior sidecar untouched.
-fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().ok_or_else(|| {
         Error::State(format!(
             "Build Identity {} has no parent directory",

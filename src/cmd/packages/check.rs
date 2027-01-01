@@ -37,93 +37,101 @@ use crate::{Error, Result};
 
 /// Prepare installed sources before applying them. Source-free Deltas must already have a
 /// current Build Identity; rebuilding another Package must not certify stale imported artifacts.
-pub(crate) fn prepare(
+pub(super) fn prepare(
     project: &ProjectLayout,
     runner: &dyn ProcessRunner,
     prompt: &dyn crate::cmd::import::Prompt,
     client_data: Option<&str>,
-) -> Result<()> {
+    watch: Option<&mut build::Watch>,
+) -> Result<artifact::Enabled> {
     use crate::cmd::import;
     use crate::proc::CommandSpec;
 
     super::inventory(project)?;
     script::refuse_stale_transition(project)?;
     let enabled = artifact::read_enabled(&project.packages_dir())?;
-    let datascripts = build::packages_with_datascripts(project)?;
-    let scripts = script::packages_with_scripts(project)?;
-    let missing = || {
-        datascripts
-            .iter()
-            .any(|name| !enabled.deltas.iter().any(|a| &a.package == name))
-            || scripts
-                .iter()
-                .any(|name| !enabled.scripts.iter().any(|a| &a.package == name))
-    };
-    let mut rebuild = missing() || !script::stale(project, &enabled.script_paths())?.is_empty();
-    if !enabled.deltas.is_empty() && project.release().is_none() {
+    let sources = build::packages_with_datascripts(project)?;
+    let mut datascripts = sources.clone();
+    let mut scripts = script::packages_with_scripts(project)?;
+    if (!enabled.deltas.is_empty() || !datascripts.is_empty()) && project.release().is_none() {
         build::generate_typings(project, runner)?;
     }
-    if !enabled.deltas.is_empty() {
-        for delta in &enabled.deltas {
-            let (problems, _) = check_one(project, delta)?;
-            if problems.is_empty() {
-                continue;
-            }
-            if !datascripts.contains(&delta.package) {
+    for delta in &enabled.deltas {
+        let (problems, _) = check_one(project, delta)?;
+        if problems.is_empty() {
+            datascripts.retain(|name| *name != delta.package);
+        } else if !datascripts.contains(&delta.package) {
+            return Err(Error::Process(format!(
+                "cannot rebuild Package '{}': no Datascript source is installed.\n{}\n\
+                 Install current source or a current artifact before applying.",
+                delta.package,
+                problems.join("\n")
+            )));
+        }
+    }
+    // A Datascript can import a file of another Package, and its Build Identity does not name it.
+    if !datascripts.is_empty() {
+        datascripts = sources;
+    }
+    let mut retire = false;
+    for artifact in &enabled.scripts {
+        if script::stale(project, std::slice::from_ref(&artifact.path))?.is_empty() {
+            scripts.retain(|name| *name != artifact.package);
+        } else if !scripts.contains(&artifact.package) {
+            retire = true;
+        }
+    }
+    if datascripts.is_empty()
+        && scripts.is_empty()
+        && !retire
+        && !watch.as_ref().is_some_and(|w| w.cold)
+    {
+        return build::validate_generated_artifacts(project, runner, None);
+    }
+    if !datascripts.is_empty() && !project.base_snapshot_file().is_file() {
+        let data = import::resolve_client_data(project, prompt, client_data)?;
+        let snapshot = import::world_snapshot(project)?;
+        import::prepare_importer(project, runner)?;
+        runner.run_streaming(
+            &CommandSpec::new(project.importer_bin().display().to_string())
+                .arg("--dump")
+                .arg(snapshot.sqlite_path)
+                .arg("--dbc")
+                .arg(data.display().to_string())
+                .arg("--spell-snapshot")
+                .arg(project.base_snapshot_file().display().to_string())
+                .cwd(project.root.clone()),
+        )?;
+    }
+    println!("preparing installed Package sources");
+    let built = build::compile(project, runner, &datascripts, &scripts, watch, false)?;
+    for (names, emitted) in [
+        (
+            &datascripts,
+            built.deltas.iter().map(|a| &a.package).collect::<Vec<_>>(),
+        ),
+        (
+            &scripts,
+            built.scripts.iter().map(|a| &a.package).collect::<Vec<_>>(),
+        ),
+    ] {
+        for name in names {
+            if !emitted.contains(&name) {
                 return Err(Error::Process(format!(
-                    "cannot rebuild Package '{}': no Datascript source is installed.\n{}\n\
-                     Install current source or a current artifact before applying.",
-                    delta.package,
-                    problems.join("\n")
+                    "Package '{name}' built without emitting its artifact. Nothing was applied."
                 )));
             }
-            rebuild = true;
         }
     }
-    if rebuild {
-        if !datascripts.is_empty() && !project.base_snapshot_file().is_file() {
-            let data = import::resolve_client_data(project, prompt, client_data)?;
-            let snapshot = import::world_snapshot(project)?;
-            import::prepare_importer(project, runner)?;
-            runner.run_streaming(
-                &CommandSpec::new(project.importer_bin().display().to_string())
-                    .arg("--dump")
-                    .arg(snapshot.sqlite_path)
-                    .arg("--dbc")
-                    .arg(data.display().to_string())
-                    .arg("--spell-snapshot")
-                    .arg(project.base_snapshot_file().display().to_string())
-                    .cwd(project.root.clone()),
-            )?;
-        }
-        println!("preparing installed Package sources");
-        build::run(project, runner)?;
-        // A newly extracted Base Snapshot can reveal drift in a source-free Delta. Its identity
-        // was preserved by the build, so compare it again before any Realm write.
-        run(project, runner)?;
-        let built = artifact::read_enabled(&project.packages_dir())?;
-        for (names, emitted) in [
-            (
-                &datascripts,
-                built.deltas.iter().map(|a| &a.package).collect::<Vec<_>>(),
-            ),
-            (
-                &scripts,
-                built.scripts.iter().map(|a| &a.package).collect::<Vec<_>>(),
-            ),
-        ] {
-            for name in names {
-                if !emitted.contains(&name) {
-                    return Err(Error::Process(format!(
-                        "Package '{name}' built without emitting its artifact. Nothing was applied."
-                    )));
-                }
-            }
-        }
-    } else {
-        build::validate_generated_artifacts(project, runner, None)?;
+    // A newly extracted Base Snapshot can reveal drift in a source-free Delta.
+    let mut problems = script::stale(project, &built.script_paths())?;
+    for delta in &built.deltas {
+        problems.extend(check_one(project, delta)?.0);
     }
-    Ok(())
+    if !problems.is_empty() {
+        return Err(Error::Process(problems.join("\n")));
+    }
+    Ok(built)
 }
 
 /// One artifact's problems, and whether its Base Snapshot comparison had to be skipped.
@@ -351,7 +359,111 @@ mod tests {
         path
     }
 
+    #[test]
+    fn a_datascript_edit_does_not_compile_current_runtime_scripts() {
+        let tmp = TempDir::new().unwrap();
+        let project = checked_out(&tmp);
+        with_built_script_artifact(&project);
+        std::fs::write(
+            project.datascripts_src_dir().join("fire_nova/spells.ts"),
+            "// edited",
+        )
+        .unwrap();
+        let stack = FakeStack::new().fail_on("build-scripts.ts", "compiler offline");
+        let enabled = prepare(
+            &project,
+            &stack.runner(),
+            &crate::cmd::import::TtyPrompt::packages_watch(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(enabled.deltas.len(), 1);
+        assert_eq!(enabled.scripts.len(), 1);
+        run(&project, &stack.runner()).unwrap();
+    }
+
     // ---- the clean pass ----
+
+    #[test]
+    fn a_datascript_edit_runs_the_datascripts_of_every_package() {
+        let tmp = TempDir::new().unwrap();
+        let project = checked_out(&tmp);
+        let importer = project.packages_dir().join("importer");
+        std::fs::create_dir_all(importer.join("datascripts")).unwrap();
+        std::fs::write(
+            importer.join("datascripts/main.ts"),
+            "import '../../fire_nova/datascripts/values.ts';",
+        )
+        .unwrap();
+        std::fs::create_dir_all(importer.join("data/.generated")).unwrap();
+        std::fs::write(
+            importer.join("data/.generated/spell.json"),
+            artifact_json("importer"),
+        )
+        .unwrap();
+        let artifacts = artifact::read_enabled(&project.packages_dir())
+            .unwrap()
+            .deltas;
+        identity::write_all(&project, &artifacts).unwrap();
+        let stack = FakeStack::new();
+        let round = || {
+            prepare(
+                &project,
+                &stack.runner(),
+                &crate::cmd::import::TtyPrompt::packages_watch(),
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let runs = || {
+            stack
+                .rendered()
+                .iter()
+                .filter(|call| call.contains("importer/datascripts/main.ts"))
+                .count()
+        };
+        round();
+        assert_eq!(runs(), 0);
+        std::fs::write(
+            project.datascripts_src_dir().join("fire_nova/spells.ts"),
+            "// edited",
+        )
+        .unwrap();
+        round();
+        assert_eq!(runs(), 1);
+    }
+
+    #[test]
+    fn a_save_during_a_watched_build_is_not_certified() {
+        let tmp = TempDir::new().unwrap();
+        let project = checked_out(&tmp);
+        let script = with_built_script_artifact(&project);
+        let spell_source = project.datascripts_src_dir().join("fire_nova/spells.ts");
+        let script_source = project.package_scripts_dir("fire_nova").join("greet.ts");
+        for source in [&spell_source, &script_source] {
+            std::fs::write(source, "// first save").unwrap();
+            let stack =
+                FakeStack::new().saving_during("delta-check", source, "// second, later save");
+            let mut watch = build::Watch::new(&project).unwrap();
+            let error = prepare(
+                &project,
+                &stack.runner(),
+                &crate::cmd::import::TtyPrompt::packages_watch(),
+                None,
+                Some(&mut watch),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("changed during"), "{error}");
+        }
+        let enabled = artifact::read_enabled(&project.packages_dir()).unwrap();
+        assert!(!check_one(&project, &enabled.deltas[0])
+            .unwrap()
+            .0
+            .is_empty());
+        assert!(!script::stale(&project, &[script]).unwrap().is_empty());
+    }
 
     #[test]
     fn a_current_checkout_passes_and_regenerates_typings_first() {

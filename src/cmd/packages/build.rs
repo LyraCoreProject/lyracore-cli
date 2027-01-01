@@ -190,7 +190,6 @@ fn datascripts_of(project: &ProjectLayout, package: &str) -> Result<Vec<PathBuf>
 }
 
 /// Extend Core's compiler options and includes with the enabled Package-local entry scripts.
-/// The temporary file stays in `datascripts/` so TypeScript finds its installed type packages.
 fn typecheck_config(
     project: &ProjectLayout,
     packages: &[String],
@@ -210,11 +209,20 @@ fn typecheck_config(
     let mut config = tempfile::Builder::new()
         .prefix(".packages-tsconfig-")
         .suffix(".json")
-        .tempfile_in(project.datascripts_dir())?;
-    let value = serde_json::json!({
+        .tempfile_in(if project.release().is_some() {
+            project.state_dir.clone()
+        } else {
+            project.datascripts_dir()
+        })?;
+    let mut value = serde_json::json!({
         "extends": project.datascripts_dir().join("tsconfig.json"),
         "files": files,
     });
+    if project.release().is_some() {
+        value["compilerOptions"] = serde_json::json!({
+            "typeRoots": [project.datascripts_dir().join("node_modules/@types")],
+        });
+    }
     config.write_all(value.to_string().as_bytes())?;
     Ok(Some(config))
 }
@@ -384,13 +392,37 @@ pub(crate) fn validate_script_artifacts(
     })
 }
 
+pub(super) struct Watch {
+    cache: PathBuf,
+    compiler: script::Compiler,
+    pub(super) cold: bool,
+}
+
+impl Watch {
+    pub(super) fn new(project: &ProjectLayout) -> Result<Self> {
+        // Ctrl+C ends the command without a cleanup, so each start removes what the last one left.
+        let cache = project.state_dir.join("package-watch");
+        if cache.exists() {
+            std::fs::remove_dir_all(&cache)?;
+        }
+        crate::project::create_private_dir(&cache)?;
+        Ok(Self {
+            cache,
+            compiler: script::Compiler::default(),
+            cold: project.release().is_some(),
+        })
+    }
+}
+
 fn prepare_toolchain(
     project: &ProjectLayout,
     runner: &dyn ProcessRunner,
-    datascript_packages: &[String],
+    typecheck: bool,
+    watch: Option<&Watch>,
+    generate: bool,
 ) -> Result<()> {
     let datascripts = project.datascripts_dir();
-    let required = if datascript_packages.is_empty() {
+    let required = if !typecheck {
         &["package.json", "bun.lock"][..]
     } else {
         &["package.json", "bun.lock", "tsconfig.json"][..]
@@ -414,7 +446,7 @@ fn prepare_toolchain(
 
     // A Release carries its toolchain installed, with the typings of its own Module.
     if project.release().is_none() {
-        if !datascript_packages.is_empty() {
+        if generate && typecheck {
             println!(
                 "regenerating Module schema typings -> {}",
                 project.datascript_types_dir().display()
@@ -439,15 +471,23 @@ fn prepare_toolchain(
                 ))
             })?;
     }
-    stage_datascripts(project, datascript_packages)?;
-
-    if !datascript_packages.is_empty() {
-        let config = typecheck_config(project, datascript_packages)?;
+    if typecheck {
+        let all = packages_with_datascripts(project)?;
+        stage_datascripts(project, &all)?;
+        let config = typecheck_config(project, &all)?;
         let mut typecheck = typecheck_command(project);
         if let Some(config) = &config {
             typecheck = typecheck
                 .arg("--project")
                 .arg(config.path().to_string_lossy().to_string());
+        }
+        if let Some(watch) = watch {
+            typecheck = typecheck.arg("--incremental").arg("--tsBuildInfoFile").arg(
+                watch
+                    .cache
+                    .join("datascripts.tsbuildinfo")
+                    .to_string_lossy(),
+            );
         }
         println!("typechecking the Datascripts against the regenerated typings");
         runner.run_streaming(&typecheck).map_err(|e| {
@@ -469,8 +509,39 @@ pub fn run(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<()> {
     script::refuse_stale_transition(project)?;
     let datascript_packages = packages_with_datascripts(project)?;
     let script_packages = script::packages_with_scripts(project)?;
-    if !datascript_packages.is_empty() || !script_packages.is_empty() {
-        prepare_toolchain(project, runner, &datascript_packages)?;
+    compile(
+        project,
+        runner,
+        &datascript_packages,
+        &script_packages,
+        None,
+        true,
+    )
+    .map(|_| ())
+}
+
+pub(super) fn compile(
+    project: &ProjectLayout,
+    runner: &dyn ProcessRunner,
+    datascript_packages: &[String],
+    script_packages: &[String],
+    mut watch: Option<&mut Watch>,
+    generate: bool,
+) -> Result<artifact::Enabled> {
+    let cold = watch.as_ref().is_some_and(|w| w.cold);
+    let typecheck = !datascript_packages.is_empty()
+        || (cold && !packages_with_datascripts(project)?.is_empty());
+    let warm_scripts =
+        cold && script_packages.is_empty() && !script::packages_with_scripts(project)?.is_empty();
+    let before = watch.as_ref().map(|_| super::watch::scan(project));
+    if typecheck || !script_packages.is_empty() || warm_scripts {
+        prepare_toolchain(project, runner, typecheck, watch.as_deref(), generate)?;
+    }
+    if let Some(watch) = watch.as_deref_mut() {
+        if warm_scripts {
+            script::run_builds(project, runner, &[], Some(&mut watch.compiler))?;
+        }
+        watch.cold = false;
     }
     for path in script::remove_artifacts_without_sources(project)? {
         println!(
@@ -479,15 +550,16 @@ pub fn run(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<()> {
         );
     }
     if datascript_packages.is_empty() && script_packages.is_empty() {
-        if project.packages_dir().is_dir() {
-            validate_generated_artifacts(project, runner, None)?;
-        }
         println!("no enabled Package sources to build.");
-        return Ok(());
+        return if project.packages_dir().is_dir() {
+            validate_generated_artifacts(project, runner, None)
+        } else {
+            Ok(artifact::Enabled::default())
+        };
     }
 
     if !datascript_packages.is_empty() {
-        verify_base_snapshot(project, &datascript_packages)?;
+        verify_base_snapshot(project, datascript_packages)?;
 
         println!();
         println!(
@@ -495,10 +567,10 @@ pub fn run(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<()> {
             datascript_packages.len(),
             datascript_packages.join(", ")
         );
-        run_datascripts(project, runner, &datascript_packages)?;
+        run_datascripts(project, runner, datascript_packages)?;
     }
 
-    let transition = script::BuildArtifactTransition::capture(project, &script_packages)?;
+    let transition = script::BuildArtifactTransition::capture(project, script_packages)?;
     if !script_packages.is_empty() {
         println!();
         println!(
@@ -506,7 +578,12 @@ pub fn run(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<()> {
             script_packages.len(),
             script_packages.join(", ")
         );
-        if let Err(error) = script::run_builds(project, runner, &script_packages) {
+        if let Err(error) = script::run_builds(
+            project,
+            runner,
+            script_packages,
+            watch.map(|w| &mut w.compiler),
+        ) {
             transition.rollback()?;
             return Err(error);
         }
@@ -519,20 +596,44 @@ pub fn run(project: &ProjectLayout, runner: &dyn ProcessRunner) -> Result<()> {
             return Err(error);
         }
     };
+    let compiled = enabled
+        .scripts
+        .iter()
+        .filter(|script| script_packages.contains(&script.package))
+        .map(|script| script.path.clone())
+        .collect::<Vec<_>>();
     let identities = enabled
         .deltas
         .iter()
         .filter(|delta| datascript_packages.contains(&delta.package))
-        .try_for_each(|delta| identity::write(project, delta));
-    if let Err(error) = identities {
+        .map(|delta| identity::render(project, delta))
+        .collect::<Result<Vec<_>>>()
+        .and_then(|deltas| Ok((deltas, identity::render_scripts(project, &compiled)?)));
+    let (deltas, scripts) = match identities {
+        Ok(identities) => identities,
+        Err(error) => {
+            transition.rollback()?;
+            return Err(error);
+        }
+    };
+    // This scan comes after the identities, so they cannot name a save that the build did not see.
+    if before.is_some_and(|inputs| inputs != super::watch::scan(project)) {
         transition.rollback()?;
-        return Err(error);
+        return Err(Error::Process(
+            "Package sources changed during the build. Building again.".into(),
+        ));
     }
-    transition.certify(project, &enabled.script_paths())?;
+    for (path, text) in deltas {
+        if let Err(error) = std::fs::write(path, text) {
+            transition.rollback()?;
+            return Err(error.into());
+        }
+    }
+    transition.certify(&scripts)?;
 
     println!();
     println!("Package artifacts emitted and validated.");
-    Ok(())
+    Ok(enabled)
 }
 
 #[cfg(test)]
@@ -584,7 +685,7 @@ mod tests {
         .unwrap();
         let stack = FakeStack::new();
 
-        prepare_toolchain(&project, &stack.runner(), &["welcome".to_string()]).unwrap();
+        prepare_toolchain(&project, &stack.runner(), true, None, true).unwrap();
 
         let rendered = stack.rendered();
         assert!(

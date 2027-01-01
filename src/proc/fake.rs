@@ -44,6 +44,7 @@ struct Inner {
     startup_exit: Option<std::process::ExitStatus>,
     failures: HashMap<String, String>,
     failure_cures: Vec<(String, String)>,
+    saves: Vec<(String, PathBuf, String)>,
     /// Canned stdout, keyed by a substring of the rendered command. Overrides the defaults below.
     stdouts: HashMap<String, String>,
     stderrs: HashMap<String, String>,
@@ -194,6 +195,16 @@ impl FakeStack {
             .failure_cures
             .push((cure.to_string(), needle.to_string()));
         self.fail_on(needle, message)
+    }
+
+    /// Writes `text` to `path` while a streamed command containing `needle` runs.
+    pub fn saving_during(self, needle: &str, path: &Path, text: &str) -> Self {
+        self.0
+            .lock()
+            .unwrap()
+            .saves
+            .push((needle.into(), path.into(), text.into()));
+        self
     }
 
     pub fn exiting_during_start(self, code: u8) -> Self {
@@ -487,6 +498,20 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 impl ProcessRunner for FakeProcessRunner {
+    /// A Runtime Script compiler that refuses `bad` and stops on `crash`.
+    fn spawn_piped(&self, cmd: &CommandSpec) -> Result<std::process::Child> {
+        self.record(Call::Stream(cmd.clone()), &cmd.render())?;
+        Ok(std::process::Command::new("sh")
+            .arg("-c")
+            .arg(
+                "while read -r name; do case $name in *bad*) echo refused;; *crash*) exit;; \
+                 *) echo built;; esac; done",
+            )
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()?)
+    }
+
     fn run_and_wait(&self, cmd: &CommandSpec) -> Result<String> {
         let render = cmd.render();
         self.record(Call::Wait(cmd.clone()), &render)?;
@@ -537,6 +562,16 @@ impl ProcessRunner for FakeProcessRunner {
     fn run_streaming(&self, cmd: &CommandSpec) -> Result<()> {
         let render = cmd.render();
         self.record(Call::Stream(cmd.clone()), &render)?;
+        for (_, path, text) in self
+            .0
+            .lock()
+            .unwrap()
+            .saves
+            .iter()
+            .filter(|(needle, ..)| render.contains(needle))
+        {
+            std::fs::write(path, text)?;
+        }
         if render.contains("--example native_schema") {
             let schema = r#"{"V10":{"sections":[]}}"#;
             std::fs::write(cmd.args().last().unwrap(), schema)?;

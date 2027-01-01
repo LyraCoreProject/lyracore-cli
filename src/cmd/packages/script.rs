@@ -14,20 +14,12 @@
 //! undeclared member, an in-Package id/name clash — and leaves the event catalogue, identifier
 //! bands, and name rules to the Module, which refuses an over-permissive plan on the first Shard.
 //!
-//! The build half is the Datascript step's sibling and deliberately shaped like it: one `bun run`
-//! subprocess per Package, streamed so the toolchain's own diagnostics reach the author, fail-fast,
-//! and the artifact validated afterwards by the same `lyracore-delta-check` that traces Package
-//! Deltas. Two things differ, both because a Runtime Script is Package-authored rather than
-//! schema-derived:
-//!
-//!  * The sources live INSIDE the Package (`packages/<name>/scripts/`), not under `datascripts/src/`.
-//!    A Datascript sits outside a Package folder because only artifacts belong in one; a Runtime
-//!    Script is a Package's own content, and the Official Package Collection ships both halves.
-//!  * The builder is handed the hook Event Binding catalogue, read from `lyracore-delta-check
-//!    --print-events`, so an unknown Event Binding fails with its source filename. The Module owns
-//!    the catalogue; the toolchain derives author declarations from it.
+//! A watch keeps the compiler open between builds. Each Package still receives the Module's
+//! Event Binding catalogue and passes through the same checker as the Package Deltas.
 
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::process::Child;
 
 use super::artifact::write_string;
 use crate::cmd::packages::identity;
@@ -482,12 +474,105 @@ pub fn build_command(project: &ProjectLayout, package: &str, events: &str) -> Co
         .cwd(project.root.clone())
 }
 
+#[derive(Default)]
+pub(super) struct Compiler {
+    worker: Option<Worker>,
+}
+
+struct Worker {
+    inputs: [String; 4],
+    child: Child,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Worker {
+    fn request(&mut self, package: &str) -> std::io::Result<bool> {
+        let input = self.child.stdin.as_mut().expect("piped compiler stdin");
+        writeln!(input, "{}", serde_json::Value::from(package))?;
+        let output = self.child.stdout.as_mut().expect("piped compiler stdout");
+        let mut answer = String::new();
+        BufReader::new(output).read_line(&mut answer)?;
+        match answer.trim() {
+            "built" => Ok(true),
+            "refused" => Ok(false),
+            _ => Err(std::io::Error::other("Runtime Script compiler stopped")),
+        }
+    }
+}
+
+impl Compiler {
+    fn start(
+        &mut self,
+        project: &ProjectLayout,
+        runner: &dyn ProcessRunner,
+        events: &str,
+    ) -> Result<&mut Worker> {
+        let inputs = [
+            events.to_owned(),
+            identity::hash_dir_files(&project.runtime_scripts_dir())?,
+            identity::hash_file(&project.datascripts_dir().join("bun.lock"))?,
+            identity::hash_file(&project.datascripts_dir().join("package.json"))?,
+        ];
+        if self
+            .worker
+            .as_ref()
+            .is_none_or(|worker| worker.inputs != inputs)
+        {
+            let command = CommandSpec::new("bun")
+                .arg("run")
+                .arg(
+                    project
+                        .runtime_scripts_dir()
+                        .join("watch.ts")
+                        .to_string_lossy(),
+                )
+                .env(
+                    "LYRACORE_PACKAGES_ROOT",
+                    project.packages_dir().to_string_lossy(),
+                )
+                .env(HOOK_EVENTS_ENV, events)
+                .cwd(project.root.clone());
+            self.worker = Some(Worker {
+                inputs,
+                child: runner.spawn_piped(&command)?,
+            });
+        }
+        Ok(self.worker.as_mut().expect("compiler just started"))
+    }
+
+    fn build(
+        &mut self,
+        project: &ProjectLayout,
+        runner: &dyn ProcessRunner,
+        events: &str,
+        package: &str,
+    ) -> Result<()> {
+        for _ in 0..2 {
+            match self.start(project, runner, events)?.request(package) {
+                Ok(true) => return Ok(()),
+                Ok(false) => return Err(Error::Process("Runtime Script refused".into())),
+                Err(_) => self.worker = None,
+            }
+        }
+        Err(Error::Process(
+            "Runtime Script compiler stopped twice".into(),
+        ))
+    }
+}
+
 /// Read the Event Binding catalogue once, then compile each Package's scripts in folder-name order.
 /// The first Package to fail stops the build; later Packages never run.
-pub fn run_builds(
+pub(super) fn run_builds(
     project: &ProjectLayout,
     runner: &dyn ProcessRunner,
     packages: &[String],
+    mut compiler: Option<&mut Compiler>,
 ) -> Result<()> {
     let events = runner
         .run_and_wait(&hook_events_command(project))
@@ -499,21 +584,32 @@ pub fn run_builds(
             ))
         })?;
 
+    if !project.runtime_scripts_dir().join("watch.ts").is_file() {
+        compiler = None;
+    }
+    if packages.is_empty() {
+        if let Some(compiler) = compiler {
+            compiler.start(project, runner, &events)?;
+        }
+        return Ok(());
+    }
     for package in packages {
         println!(
             "compiling Runtime Scripts in {} ({package})",
             project.package_scripts_dir(package).display()
         );
-        runner
-            .run_streaming(&build_command(project, package, &events))
-            .map_err(|e| {
-                Error::Process(format!(
-                    "the Runtime Scripts of `{package}` did not compile into a Script Artifact. \
+        match compiler.as_deref_mut() {
+            Some(compiler) => compiler.build(project, runner, &events, package),
+            None => runner.run_streaming(&build_command(project, package, &events)),
+        }
+        .map_err(|e| {
+            Error::Process(format!(
+                "the Runtime Scripts of `{package}` did not compile into a Script Artifact. \
                      The toolchain's own diagnostic is above, naming the file and the directive or \
                      line to fix. A refused build writes nothing, so the Package's artifact is \
                      exactly what it was before this run.\n  ({e})"
-                ))
-            })?;
+            ))
+        })?;
     }
     Ok(())
 }
@@ -644,8 +740,11 @@ impl BuildArtifactTransition {
     /// Persist source-built identities, then retire the old inventory. Any failure before retirement
     /// completes restores the old names by rename. Once retirement completes, the candidate is
     /// logically committed and backup cleanup never changes the Package inventory.
-    pub fn certify(&self, project: &ProjectLayout, artifacts: &[PathBuf]) -> Result<()> {
-        if let Err(error) = identity::write_script_identities(project, artifacts) {
+    pub fn certify(&self, identities: &[(PathBuf, String)]) -> Result<()> {
+        let written = identities
+            .iter()
+            .try_for_each(|(path, text)| identity::write_atomically(path, text.as_bytes()));
+        if let Err(error) = written {
             self.rollback()?;
             return Err(error);
         }
@@ -1313,7 +1412,7 @@ mod tests {
         with_scripts(&project, "fire_nova", "ember_echo.ts");
         let stack = FakeStack::new().with_stdout("--print-events", "on_login\non_death\n");
 
-        run_builds(&project, &stack.runner(), &["fire_nova".to_string()]).unwrap();
+        run_builds(&project, &stack.runner(), &["fire_nova".to_string()], None).unwrap();
 
         let spec = stack
             .calls()
@@ -1342,7 +1441,8 @@ mod tests {
         let project = checkout(&tmp);
         let stack = FakeStack::new().fail_on("--print-events", "the delta crate does not compile");
 
-        let error = run_builds(&project, &stack.runner(), &["fire_nova".to_string()]).unwrap_err();
+        let error =
+            run_builds(&project, &stack.runner(), &["fire_nova".to_string()], None).unwrap_err();
 
         assert!(error.to_string().contains("Event Binding"), "{error}");
         for call in stack.rendered() {
@@ -1362,6 +1462,7 @@ mod tests {
             &project,
             &stack.runner(),
             &["alpha".to_string(), "zeta".to_string()],
+            None,
         )
         .unwrap_err();
 
@@ -1603,7 +1704,7 @@ mod tests {
         // it allocates no content blocks.
         std::fs::create_dir(generated.join(identity::SCRIPT_IDENTITY_FILE)).unwrap();
         let error = transition
-            .certify(&project, std::slice::from_ref(&target))
+            .certify(&identity::render_scripts(&project, std::slice::from_ref(&target)).unwrap())
             .expect_err("the sidecar cannot replace a directory");
 
         assert!(error.to_string().contains("script.identity"), "{error}");
@@ -1612,6 +1713,38 @@ mod tests {
             !target.exists(),
             "the uncertified canonical artifact must be removed"
         );
+    }
+
+    #[test]
+    fn the_open_compiler_reports_refusals_and_starts_again_when_it_must() {
+        let tmp = TempDir::new().unwrap();
+        let project = checkout(&tmp);
+        std::fs::create_dir_all(project.runtime_scripts_dir()).unwrap();
+        let helper = project.runtime_scripts_dir().join("watch.ts");
+        std::fs::write(&helper, "// the helper").unwrap();
+        let stack = FakeStack::new();
+        let mut compiler = Compiler::default();
+        let mut build = |package: &str| {
+            let result = run_builds(
+                &project,
+                &stack.runner(),
+                &[package.to_string()],
+                Some(&mut compiler),
+            );
+            let starts = stack
+                .rendered()
+                .iter()
+                .filter(|call| call.contains("watch.ts"))
+                .count();
+            (result.is_ok(), starts)
+        };
+        assert_eq!(build("good"), (true, 1));
+        assert_eq!(build("bad"), (false, 1));
+        assert_eq!(build("good"), (true, 1));
+        assert_eq!(build("crash"), (false, 2));
+        assert_eq!(build("good"), (true, 3));
+        std::fs::write(&helper, "// a changed helper").unwrap();
+        assert_eq!(build("good"), (true, 4));
     }
 
     #[test]
@@ -1637,11 +1770,13 @@ mod tests {
         replace_file(&alpha, "{\"kind\":\"script\",\"candidate\":true}\n");
         replace_file(&beta, "{\"kind\":\"script\",\"candidate\":true}\n");
 
-        let invalid_later_artifact = project.root.join("not-a-package/script.json");
+        let mut identities =
+            identity::render_scripts(&project, std::slice::from_ref(&alpha)).unwrap();
+        identities.push((project.packages_dir(), String::new()));
         let error = transition
-            .certify(&project, &[alpha.clone(), invalid_later_artifact])
-            .expect_err("the second identity cannot be computed");
-        assert!(error.to_string().contains("not inside"), "{error}");
+            .certify(&identities)
+            .expect_err("the second identity cannot replace a directory");
+        assert!(error.to_string().contains("cannot replace"), "{error}");
 
         assert_eq!(std::fs::read(&alpha).unwrap(), old_artifact);
         assert_eq!(std::fs::read(&alpha_sidecar).unwrap(), old_sidecar);
