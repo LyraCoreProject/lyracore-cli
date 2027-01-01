@@ -5,7 +5,7 @@ use super::backup;
 use super::project::{copy_step_before_download, require_owner, unfinished, Lock, Machine};
 use super::{is_release_version, published_releases, PublishedRelease};
 use crate::cmd::import::Prompt;
-use crate::cmd::init::{refusal, Fit, ProjectRecord, RELEASES_URL};
+use crate::cmd::init::{refusal, Fit, ProjectRecord, RELEASES_URL, REPOSITORY_URL};
 use crate::cmd::packages::confirm;
 use crate::proc::{CommandSpec, ProcessRunner};
 use crate::project::ProjectLayout;
@@ -131,7 +131,8 @@ pub fn next(
     if next_line {
         println!(
             "LyraCore {target} is out. The Realm keeps its database when it moves there. \
-             Read the release notes of LyraCore {target} before you update."
+             Read the release notes of LyraCore {target} before you update, and the guide at \
+             {REPOSITORY_URL}/blob/v{target}/docs/updating.md"
         );
         if wish.check && local.is_none() {
             println!("This check changed nothing.");

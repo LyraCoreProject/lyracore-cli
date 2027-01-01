@@ -401,6 +401,7 @@ fn the_next_line_requires_consent_and_yes_allows_scripts() {
         shown.contains("Read the release notes of LyraCore 0.2.0"),
         "{shown}"
     );
+    assert!(shown.contains("/blob/v0.2.0/docs/updating.md"), "{shown}");
     assert!(
         shown.contains("Nothing changed") && shown.contains("--yes"),
         "{shown}"

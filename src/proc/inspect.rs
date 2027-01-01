@@ -6,7 +6,7 @@
 
 use crate::{Error, Result};
 use std::io::Read;
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, TcpListener, TcpStream, ToSocketAddrs};
 use std::process::{Command, Output};
 use std::time::Duration;
 
@@ -53,6 +53,9 @@ pub trait ProcessInspector {
     fn this_user_listens(&self, host: &str, port: u16) -> bool;
 
     fn world_ready(&self, host: &str, port: u16) -> bool;
+
+    /// `false` only when the system says that no interface of this machine has `ip`.
+    fn has_address(&self, ip: Ipv4Addr) -> bool;
 }
 
 pub struct RealProcessInspector;
@@ -315,6 +318,11 @@ fn native_child(pid: u32) -> Option<u32> {
 }
 
 impl ProcessInspector for RealProcessInspector {
+    fn has_address(&self, ip: Ipv4Addr) -> bool {
+        !TcpListener::bind((ip, 0))
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::AddrNotAvailable)
+    }
+
     fn listens(&self, pid: u32, host: &str, port: u16) -> bool {
         let Ok(mut addresses) = (host, port).to_socket_addrs() else {
             return false;
@@ -404,6 +412,13 @@ impl ProcessInspector for RealProcessInspector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_address_of_this_machine_can_be_bound() {
+        assert!(RealProcessInspector.has_address(Ipv4Addr::LOCALHOST));
+        // TEST-NET-3, which no machine should have.
+        assert!(!RealProcessInspector.has_address(Ipv4Addr::new(203, 0, 113, 7)));
+    }
 
     #[cfg(unix)]
     #[test]
