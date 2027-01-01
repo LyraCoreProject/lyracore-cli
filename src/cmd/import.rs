@@ -98,6 +98,12 @@ impl TtyPrompt {
         }
     }
 
+    pub const fn packages_watch() -> Self {
+        Self {
+            no_terminal_remedy: "pass --yes to confirm every application in advance",
+        }
+    }
+
     pub const fn packages_update() -> Self {
         Self {
             no_terminal_remedy: "pass --yes to confirm the Package update in advance",

@@ -6,7 +6,7 @@ use crate::cmd::import::{self, Prompt};
 use crate::cmd::packages::artifact::{self, Artifact, SPELL_FAMILY};
 use crate::cmd::packages::script::{self, ScriptArtifact, SCRIPT_FAMILY};
 use crate::cmd::packages::shard_list;
-use crate::cmd::packages::{check, inventory};
+use crate::cmd::packages::{check, inventory, stamp};
 use crate::cmd::publish::validate_database;
 use crate::cmd::{preflight, publish};
 use crate::http::HttpClient;
@@ -30,6 +30,8 @@ pub struct ApplyOptions {
     pub yes: bool,
     /// Apply every named Shard, including ones whose provenance already matches.
     pub force_all: bool,
+    /// A round of `packages watch`, which asked before its first one. It never publishes.
+    pub watching: bool,
 }
 
 /// One Package's provenance row for one family, as `spacetime sql` reports it:
@@ -107,6 +109,10 @@ fn rows(output: &str, columns: &[&str]) -> Vec<Vec<String>> {
     });
     if header_first {
         rows.remove(0);
+    }
+    // It prints text in quotes, and a column name without them.
+    for cell in rows.iter_mut().flatten() {
+        *cell = stamp::unquote(cell);
     }
     rows
 }
@@ -367,6 +373,14 @@ fn fitting_rules(
     Ok(digest)
 }
 
+/// The validated Shards to apply onto.
+pub(super) fn shards(options: &ApplyOptions) -> Result<Vec<String>> {
+    if options.databases.is_empty() {
+        return Ok(vec![ProjectLayout::DATABASE.to_owned()]);
+    }
+    databases(&options.databases)
+}
+
 /// Apply every enabled Package's Delta across the named Shards.
 pub fn run(
     project: &ProjectLayout,
@@ -376,19 +390,7 @@ pub fn run(
     prompt: &dyn Prompt,
     options: &ApplyOptions,
 ) -> Result<()> {
-    let shards = if options.databases.is_empty() {
-        vec![ProjectLayout::DATABASE.to_owned()]
-    } else {
-        options.databases.clone()
-    };
-    if shards.is_empty() {
-        return Err(Error::Usage(
-            "no Shard to apply onto. Name the databases explicitly, e.g. `lyracore packages \
-             apply lyracore lyracore-kalimdor`."
-                .to_string(),
-        ));
-    }
-    databases(&shards)?;
+    let shards = shards(options)?;
     super::refuse_enabled_rust_in_release(project)?;
     publish::require_native_host(project, inspector, &project.stdb_uri())?;
     check::prepare(project, runner, prompt, options.client_data.as_deref())?;
@@ -482,7 +484,7 @@ pub fn run(
             database,
             "SELECT package_name FROM game_package_teardown",
         )?;
-        if has_rust || !rows(&teardown, &["package_name"]).is_empty() {
+        if !options.watching && (has_rust || !rows(&teardown, &["package_name"]).is_empty()) {
             publish_shards.push(database.clone());
         }
         let spell_rows = read_spell_provenance(project, runner, database)?;
@@ -606,12 +608,14 @@ pub fn run(
         );
     }
     println!();
-    crate::cmd::packages::confirm(
-        prompt,
-        &format!("{confirmation} Proceed?"),
-        "Nothing was applied.",
-        options.yes,
-    )?;
+    if !options.watching {
+        crate::cmd::packages::confirm(
+            prompt,
+            &format!("{confirmation} Proceed?"),
+            "Nothing was applied.",
+            options.yes,
+        )?;
+    }
 
     // Only the spell family runs through the importer. A run that has nothing but Runtime Scripts
     // to carry does not build it.
@@ -1059,7 +1063,8 @@ mod tests {
     fn sql_rows(header: &[&str], rows: &[Vec<String>]) -> String {
         let mut out = format!(" {} \n", header.join(" | "));
         for row in rows {
-            out.push_str(&format!(" {} \n", row.join(" | ")));
+            let quoted: Vec<_> = row.iter().map(|cell| format!("\"{cell}\"")).collect();
+            out.push_str(&format!(" {} \n", quoted.join(" | ")));
         }
         out
     }
@@ -1568,6 +1573,36 @@ mod tests {
             assert!(script_applies(&stack).is_empty());
             assert!(http.published().is_empty());
         }
+    }
+
+    #[test]
+    fn a_watch_round_applies_without_a_question_and_never_publishes() {
+        let checkout = Checkout::new();
+        checkout
+            .with_rust()
+            .with_script("greeter", 100300, "greeter.login");
+        let stack = fresh_shard(realm(), "lyracore");
+        run(
+            &checkout.project,
+            &stack.runner(),
+            &stack.inspector(),
+            &FakeHttp::new(),
+            &ScriptedPrompt::new(&[]),
+            &ApplyOptions {
+                watching: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(script_applies(&stack).len(), 1);
+        // A publish builds the Module first.
+        let calls = stack.rendered();
+        assert!(
+            !calls
+                .iter()
+                .any(|call| call.contains(ProjectLayout::MODULE_PACKAGE)),
+            "{calls:?}"
+        );
     }
 
     #[test]
