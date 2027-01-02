@@ -150,8 +150,9 @@ fn check_versions(
         failures.bad(format!(
             "`spacetime` is required for a complete deploy gate. Install the pinned {pinned} CLI:\n    \
              curl -sSf https://install.spacetimedb.com | sh -s -- -y\n    \
+             export PATH=\"$HOME/.local/bin:$PATH\"\n    \
              {}\n  \
-             Ensure `$HOME/.local/bin` is on PATH for non-interactive shells.",
+             Keep `$HOME/.local/bin` on PATH for non-interactive shells too.",
             select_spacetime(pinned)
         ));
         return false;

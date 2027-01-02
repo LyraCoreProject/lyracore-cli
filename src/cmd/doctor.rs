@@ -98,7 +98,7 @@ pub fn parse_version(text: &str) -> Option<Version> {
 /// The version in a `spacetime --version` banner. The banner starts with the path of the tool,
 /// which can hold another version, such as `releases/lyracore-0.2.0-linux-x86_64/`.
 pub fn parse_spacetime_version(banner: &str) -> Option<Version> {
-    parse_version(banner.split_once("tool version")?.1)
+    parse_version(banner.rsplit_once("tool version")?.1)
 }
 
 /// How to get the pinned SpacetimeDB with a `spacetime` that is installed already.
