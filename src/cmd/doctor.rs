@@ -95,6 +95,17 @@ pub fn parse_version(text: &str) -> Option<Version> {
     None
 }
 
+/// The version in a `spacetime --version` banner. The banner starts with the path of the tool,
+/// which can hold another version, such as `releases/lyracore-0.2.0-linux-x86_64/`.
+pub fn parse_spacetime_version(banner: &str) -> Option<Version> {
+    parse_version(banner.rsplit_once("tool version")?.1)
+}
+
+/// How to get the pinned SpacetimeDB with a `spacetime` that is installed already.
+pub fn select_spacetime(version: Version) -> String {
+    format!("spacetime version install {version} && spacetime version use {version}")
+}
+
 fn version_output(program: &str, args: &[&str]) -> Option<String> {
     let output = Command::new(program)
         .args(args)
@@ -375,19 +386,21 @@ fn check_spacetime(project: Option<&ProjectLayout>) -> Check {
         return Check::fail(
             "SpacetimeDB",
             format!(
-                "`spacetime` not found — install {required} from https://spacetimedb.com/install"
+                "`spacetime` not found — install it from https://spacetimedb.com/install, then run \
+                 `{}`",
+                select_spacetime(required)
             ),
         );
     };
-    match parse_version(&text) {
+    match parse_spacetime_version(&text) {
         Some(found) if found >= required => {
             Check::pass("SpacetimeDB", format!("{found} (requires {required})"))
         }
         Some(found) => Check::fail(
             "SpacetimeDB",
             format!(
-                "found {found}, but {required} is required — upgrade with \
-                 `spacetime version upgrade` (or reinstall from https://spacetimedb.com/install)"
+                "found {found}, but {required} is required — run `{}`",
+                select_spacetime(required)
             ),
         ),
         None => Check::warn(
@@ -598,6 +611,15 @@ mod tests {
             Some(Version(1, 80, 1))
         );
         assert_eq!(parse_version("no version here"), None);
+    }
+
+    #[test]
+    fn the_spacetime_version_is_not_read_from_the_path_of_the_tool() {
+        let banner = "spacetime Path: /srv/lyracore-0.2.0-linux-x86_64/libexec/spacetime\n\
+                      Commit: 7c3ee551755dc0152d9e0b0d5241fff939d3eda0\n\
+                      spacetimedb tool version 2.14.0; spacetimedb-lib version 2.14.0;\n";
+        assert_eq!(parse_spacetime_version(banner), Some(Version(2, 14, 0)));
+        assert_eq!(parse_spacetime_version("/opt/spacetime-1.2.3"), None);
     }
 
     #[test]
