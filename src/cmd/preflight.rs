@@ -26,7 +26,7 @@
 //! Like the shell, every check runs even after one fails — a deploy gate that stopped at the first
 //! problem would hand back one line at a time.
 
-use crate::cmd::doctor::{parse_version, Version};
+use crate::cmd::doctor::{parse_spacetime_version, parse_version, select_spacetime, Version};
 use crate::proc::{CommandSpec, ProcessRunner};
 use crate::project::ProjectLayout;
 use crate::{rls, rules};
@@ -149,19 +149,21 @@ fn check_versions(
         println!("FAIL: no `spacetime` on PATH — CLI version and schema not checked");
         failures.bad(format!(
             "`spacetime` is required for a complete deploy gate. Install the pinned {pinned} CLI:\n    \
-             curl -sSf https://install.spacetimedb.com | sh -s -- --version {pinned}\n  \
-             Then ensure `$HOME/.local/bin` is on PATH for non-interactive shells."
+             curl -sSf https://install.spacetimedb.com | sh -s -- -y\n    \
+             {}\n  \
+             Ensure `$HOME/.local/bin` is on PATH for non-interactive shells.",
+            select_spacetime(pinned)
         ));
         return false;
     };
-    match parse_version(&banner) {
+    match parse_spacetime_version(&banner) {
         Some(found) if found == pinned => println!("spacetime CLI ok ({found})"),
         found => failures.bad(format!(
             "spacetime CLI reports {}, this repository is pinned to {pinned} \
-             ({}/Cargo.toml). Install the matching CLI:\n    \
-             curl -sSf https://install.spacetimedb.com | sh -s -- --version {pinned}",
+             ({}/Cargo.toml). Select the matching CLI:\n    {}",
             found.map_or_else(|| "unknown".to_string(), |v| v.to_string()),
             ProjectLayout::MODULE_DIR,
+            select_spacetime(pinned),
         )),
     }
     // A MISMATCHED CLI still runs checks 2 and 3, deliberately. The drift is already reported
@@ -615,13 +617,15 @@ mod tests {
         let project = fixture(&tmp);
         let stack = FakeStack::new().with_stdout(
             "spacetime --version",
-            "spacetimedb tool version 2.4.0; spacetime-lib version 2.4.0",
+            "spacetime Path: /srv/lyracore-0.2.0-linux-x86_64/libexec/spacetime\n\
+             spacetimedb tool version 2.4.0; spacetime-lib version 2.4.0",
         );
         let mut failures = Failures::default();
         let have_cli = check_versions(&project, &stack.runner(), &mut failures);
         assert_eq!(failures.0.len(), 1, "{:?}", failures.0);
+        assert!(failures.0[0].contains("reports 2.4.0"), "{:?}", failures.0);
         assert!(
-            failures.0[0].contains("install.spacetimedb.com"),
+            failures.0[0].contains("spacetime version install"),
             "{:?}",
             failures.0
         );

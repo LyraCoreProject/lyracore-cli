@@ -4,7 +4,7 @@ mod link;
 mod patch;
 mod source;
 use super::*;
-use crate::cmd::doctor::parse_version;
+use crate::cmd::doctor::parse_spacetime_version;
 use crate::rules;
 use install::{Client, Host};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -166,7 +166,7 @@ fn require_reload_checkout(project: &ProjectLayout, runner: &dyn ProcessRunner) 
         Error::PrerequisiteMissing("cannot read the pinned spacetime version".into())
     })?;
     let found = runner.run_capturing_stderr(&CommandSpec::new("spacetime").arg("--version"))?;
-    if parse_version(&found) != Some(expected) {
+    if parse_spacetime_version(&found) != Some(expected) {
         return Err(Error::PrerequisiteMissing(format!(
             "dev watch requires spacetime {expected}; found {}",
             found.trim()
